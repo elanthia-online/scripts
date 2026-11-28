@@ -1667,6 +1667,50 @@ when 'long_rest'
   manager.send(:transition_to, :rest)
   counts << at.call(60)
   result = { 'counts' => counts, 'first' => sent.call.first.to_s }
+when 'silver_drop'
+  # alerts.silver_drop_pct: today's silver found per hunt hour against the
+  # last seven days', whatever the bank did; once a day, a restart included
+  A::Database.connect!
+  cfg = A::Settings.load(WHO)
+  alerts = A::AlertManager
+  midnight = A::Util.midnight(Date.today)
+  hunt = lambda do |who, start, secs|
+    id = A::Database.start_cycle(who, :hunt, 'bigshot', 'crags', { exp_total: 1 }, at: start)
+    A::Database.end_cycle(id, { exp_total: 2 }, 'encumbered.', at: start + secs)
+    run_sql('UPDATE cycles SET duration_seconds = ? WHERE cycle_id = ?', secs, id)
+  end
+  bank = lambda do |who, delta|
+    run_sql('INSERT INTO bank_snapshots (snapshot_id, game, character, timestamp, bank_name, balance, delta_silver, snapshot_type) ' \
+            "VALUES (?, ?, ?, ?, '__total__', 1, ?, 'deposit')", SecureRandom.hex(8), *who, midnight + 60, delta)
+  end
+  april = A::Who.new('GS3', 'April')
+  [WHO, april].each do |who|
+    1.upto(7) do |ago|
+      hunt.call(who, midnight - (ago * 86_400) + 3600, 3600)
+      run_sql('INSERT INTO kill_stats (game, character, date, profile, creature, kill_count, total_silver) VALUES (?,?,?,?,?,?,?)',
+              *who, (Date.today - ago).to_s, 'crags', 'kobold', 100, 60_000)
+      A::Database.record_silver(who, nil, 'sale', 40_000, at: midnight - (ago * 86_400) + 7200)
+    end
+    hunt.call(who, midnight + 1, 3 * 3600)
+  end
+  # today little found, but a large deposit (a transfer, a note)
+  A::Database.record_silver(WHO, nil, 'sale', 30_000, at: midnight + 30)
+  bank.call(WHO, 5_000_000)
+  # today found as usual, but a large purchase
+  A::Database.record_silver(april, nil, 'sale', 300_000, at: midnight + 30)
+  bank.call(april, -10_000_000)
+  A::Database.flush
+  check = lambda do |who|
+    { :@who => who, :@cfg => cfg[:alerts], :@silver_alerted_on => nil }.each { |name, value| alerts.instance_variable_set(name, value) }
+    alerts.send(:check_silver_rate)
+    A::Database.flush
+  end
+  check.call(WHO)
+  first = OUT.grep(/SILVER DROP/)
+  check.call(WHO) # as after a restart: nothing in memory
+  check.call(april)
+  result = { 'alerts' => OUT.grep(/SILVER DROP/).size, 'first' => first.first.to_s }
+
 when 'weapon_check'
   # weapon_loadout with only a right hand set: a box in the left stays there,
   # and a gem in the right that won't stow (a full container) isn't dropped

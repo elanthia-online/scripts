@@ -685,6 +685,15 @@ RSpec.describe 'analytics.lic' do
     end
   end
 
+  describe 'silver drop alert' do
+    subject(:drop) { result('silver_drop') }
+
+    it "compares the silver found, not the bank's change, and alerts once a day across a restart" do
+      expect(drop['alerts']).to eq(1)
+      expect(drop['first']).to include('Splinter silver per hunt hour today is 10,000, 90% below the 7-day average of 100,000')
+    end
+  end
+
   describe 'long rest alert' do
     subject(:long) { result('long_rest') }
 
