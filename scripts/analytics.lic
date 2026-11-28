@@ -2013,6 +2013,15 @@ module GS4Analytics
     NOTES_BOOK_RE = /You hand your notes to the teller.*?They add up to ([\d,]+) silvers?, bringing your account balance up to ([\d,]+)/
     DEPOSIT_BOOK_RE = /\AYou deposit ([\d,]+) silvers? into your account\.  The teller scribbles the transaction into a book/
     WITHDRAW_BOOK_RE = /\AThe teller scribbles the transaction into a book and hands you ([\d,]+) silvers?\./
+    # A withdrawal too large for coins is paid as a note, and the teller's line
+    # names no amount: "...give you a Vornavis promissory note for that
+    # amount."  ... "That is a 0 silver surcharge.  Have a nice day."  Mist
+    # Harbor's adds "Your remaining balance is N." Reading the note (ledger
+    # does, at once) gives the amount: "The Vornavis promissory note has a
+    # value of 10,000,000 silver and reads, ..."
+    NOTE_WITHDRAW_RE = /\AThe teller .*?(?:we will have to|I'll have to) give you an? [^"]*?(?:note|chit) for that amount\.".*?(?:That is|There's) an? ([\d,]+) silvers? surcharge(?:.*?Your remaining balance is ([\d,]+))?/
+    NOTE_VALUE_RE = /\AThe [^"]*?(?:note|chit) has a value of ([\d,]+) silvers? and reads/
+    NOTE_VALUE_SECONDS = 5 # how long after the teller's line the reading may come
     BANK_CAPTURE_MAX = 14 # lines to wait for the Total line
     # Seconds after the collector starts before the first bank listing, so
     # login and the other autostart scripts settle first
@@ -2033,6 +2042,7 @@ module GS4Analytics
         @pouch = nil
         @offer = nil
         @lock_quote = nil
+        @note = nil
         overheard = Overheard.new
         DownstreamHook.remove(HOOK)
         DownstreamHook.add(HOOK, proc { |line| Overheard.guard(HOOK, line) { (part = overheard.readable(line)) && on_line(part) } },
@@ -2320,20 +2330,47 @@ module GS4Analytics
       def read_bank(text)
         return if @snapshotting
 
+        settle_note if @note && Time.now.to_i - @note[:at] > NOTE_VALUE_SECONDS
         if text.match?(BANK_START)
           @bank_lines = []
         elsif @bank_lines
           @bank_lines << text
           finish_bank_capture if text.strip.start_with?('Total:') || @bank_lines.size > BANK_CAPTURE_MAX
         elsif (found = text.match(DEPOSIT_RE) || text.match(NOTES_RE) || text.match(NOTE_WORTH_RE) || text.match(NOTES_BOOK_RE))
+          settle_note
           record_teller(digits(found[1]), digits(found[2]), 'deposit')
         elsif (found = text.match(WITHDRAW_RE))
+          settle_note
           record_teller(-digits(found[1]), digits(found[2]), 'withdraw')
         elsif (found = text.strip.match(DEPOSIT_BOOK_RE))
+          settle_note
           record_teller(digits(found[1]), nil, 'deposit')
         elsif (found = text.strip.match(WITHDRAW_BOOK_RE))
+          settle_note
           record_teller(-digits(found[1]), nil, 'withdraw')
+        elsif (found = text.match(NOTE_WITHDRAW_RE))
+          settle_note
+          @note = { fee: digits(found[1]), balance: found[2] && digits(found[2]), at: Time.now.to_i }
+        elsif @note && (found = text.match(NOTE_VALUE_RE))
+          note = @note
+          @note = nil
+          record_teller(-(digits(found[1]) + note[:fee]), note[:balance], 'withdraw')
         end
+      end
+
+      # A note withdrawn and never read: its amount is unknown. A teller that
+      # stated the balance (Mist Harbor's) shows it against its last line, as
+      # 'unstated'; elsewhere the teller's last balance is kept, so its next
+      # line does the same, and otherwise the next BANK ACCOUNT sets the total.
+      def settle_note
+        note = @note
+        @note = nil
+        return unless note && note[:balance]
+
+        at = Time.now.to_i
+        unstated = teller_change(-note[:fee], note[:balance])
+        record_total(unstated, 'unstated', at) unless unstated.zero?
+        record_total(-note[:fee], 'withdraw', at) if note[:fee].positive?
       end
 
       # A teller line moves the total by the amount it names. Each line quotes

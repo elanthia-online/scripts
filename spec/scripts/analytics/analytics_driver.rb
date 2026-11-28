@@ -998,6 +998,57 @@ when 'bank_moves'
   }
   A::SilverManager.stop
 
+when 'note_withdraw'
+  # A withdrawal paid as a note: the teller's line names no amount. Reading
+  # the note (as ledger does) gives it; a teller that states the balance
+  # (Mist Harbor's) shows it against its last line; a note read at another
+  # time is no withdrawal.
+  A::Database.connect!
+  A::Settings.load(WHO)
+  A::SilverManager.start(WHO)
+  feed = ->(*lines) { lines.each { |line| DownstreamHook.run(line) } }
+  settle = -> { sleep 0.4 }
+  rows = -> { A::Database.all("SELECT snapshot_type, delta_silver FROM bank_snapshots WHERE bank_name = '__total__' ORDER BY rowid").map(&:values) }
+  note = '<a exist="15612597" noun="note">Vornavis promissory note</a>'
+  noted = "The teller purses her lips and says, \"Hmm, we will have to give you a #{note} for that amount.\"  The teller makes " \
+          'some marks on a blank <a exist="15612597" noun="note">note</a> and hands it to you, saying "That is a 0 silver surcharge.  Have a nice day."'
+  value = ->(amount) { "The Vornavis <a exist=\"15612597\" noun=\"note\">promissory note</a> has a value of #{amount} silver and reads, \"Hold in right hand to use.\"" }
+  withdraw = ->(amount, total) { "The teller carefully records the transaction, hands you #{amount} silvers, and says, \"This brings your total to #{total} silvers.\"" }
+  mist = 'The teller taps her quill thoughtfully on the counter and says, "I\'ll have to give you a Mist Harbor promissory note for that amount."  ' \
+         'She scribbles something onto a blank note and hands it to you, saying, "There\'s a 0 silver surcharge in addition to that.  ' \
+         'Your remaining balance is 469,800.  Have fun spending it!"'
+  $room_id = 4_740_018
+  feed.call('You currently have the following amounts on deposit:', '      Vornavis Bank of Solhaven: 1,000,000', '      Total: 1,000,000')
+  settle.call
+  before = rows.call.size
+  # read at once: the note's value
+  feed.call(noted, '<prompt time="1795629706">&gt;</prompt>', value.call('10,000'))
+  settle.call
+  read = rows.call.drop(before)
+  # never read: the teller's next line shows it
+  feed.call(withdraw.call('100', '989,900'), noted, '<prompt time="1795629707">&gt;</prompt>', withdraw.call('100', '479,800'))
+  settle.call
+  unread = rows.call.drop(before + read.size)
+  # Mist Harbor's states the balance left: unread, it counts once the time
+  # for reading it is over, and the teller's next line doesn't count it again
+  A::SilverManager.send(:remove_const, :NOTE_VALUE_SECONDS)
+  A::SilverManager.const_set(:NOTE_VALUE_SECONDS, 0)
+  feed.call(mist, '<prompt time="1795629708">&gt;</prompt>')
+  sleep 1.1
+  feed.call('<prompt time="1795629709">&gt;</prompt>')
+  settle.call
+  stated = rows.call.drop(before + read.size + unread.size)
+  feed.call(withdraw.call('100', '469,700'))
+  settle.call
+  next_line = rows.call.drop(before + read.size + unread.size + stated.size)
+  # a note in the pack, read later: nothing withdrawn
+  feed.call(value.call('5,000'))
+  settle.call
+  result = { 'read' => read, 'unread' => unread, 'stated' => stated, 'next_line' => next_line,
+             'later' => rows.call.size - before - read.size - unread.size - stated.size - next_line.size,
+             'total' => A::Database.latest_balances(WHO)['__total__'] }
+  A::SilverManager.stop
+
 when 'locked_cycle'
   # A hunt -> rest change while another session holds the write lock
   quick_busy_timeouts

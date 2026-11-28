@@ -1080,6 +1080,26 @@ RSpec.describe 'analytics.lic' do
     end
   end
 
+  describe 'a withdrawal paid as a note' do
+    subject(:notes) { result('note_withdraw') }
+
+    it 'withdraws the amount the note is read at' do
+      expect(notes['read']).to eq([['withdraw', -10_000]])
+    end
+
+    it "takes a note never read from the teller's next line, once" do
+      expect(notes['unread']).to eq([['withdraw', -100], ['unstated', -510_000], ['withdraw', -100]])
+    end
+
+    it 'takes it from the balance a teller states with it, and not again at its next line' do
+      expect(notes.values_at('stated', 'next_line')).to eq([[['unstated', -10_000]], [['withdraw', -100]]])
+    end
+
+    it 'withdraws nothing for a note read at another time' do
+      expect(notes.values_at('later', 'total')).to eq([0, 469_700])
+    end
+  end
+
   describe 'bank deposits and withdrawals' do
     subject(:moves) { result('bank_moves') }
 
