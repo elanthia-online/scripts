@@ -63,13 +63,32 @@ module UserVars
   def self.op = {}
 end
 
-# Minimal stand-in for Lich's hook sets: runs every hook over the line.
+# Minimal stand-in for Lich's hook sets: runs every hook over the line in
+# Lich's order, higher priority first and then as registered (a named
+# replacement keeps its place), until one hides the line by returning nil.
 class HookSet
-  def initialize = @hooks = {}
-  def add(name, action, **) = @hooks[name] = action
-  def remove(name) = @hooks.delete(name)
-  def run(line) = @hooks.values.reduce(line) { |text, hook| text && hook.call(text) }
+  def initialize
+    @hooks = {}
+    @priorities = {}
+  end
+
+  def add(name, action, priority: 0, **)
+    @priorities[name] = priority
+    @hooks[name] = action
+  end
+
+  def remove(name)
+    @priorities.delete(name)
+    @hooks.delete(name)
+  end
+
+  def run(line)
+    order = @hooks.keys.each_with_index.sort_by { |name, index| [-@priorities[name], index] }.map(&:first)
+    order.reduce(line) { |text, name| text && @hooks[name].call(text) }
+  end
+
   def names = @hooks.keys
+  def priority(name) = @priorities[name]
 end
 DownstreamHook = HookSet.new
 UpstreamHook = HookSet.new
@@ -2059,6 +2078,33 @@ when 'spending'
     'spent' => A::Database.all("SELECT vendor_type, vendor_name, amount FROM silver_events WHERE source_category = 'expense' " \
                                'ORDER BY rowid').map(&:values)
   }
+  A::SilverManager.stop
+
+when 'screen_filter'
+  # A script that shortens text for the screen, as briefcombat 2.x does at
+  # priority 50: it hides your own search line. Started before analytics or
+  # after, it must not hide the kill from analytics.
+  A::Database.connect!
+  cfg = A::Settings.load(WHO)
+  hidden = []
+  screen = proc { |line| line.include?('You search the') ? (hidden << line) && nil : line }
+  DownstreamHook.add('early_filter', screen, priority: 50)
+  A::SilverManager.start(WHO)
+  A::ProgressManager.start(WHO)
+  A::BountyManager.start(WHO, cfg)
+  DownstreamHook.add('late_filter', screen, priority: 50)
+  shown = ['You search the <pushBold/><a exist="7" noun="thrall">hive thrall</a><popBold/>.',
+           '<pushBold/><a exist="7" noun="thrall">She</a><popBold/> had 605 silvers on <pushBold/>her<popBold/>.',
+           '<prompt time="1795742390">&gt;</prompt>'].map { |line| DownstreamHook.run(line) }
+  A::Database.flush
+  hooks = %w[SilverManager ProgressManager BountyManager].map { |name| "GS4Analytics::#{name}" }
+  result = {
+    'kills' => A::Database.all('SELECT creature, kill_count, total_silver FROM kill_stats').map(&:values),
+    'hidden' => hidden.size, 'shown' => shown.map(&:nil?),
+    'ahead' => hooks.all? { |name| DownstreamHook.priority(name).to_i > 50 }
+  }
+  A::BountyManager.stop
+  A::ProgressManager.stop
   A::SilverManager.stop
 
 when 'overheard'

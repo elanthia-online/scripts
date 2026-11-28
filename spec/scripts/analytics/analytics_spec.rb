@@ -473,6 +473,18 @@ RSpec.describe 'analytics.lic' do
     end
   end
 
+  describe 'a script that hides lines from the screen' do
+    subject(:filtered) { result('screen_filter') }
+
+    it 'still has the kill counted when it hides your search line, started before analytics or after' do
+      expect(filtered.values_at('kills', 'shown')).to eq([[['hive thrall', 1, 605]], [true, false, false]])
+    end
+
+    it 'runs after every analytics hook that reads the game text' do
+      expect(filtered['ahead']).to be(true)
+    end
+  end
+
   describe 'silver, kills and deaths reports, death alert and backups' do
     subject(:money) { result('money_reports') }
 
