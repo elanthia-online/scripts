@@ -386,6 +386,17 @@ RSpec.describe 'EBounty::Setup' do
       expect(form.page.sets).to eq([[['cid-gem_exclude', :selected, []], { viewer: 'v1' }]] * 2)
     end
 
+    it 'keeps the list change when the window closed before the selection clear' do
+      webui = namespace.const_get(:Lich)::WebUI
+      webui.const_set(:Error, Class.new(StandardError)) unless webui.const_defined?(:Error, false)
+      form = build.form
+      form.send(:render_field, nil, { key: :gem_exclude }, nil)
+      form.page.define_singleton_method(:set) { |*, **| raise webui::Error, 'viewer is not attached to page' }
+
+      expect { form.send(:change_list, :gem_exclude, :add, Struct.new(:viewer_id).new('v1')) }.not_to raise_error
+      expect(form.instance_variable_get(:@changes)).to eq([%i[gem_exclude add]])
+    end
+
     it 'falls back to the plain form when the hooks it wraps are missing' do
       bare = Class.new { def initialize(**) = nil }
       setup_class.instance_variable_set(:@form_class, nil)
