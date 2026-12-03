@@ -1,0 +1,843 @@
+=begin
+
+  Installs or removes the WebUI beta scripts.
+
+  On a WebUI Lich, downloads every script changed by an open pull request
+  labeled 'webui' in elanthia-online/scripts (draft or not) and installs it
+  to SCRIPT_DIR/custom. A script of the same name already in custom/ is
+  first renamed to OLD_<name>. Running it again updates the installed
+  copies and retires scripts that are no longer in an open, labeled pull
+  request, or that you chose to skip.
+
+  On a Lich without WebUI, removes the scripts it installed, renames each
+  OLD_<name> back to <name>, and deletes the files it kept in custom/.
+
+  ;webui_beta          install/update (WebUI Lich) or remove (other Lich)
+  ;webui_beta dry      show what would happen; writes nothing
+  ;webui_beta status   list what is installed
+  ;webui_beta force    also replace installed copies edited since install
+
+  ;webui_beta skip <name> [name...]     do not install these (keeps your copy)
+  ;webui_beta unskip <name> [name...]   install these again
+  Skips are saved in custom/webui-beta-choices.json and apply on the next run.
+
+  A copy edited since install is never deleted: removal, or force, renames
+  it to <name>.webui-edited-<time>, which Lich does not load.
+
+  Set GITHUB_TOKEN to raise GitHub's 60 requests per hour anonymous limit.
+
+  maintained by: Elanthia-Online
+  game: any
+  tags: webui, beta, utility
+  version: 1.0.0
+
+  changelog:
+    1.0.0 (2026-12-03)
+      Initial release
+
+=end
+
+require 'json'
+require 'net/http'
+require 'uri'
+require 'digest'
+require 'fileutils'
+require 'time'
+
+module WebUIBeta
+  REPO = 'elanthia-online/scripts'.freeze
+  LABEL = 'webui'.freeze
+  SCRIPT_PATH = %r{\Ascripts/([^/]+\.(?:lic|rb))\z}i
+  SAFE_NAME = /\A[A-Za-z0-9_][A-Za-z0-9_.-]*\z/
+  SCRIPT_EXT = /\.(?:lic|rb|cmd|wiz)(?:\.gz|\.Z)?\z/i
+  HOSTS = %w[api.github.com raw.githubusercontent.com].freeze
+  CUSTOM_DIR = File.join(SCRIPT_DIR, 'custom')
+  MANIFEST = File.join(CUSTOM_DIR, 'webui-beta-manifest.json')
+  LOCK = File.join(CUSTOM_DIR, 'webui-beta.lock')
+  CHOICES = File.join(CUSTOM_DIR, 'webui-beta-choices.json')
+  FORMAT = 2
+  OLD_PREFIX = 'OLD_'.freeze
+  EDITED_SUFFIX = '.webui-edited-'.freeze
+  OPTIONS = %w[help status dry force].freeze
+  CHOICE_COMMANDS = %w[skip unskip].freeze
+  USAGE = 'Usage: ;webui_beta [dry|status|force] | skip|unskip <name>...'.freeze
+
+  # A manifest written by a newer copy of this script.
+  class NewerFormat < StandardError; end
+
+  # A download that does not match the PR's file list (the PR moved mid-run).
+  class BlobMismatch < StandardError; end
+
+  # A record is keyed by the name Lich resolves a script by: the file name
+  # without extension, case-insensitive. It holds the PR entry, the installed
+  # 'file', its 'sha256' (nil until the file is written) and 'backups': the
+  # custom/ files set aside as OLD_<file>. A backup is recorded before its
+  # rename, and every run first reconciles recorded backups with the disk, so
+  # an interrupted run is finished or undone by the next one.
+
+  module_function
+
+  def say(text)
+    respond("[webui_beta] #{text}")
+  end
+
+  # A WebUI Lich records its presentation policy at startup (enabled, or
+  # disabled by --no-gui). A Lich without WebUI never records one, even when
+  # it carries the Lich::WebUI library. A WebUI Lich records the policy in
+  # lich.rbw before main.rb starts any script, autostart included, so a script
+  # never sees a WebUI Lich in the unrecorded state. Any other failure stops the run, so
+  # an unexpected error is never taken as "no WebUI" and never triggers removal.
+  def webui_lich?
+    return false unless defined?(Lich::WebUI)
+    return false unless Lich::WebUI.respond_to?(:presentation_enabled?) && Lich::WebUI.respond_to?(:presentation_disabled?)
+
+    Lich::WebUI.presentation_enabled? || Lich::WebUI.presentation_disabled?
+  rescue StandardError => e
+    raise "could not tell whether this Lich has WebUI (#{e.message}); nothing was changed"
+  end
+
+  # ---- files ------------------------------------------------------------
+
+  def key_for(file)
+    file.sub(SCRIPT_EXT, '').downcase
+  end
+
+  def sha256(path)
+    Digest::SHA256.file(path).hexdigest
+  end
+
+  # Git blob id, to check a file against the pull request's file list.
+  def git_blob_sha(data)
+    Digest::SHA1.hexdigest("blob #{data.bytesize}\0#{data}")
+  end
+
+  def file_blob(path)
+    git_blob_sha(File.binread(path))
+  end
+
+  # custom/<file>, refusing any name that is not a plain file name.
+  def custom_path(file)
+    raise "#{file.inspect} is not a plain file name; refused" unless file.is_a?(String) && SAFE_NAME.match?(file)
+
+    path = File.expand_path(file, CUSTOM_DIR)
+    raise "#{file} resolves outside custom/; refused" unless File.dirname(path) == File.expand_path(CUSTOM_DIR)
+
+    path
+  end
+
+  def old_path(file)
+    custom_path(OLD_PREFIX + file)
+  end
+
+  def same_name?(a, b)
+    a.to_s.casecmp?(b.to_s)
+  end
+
+  # Writes through a per-process temporary file so a reader never sees a
+  # partial file; the temporary file is removed if the write fails.
+  def write_atomic(path, data)
+    tmp = "#{path}.#{Process.pid}.tmp"
+    File.binwrite(tmp, data)
+    File.rename(tmp, path)
+  ensure
+    File.delete(tmp) if tmp && File.exist?(tmp)
+  end
+
+  # Renames an edited copy to a name Lich does not load and that is not in use.
+  def set_aside(path)
+    stamp = Time.now.utc.strftime('%Y%m%dT%H%M%S')
+    kept = "#{path}#{EDITED_SUFFIX}#{stamp}"
+    n = 1
+    while File.exist?(kept)
+      kept = "#{path}#{EDITED_SUFFIX}#{stamp}-#{n}"
+      n += 1
+    end
+    File.rename(path, kept)
+    File.basename(kept)
+  end
+
+  # ---- manifest ---------------------------------------------------------
+
+  def load_manifest
+    return { 'format' => FORMAT, 'scripts' => {}, 'pulls' => {} } unless File.exist?(MANIFEST)
+
+    data = JSON.parse(File.read(MANIFEST, encoding: 'UTF-8'))
+    raise 'not a JSON object' unless data.is_a?(Hash) && data['scripts'].is_a?(Hash)
+
+    unless data['format'] == FORMAT
+      raise NewerFormat, "manifest #{MANIFEST} has format #{data['format'].inspect}, which this copy of " \
+                         'webui_beta does not know; update webui_beta and run it again'
+    end
+
+    data['pulls'] = {} unless data['pulls'].is_a?(Hash)
+    data['scripts'].each_value { |r| validate_record(r) }
+    data
+  rescue JSON::ParserError, EncodingError, RuntimeError => e
+    raise "manifest #{MANIFEST} is unreadable (#{e.message}); fix it by hand. Moving it aside starts over, " \
+          'but OLD_ copies it recorded are then not restored automatically'
+  end
+
+  def validate_record(record)
+    raise 'a record is not an object' unless record.is_a?(Hash)
+
+    custom_path(record['file'])
+    record['backups'] = Array(record['backups'])
+    record['backups'].each { |f| custom_path(OLD_PREFIX + f.to_s) }
+    record['backup_sha'] = {} unless record['backup_sha'].is_a?(Hash)
+  end
+
+  # Writes the manifest, or deletes it once it records nothing. Never called
+  # in a dry run.
+  def save_manifest(manifest)
+    if manifest['scripts'].empty? && manifest['pulls'].empty?
+      File.delete(MANIFEST) if File.exist?(MANIFEST)
+      return
+    end
+    write_atomic(MANIFEST, JSON.pretty_generate(manifest, ascii_only: true))
+  end
+
+  # Runs the block holding an exclusive lock on custom/, so two Lich sessions
+  # sharing one install cannot interleave. A dry run takes no lock and writes
+  # nothing.
+  def with_lock(dry)
+    return yield if dry
+
+    FileUtils.mkdir_p(CUSTOM_DIR)
+    File.open(LOCK, File::RDWR | File::CREAT, 0o644) do |lock|
+      raise 'another ;webui_beta run is in progress; try again when it finishes' unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+      # A run that finished removal deletes the lock file while holding it; a
+      # lock taken on that deleted file guards nothing.
+      # Some Windows Rubies report inode 0; the check is skipped there.
+      raise 'another ;webui_beta run just finished; run it again' unless File.exist?(LOCK)
+
+      path_ino = File.stat(LOCK).ino
+      held_ino = lock.stat.ino
+      raise 'another ;webui_beta run just finished; run it again' unless path_ino.zero? || held_ino.zero? || path_ino == held_ino
+
+      yield
+    end
+  end
+
+  # ---- GitHub -----------------------------------------------------------
+
+  def http_get(url, limit = 5)
+    raise "too many redirects for #{url}" if limit.zero?
+
+    uri = URI(url)
+    raise "refusing to fetch #{url}" unless uri.scheme == 'https' && HOSTS.include?(uri.host)
+
+    req = Net::HTTP::Get.new(uri)
+    req['User-Agent'] = 'lich-webui-beta'
+    if uri.host == 'api.github.com'
+      req['Accept'] = 'application/vnd.github+json'
+      token = ENV['GITHUB_TOKEN'].to_s
+      req['Authorization'] = "Bearer #{token}" unless token.empty?
+    end
+    res = Net::HTTP.start(uri.host, uri.port, use_ssl: true, open_timeout: 15, read_timeout: 60) { |h| h.request(req) }
+    case res
+    when Net::HTTPSuccess then res.body
+    when Net::HTTPRedirection then http_get(URI.join(url, res['location']).to_s, limit - 1)
+    else
+      hint = res['x-ratelimit-remaining'] == '0' ? ' (GitHub rate limit reached; set GITHUB_TOKEN or wait an hour)' : ''
+      raise "GET #{url} failed: HTTP #{res.code}#{hint}"
+    end
+  end
+
+  def api(path)
+    JSON.parse(http_get("https://api.github.com/repos/#{REPO}/#{path}"))
+  end
+
+  def labeled_pulls
+    pulls = []
+    page = 1
+    loop do
+      batch = api("pulls?state=open&per_page=100&page=#{page}")
+      pulls.concat(batch)
+      break if batch.size < 100
+
+      page += 1
+    end
+    labeled = pulls.select { |pr| Array(pr['labels']).any? { |l| l['name'].to_s.casecmp?(LABEL) } }
+    # Paging over a live list can skip a pull request that shifts between
+    # pages; the label search is a second list, and anything it has that the
+    # first missed is read directly.
+    missing = labeled_issue_numbers - labeled.map { |pr| pr['number'] }
+    missing.each do |number|
+      pr = api("pulls/#{number}")
+      labeled << pr if pr['state'] == 'open'
+    end
+    labeled.uniq { |pr| pr['number'] }
+  end
+
+  def labeled_issue_numbers
+    numbers = []
+    page = 1
+    loop do
+      batch = api("issues?state=open&labels=#{URI.encode_www_form_component(LABEL)}&per_page=100&page=#{page}")
+      numbers.concat(batch.select { |i| i['pull_request'] }.map { |i| i['number'] })
+      break if batch.size < 100
+
+      page += 1
+    end
+    numbers.uniq
+  end
+
+  # The script files a pull request changes, as [[path, blob], ...]. Cached by
+  # head and base commit and saved as each pull request is read (not in a dry run), so
+  # an unchanged pull request costs no request, even after a failed run.
+  def pull_files(pr, manifest, dry)
+    key = pr['number'].to_s
+    sha = "#{pr.dig('head', 'sha')}:#{pr.dig('base', 'sha')}"
+    cached = manifest['pulls'][key]
+    if cached.is_a?(Hash) && cached['sha'] == sha && cached['files'].is_a?(Array) &&
+       cached['files'].all? { |e| e.is_a?(Array) && e.size == 2 && e.all?(String) && SCRIPT_PATH.match?(e[0]) }
+      return cached['files']
+    end
+
+    files = []
+    page = 1
+    loop do
+      batch = api("pulls/#{pr['number']}/files?per_page=100&page=#{page}")
+      batch.each do |f|
+        files << [f['filename'], f['sha']] if f['status'] != 'removed' && SCRIPT_PATH.match?(f['filename'])
+      end
+      break if batch.size < 100
+
+      page += 1
+    end
+    manifest['pulls'][key] = { 'sha' => sha, 'files' => files }
+    save_manifest(manifest) unless dry
+    files
+  end
+
+  # Returns [wanted, labeled, skipped]. wanted maps a script key to its entry
+  # { name, pr, title, repo, sha, path, blob }; labeled lists the open labeled
+  # pull requests; skipped lists those that could not be read, whose installed
+  # scripts must not be retired.
+  def wanted_scripts(manifest, dry)
+    candidates = Hash.new { |h, k| h[k] = [] }
+    skipped = []
+    pulls = labeled_pulls
+    labeled = pulls.map { |pr| pr['number'] }
+    pulls.each do |pr|
+      head_repo = pr.dig('head', 'repo', 'full_name')
+      unless head_repo
+        say "PR ##{pr['number']}: its source repository is gone; skipped, and its installed scripts are kept."
+        skipped << pr['number']
+        next
+      end
+      pull_files(pr, manifest, dry).each do |path, blob|
+        name = SCRIPT_PATH.match(path)[1]
+        unless SAFE_NAME.match?(name)
+          say "PR ##{pr['number']}: #{path} is not a plain script file name; skipped."
+          next
+        end
+        if name.downcase.start_with?(OLD_PREFIX.downcase)
+          say "PR ##{pr['number']}: #{path} starts with #{OLD_PREFIX}, which this script uses for backups; skipped."
+          next
+        end
+        candidates[key_for(name)] << { 'name' => name, 'pr' => pr['number'], 'title' => pr['title'], 'repo' => head_repo,
+                                       'sha' => pr.dig('head', 'sha'), 'path' => path, 'blob' => blob }
+      end
+    end
+    manifest['pulls'].select! { |k, _| labeled.include?(k.to_i) }
+    wanted = candidates.to_h { |key, list| [key, choose(key, list, manifest['scripts'][key])] }
+    [wanted, labeled, skipped]
+  end
+
+  # One file per script name. Several candidates are files that would load as
+  # the same script; keep the installed one's pull request while it still
+  # ships the script, else the newest pull request, so the choice is stable.
+  def choose(key, list, record)
+    return list.first if list.size == 1
+
+    chosen = (record && list.find { |e| e['pr'] == record['pr'] && same_name?(e['name'], record['file']) }) ||
+             (record && list.find { |e| e['pr'] == record['pr'] }) ||
+             list.max_by { |e| [e['pr'], e['name']] }
+    others = (list - [chosen]).map { |e| "#{e['name']} (PR ##{e['pr']})" }
+    say "#{key}: #{others.join(', ')} would load as the same script; using #{chosen['name']} from PR ##{chosen['pr']}."
+    chosen
+  end
+
+  def download(entry)
+    path = entry['path'].split('/').map { |s| URI.encode_www_form_component(s).gsub('+', '%20') }.join('/')
+    data = http_get("https://raw.githubusercontent.com/#{entry['repo']}/#{entry['sha']}/#{path}").b
+    raise BlobMismatch, "PR ##{entry['pr']} changed during this run; run ;webui_beta again" unless git_blob_sha(data) == entry['blob']
+
+    data
+  end
+
+  # ---- shared state checks -----------------------------------------------
+
+  # Whether custom/<record file> is the copy this script installed. Before the
+  # write completes (sha256 nil) it is ours only if it is the PR's file.
+  # A write interrupted before its manifest save leaves 'pending_blob': the
+  # file is ours if it holds either the recorded copy or the pending one.
+  def ours?(record)
+    path = custom_path(record['file'])
+    return false unless File.exist?(path)
+    return true if record['sha256'] && sha256(path) == record['sha256']
+
+    blob = file_blob(path)
+    (record['sha256'].nil? && blob == record['blob']) || (!record['pending_blob'].nil? && blob == record['pending_blob'])
+  end
+
+  # Whether custom/<f> is the user's original that was set aside as OLD_<f>,
+  # put back by hand: its content matches the hash taken before the rename.
+  def original?(record, f)
+    sha = record['backup_sha'] && record['backup_sha'][f]
+    !sha.nil? && File.exist?(custom_path(f)) && sha256(custom_path(f)) == sha
+  end
+
+  # Records a backup and its content hash before the rename that makes it.
+  def note_backup(record, f)
+    record['backups'] << f unless record['backups'].include?(f)
+    (record['backup_sha'] ||= {})[f] = sha256(custom_path(f))
+  end
+
+  # Whether two custom/ names are the same file on disk: on a case-sensitive
+  # filesystem Foo.lic and foo.lic are two files, elsewhere one.
+  def same_file?(a, b)
+    a == b || File.identical?(custom_path(a), custom_path(b))
+  end
+
+  def our_file?(record, file)
+    same_file?(file, record['file']) && ours?(record)
+  end
+
+  # Script files in custom/ that Lich would load for this key, other than the
+  # record's own installed copy.
+  def same_name_files(key, record)
+    return [] unless File.directory?(CUSTOM_DIR)
+
+    Dir.children(CUSTOM_DIR).select do |f|
+      SCRIPT_EXT.match?(f) && SAFE_NAME.match?(f) && key_for(f) == key && File.file?(custom_path(f)) &&
+        !(record && same_file?(f, record['file']))
+    end
+  end
+
+  # Brings a record's backups in line with the disk after any interruption.
+  # Returns [ok, vacated]: ok is false when the user must resolve a clash
+  # first; vacated lists names a dry run would have renamed away.
+  def reconcile(key, record, dry)
+    ok = true
+    vacated = []
+    record['backups'].dup.each do |f|
+      old = File.exist?(old_path(f))
+      # Once the install completed (sha256 set), a backup sharing the installed
+      # file's name was renamed before the write; that name now holds the
+      # beta copy, edited or not, never a pending rename.
+      installed_name = same_file?(f, record['file']) && record['sha256']
+      orig = File.exist?(custom_path(f)) && !our_file?(record, f) && (!installed_name || original?(record, f))
+      if old && orig
+        say "#{key}: custom/#{f} and custom/#{OLD_PREFIX}#{f} both exist; move one of them out of custom/ and run again."
+        ok = false
+      elsif !old && orig
+        reason = original?(record, f) ? 'your original is back in place' : 'finishing an interrupted run'
+        say "#{key}: #{reason}: renaming custom/#{f} to custom/#{OLD_PREFIX}#{f}."
+        if dry
+          vacated << f
+        else
+          record['backup_sha'][f] = sha256(custom_path(f))
+          File.rename(custom_path(f), old_path(f))
+        end
+      elsif !old
+        say "#{key}: custom/#{OLD_PREFIX}#{f} is gone; nothing to restore for it."
+        record['backups'].delete(f) unless dry
+      end
+    end
+    [ok, vacated]
+  end
+
+  # ---- choices --------------------------------------------------------------
+
+  def load_choices
+    data = File.exist?(CHOICES) ? JSON.parse(File.read(CHOICES, encoding: 'UTF-8')) : {}
+    raise 'not a JSON object' unless data.is_a?(Hash)
+
+    { 'skip' => Array(data['skip']).map(&:to_s) }
+  rescue JSON::ParserError, EncodingError, RuntimeError => e
+    raise "choices file #{CHOICES} is unreadable (#{e.message}); fix or delete it"
+  end
+
+  # Writes the choices file, or deletes it once it skips nothing.
+  def save_choices(choices)
+    if choices['skip'].empty?
+      delete_choices
+      return
+    end
+    write_atomic(CHOICES, JSON.pretty_generate('skip' => choices['skip'].sort))
+  end
+
+  def delete_choices
+    File.delete(CHOICES) if File.exist?(CHOICES)
+  end
+
+  def describe_choices(choices)
+    choices['skip'].empty? ? 'none skipped' : "skipping #{choices['skip'].sort.join(', ')}"
+  end
+
+  # ;webui_beta skip|unskip <name>...
+  def change_choices(command, names)
+    if names.empty?
+      say "#{command} needs at least one script name. Nothing was changed."
+      return
+    end
+    words = names.map(&:downcase) & (OPTIONS + CHOICE_COMMANDS)
+    unless words.empty?
+      say "#{words.join(', ')} is an option, not a script name; nothing was changed. #{USAGE}"
+      return
+    end
+    keys = names.map { |n| key_for(n.delete_prefix(';')) }
+    bad = keys.reject { |k| SAFE_NAME.match?(k) }
+    unless bad.empty?
+      say "Not a script name: #{bad.join(', ')}. Nothing was changed."
+      return
+    end
+    with_lock(false) do
+      choices = load_choices
+      choices['skip'] = command == 'skip' ? choices['skip'] | keys : choices['skip'] - keys
+      save_choices(choices)
+      # Nothing installed: leave no lock behind, as remove does.
+      delete_lock unless File.exist?(MANIFEST)
+      say "Choices: #{describe_choices(choices)}. Run ;webui_beta to apply them."
+    end
+  end
+
+  # Drops from wanted the scripts you chose to skip. Returns { key => reason }
+  # for each one dropped.
+  def filter_wanted(wanted, choices)
+    dropped = wanted.keys.select { |key| choices['skip'].include?(key) }.to_h { |key| [key, 'you chose to skip it'] }
+    wanted.reject! { |key, _| dropped.key?(key) }
+    dropped
+  end
+
+  # ---- install ------------------------------------------------------------
+
+  def install_one(manifest, key, entry, dry, force)
+    record = manifest['scripts'][key]
+    name = entry['name']
+    target = custom_path(name)
+
+    # No record, but custom/<name> is already this exact file: an earlier
+    # install whose manifest was lost. Adopt the file; OLD_ copies cannot be
+    # told from the user's own, so they are reported, not adopted.
+    if !record && File.exist?(target) && file_blob(target) == entry['blob']
+      record = manifest['scripts'][key] = entry.merge('file' => name, 'sha256' => sha256(target), 'backups' => [],
+                                                      'adopted' => true, 'installed_at' => Time.now.utc.iso8601)
+      say "#{name}: already in custom/ and identical to PR ##{entry['pr']}; recording it. " \
+          'Removal sets it aside rather than deleting it, since it may be your own copy.'
+      Dir.children(CUSTOM_DIR).select { |f| f.start_with?(OLD_PREFIX) && key_for(f.delete_prefix(OLD_PREFIX)) == key }.each do |f|
+        say "#{name}: custom/#{f} is not recorded; if it is your earlier copy, rename it back by hand after the beta."
+      end
+      save_manifest(manifest) unless dry
+    end
+
+    ok, vacated = record ? reconcile(key, record, dry) : [true, []]
+    return :skipped unless ok
+
+    mine = record && File.exist?(custom_path(record['file'])) && vacated.none? { |f| same_file?(f, record['file']) }
+    edited = mine && !ours?(record)
+    if edited && !force
+      say "#{name}: custom/#{record['file']} is not the copy this script installed (edited, or put back by hand); " \
+          'left alone (;webui_beta force sets it aside and replaces it).'
+      return :skipped
+    end
+
+    conflicts = same_name_files(key, record).reject { |f| vacated.include?(f) }
+    # Current means the file on disk already holds this PR's copy under this
+    # exact name; this also completes a write whose manifest save was lost.
+    if mine && !edited && record['file'] == name && file_blob(target) == entry['blob'] && conflicts.empty?
+      unless dry
+        record.merge!(entry.reject { |k, _| k == 'name' })
+        record['sha256'] = sha256(target)
+        record.delete('pending_blob')
+        save_manifest(manifest)
+      end
+      return :current
+    end
+
+    taken = conflicts.find { |f| File.exist?(old_path(f)) }
+    if taken
+      say "#{name}: custom/#{OLD_PREFIX}#{taken} already exists, so custom/#{taken} cannot be set aside; " \
+          "move one of them out of custom/ and run again."
+      return :skipped
+    end
+
+    # Download and verify before anything in custom/ changes.
+    data = dry ? nil : download(entry)
+    verb = record ? 'updating' : 'installing'
+    recorded = []
+    renamed = []
+    prior = record && record.slice('file', 'pending_blob')
+    begin
+      unless dry
+        record ||= (manifest['scripts'][key] = entry.merge('file' => name, 'sha256' => nil, 'backups' => []))
+      end
+      conflicts.each do |f|
+        say "#{name}: renaming custom/#{f} to custom/#{OLD_PREFIX}#{f}."
+        next if dry
+
+        recorded << f unless record['backups'].include?(f)
+        note_backup(record, f)
+        save_manifest(manifest)
+        File.rename(custom_path(f), old_path(f))
+        renamed << f
+      end
+      if edited
+        say "#{name}: setting custom/#{record['file']} aside."
+        say "#{name}: kept as custom/#{set_aside(custom_path(record['file']))}." unless dry
+      elsif mine && record['file'] != name
+        say "#{name}: replacing custom/#{record['file']}."
+        File.delete(custom_path(record['file'])) unless dry
+      end
+      say "#{name}: #{verb} from PR ##{entry['pr']} (#{entry['title']})."
+      unless dry
+        # Record the new name and expected content first, so a write whose
+        # manifest save is lost is still recognised as ours.
+        record.merge!('file' => name, 'pending_blob' => entry['blob'])
+        save_manifest(manifest)
+        write_atomic(target, data)
+        record.merge!('sha256' => sha256(target), 'installed_at' => Time.now.utc.iso8601)
+        # An adopted copy stays adopted while it still holds the same content.
+        record.delete('adopted') if record['blob'] != entry['blob']
+        record.merge!(entry.reject { |k, _| k == 'name' })
+        record.delete('pending_blob')
+        save_manifest(manifest)
+      end
+      record && verb == 'updating' ? :updated : :installed
+    rescue StandardError => e
+      say "#{name}: #{e.message}"
+      unless dry
+        written = File.exist?(target) && file_blob(target) == entry['blob']
+        undo(manifest, key, recorded, renamed, written ? nil : prior)
+      end
+      :failed
+    end
+  end
+
+  # After a failed install, puts back what this run set aside, wherever the
+  # original name is still free, so the user's script is not left disabled,
+  # and drops backups this run recorded but never renamed. Anything that
+  # cannot be put back stays recorded for removal to restore.
+  # When the write did not land, prior restores the record's earlier name.
+  def undo(manifest, key, recorded, renamed, prior)
+    record = manifest['scripts'][key]
+    if prior
+      record['file'] = prior['file']
+      prior['pending_blob'] ? record['pending_blob'] = prior['pending_blob'] : record.delete('pending_blob')
+    end
+    (recorded - renamed).each do |f|
+      next if File.exist?(old_path(f))
+
+      record['backups'].delete(f)
+      record['backup_sha'].delete(f)
+    end
+    renamed.each do |f|
+      next if File.exist?(custom_path(f))
+
+      File.rename(old_path(f), custom_path(f))
+      record['backups'].delete(f)
+      say "#{key}: put custom/#{f} back."
+    rescue StandardError => e
+      say "#{key}: could not put custom/#{OLD_PREFIX}#{f} back (#{e.message}); it stays recorded, and removal restores it."
+    end
+    # A record whose file on disk is the beta copy (a write whose manifest
+    # save was lost) still describes an install, so it is kept.
+    if record['sha256'].nil? && record['backups'].empty? && !ours?(record)
+      manifest['scripts'].delete(key)
+    end
+    save_manifest(manifest)
+  rescue StandardError => e
+    say "#{key}: could not update the manifest (#{e.message})."
+  end
+
+  def install(dry, force)
+    say "Lich #{LICH_VERSION} with WebUI: installing the '#{LABEL}' scripts from #{REPO}."
+    with_lock(dry) do
+      manifest = load_manifest
+      wanted, labeled, skipped = wanted_scripts(manifest, dry)
+      choices = load_choices
+      found = wanted.size
+      dropped = filter_wanted(wanted, choices)
+      say "Found #{found} script(s) in open '#{LABEL}' pull requests; #{wanted.size} to install or update."
+      say "Skipping #{dropped.keys.sort.join(', ')} as you chose (;webui_beta unskip <name> to undo)." unless dropped.empty?
+      counts = Hash.new(0)
+
+      wanted.sort.each do |key, entry|
+        counts[install_one(manifest, key, entry, dry, force)] += 1
+      rescue BlobMismatch => e
+        say "#{entry['name']}: #{e.message}"
+        manifest['pulls'].delete(entry['pr'].to_s)
+        counts[:failed] += 1
+      rescue StandardError => e
+        say "#{entry['name']}: #{e.message}"
+        counts[:failed] += 1
+      end
+
+      manifest['scripts'].keys.sort.each do |key|
+        next if wanted.key?(key)
+
+        record = manifest['scripts'][key]
+        next if skipped.include?(record['pr']) && !dropped.key?(key)
+
+        pr = record['pr']
+        reason = if dropped.key?(key) then dropped[key]
+                 elsif labeled.include?(pr) then "it is no longer part of PR ##{pr}"
+                 else "PR ##{pr} is no longer open and labeled '#{LABEL}'"
+                 end
+        say "#{record['file']}: #{reason}; removing it."
+        counts[remove_one(manifest, key, dry) ? :retired : :failed] += 1
+      rescue StandardError => e
+        say "#{key}: #{e.message}"
+        counts[:failed] += 1
+      end
+      save_manifest(manifest) unless dry
+      delete_lock unless dry || File.exist?(MANIFEST)
+      summary(counts, dry)
+    end
+  end
+
+  # ---- remove -------------------------------------------------------------
+
+  # Removes one installed script and restores its backups. Returns true when
+  # the record is fully resolved.
+  def remove_one(manifest, key, dry)
+    record = manifest['scripts'][key]
+    file = record['file']
+    path = custom_path(file)
+    vacates = ours?(record) || (File.exist?(path) && record['sha256'] && !original?(record, file))
+    if original?(record, file)
+      say "#{file}: your original is already back in place; leaving it."
+    elsif ours?(record) && record['adopted']
+      say "#{file}: was in custom/ before this script recorded it; setting it aside."
+      say "#{file}: kept as custom/#{set_aside(path)}." unless dry
+    elsif ours?(record)
+      say "#{file}: deleting the WebUI copy."
+      File.delete(path) unless dry
+    elsif File.exist?(path) && record['sha256']
+      say "#{file}: edited since install; setting it aside."
+      say "#{file}: kept as custom/#{set_aside(path)}." unless dry
+    end
+
+    ok = true
+    record['backups'].dup.each do |f|
+      # In a dry run the installed copy is still on disk; the real run deletes
+      # or sets it aside first, so its name counts as free.
+      orig_taken = File.exist?(custom_path(f)) && !(dry && vacates && same_file?(f, file))
+      if original?(record, f) && File.exist?(old_path(f))
+        say "#{file}: custom/#{f} is your original, already back in place; custom/#{OLD_PREFIX}#{f} is left for you to delete."
+        record['backups'].delete(f) unless dry
+      elsif !File.exist?(old_path(f))
+        say "#{file}: custom/#{OLD_PREFIX}#{f} is gone; nothing to restore for it."
+        record['backups'].delete(f) unless dry
+      elsif orig_taken
+        say "#{file}: custom/#{f} exists, so custom/#{OLD_PREFIX}#{f} was not renamed back; move one of them and run again."
+        ok = false
+      else
+        say "#{file}: restoring custom/#{OLD_PREFIX}#{f} to custom/#{f}."
+        unless dry
+          File.rename(old_path(f), custom_path(f))
+          record['backups'].delete(f)
+        end
+      end
+    end
+    manifest['scripts'].delete(key) if ok && !dry
+    ok
+  end
+
+  def remove(dry)
+    say "Lich #{LICH_VERSION} without WebUI: removing the WebUI beta scripts."
+    unless File.exist?(MANIFEST)
+      say 'Nothing to remove: no WebUI beta scripts are recorded as installed.'
+      # A skip made on this Lich leaves its choices file (and the lock).
+      with_lock(dry) { clean_up_files(dry) } if File.exist?(CHOICES) || File.exist?(LOCK)
+      return
+    end
+    with_lock(dry) do
+      manifest = load_manifest
+      counts = Hash.new(0)
+      manifest['scripts'].keys.sort.each do |key|
+        counts[remove_one(manifest, key, dry) ? :removed : :failed] += 1
+      rescue StandardError => e
+        say "#{key}: #{e.message}"
+        counts[:failed] += 1
+      end
+      unless dry
+        manifest['pulls'] = {} if manifest['scripts'].empty?
+        save_manifest(manifest)
+      end
+      clean_up_files(dry) unless File.exist?(MANIFEST)
+      summary(counts, dry)
+    end
+  end
+
+  # Once nothing is installed, deletes the skip choices and the lock file
+  # (while holding it), so custom/ holds nothing this script created.
+  def clean_up_files(dry)
+    if dry
+      say 'Would delete custom/webui-beta-choices.json (your skips).' if File.exist?(CHOICES)
+      return
+    end
+    say 'Deleting custom/webui-beta-choices.json (your skips).' if File.exist?(CHOICES)
+    delete_choices
+    delete_lock if File.exist?(LOCK)
+  end
+
+  # Removes the lock file once nothing is recorded, while still holding the
+  # lock. Windows refuses to delete an open file; the file then stays.
+  def delete_lock
+    File.delete(LOCK)
+  rescue SystemCallError
+    nil
+  end
+
+  def status
+    manifest = load_manifest
+    say "This Lich #{webui_lich? ? 'has' : 'does not have'} WebUI."
+    say "Choices: #{describe_choices(load_choices)}."
+    if manifest['scripts'].empty?
+      say 'No WebUI beta scripts are installed.'
+      return
+    end
+    manifest['scripts'].sort.each do |_, r|
+      file_there = File.exist?(custom_path(r['file']))
+      state = if ours?(r) then 'installed'
+              elsif original?(r, r['file']) then 'your original is back in place'
+              elsif r['sha256'].nil? && (!file_there || r['backups'].include?(r['file']))
+                'install not finished; the next run completes it'
+              elsif r['sha256'].nil? then "install not finished; custom/#{r['file']} is not the beta copy (force replaces it)"
+              elsif !File.exist?(custom_path(r['file'])) then 'missing'
+              else 'edited since install'
+              end
+      backups = r['backups'].map { |f| OLD_PREFIX + f }
+      say "#{r['file']}: #{state}, PR ##{r['pr']} at #{r['sha'].to_s[0, 8]}#{backups.empty? ? '' : ", backup #{backups.join(', ')}"}"
+    end
+  end
+
+  def summary(counts, dry)
+    parts = counts.reject { |_, v| v.zero? }.map { |k, v| "#{v} #{k}" }
+    say "#{dry ? 'Dry run, nothing written: ' : 'Done: '}#{parts.empty? ? 'nothing to do' : parts.join(', ')}."
+  end
+
+  def main(args)
+    words = args.map(&:downcase)
+    return change_choices(words.first, args[1..]) if CHOICE_COMMANDS.include?(words.first)
+
+    unknown = words - OPTIONS
+    if !unknown.empty? || words.include?('help')
+      say "Unknown option: #{unknown.join(' ')}. Nothing was changed." unless unknown.empty?
+      say USAGE
+    elsif words.include?('status')
+      status
+    elsif webui_lich?
+      install(words.include?('dry'), words.include?('force'))
+    else
+      remove(words.include?('dry'))
+    end
+  rescue StandardError => e
+    say "stopped: #{e.message}"
+  end
+end
+
+WebUIBeta.main(Script.current.vars[1..] || [])
