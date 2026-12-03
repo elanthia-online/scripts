@@ -50,8 +50,8 @@ module CombatStreamSpec
   end
 
   # lich-5's Processor, for the end-to-end summary check -- only builds that
-  # emit whole attack events (newer than 5.21), which is what --compress
-  # needs. Loaded on demand from that example.
+  # emit whole attack events, which is what --compress needs (the CI-pinned
+  # checkout does). Loaded on demand from that example.
   def self.load_processor
     return false unless LICH5_DEFS
 
@@ -580,7 +580,7 @@ RSpec.describe 'combatstream.lic' do
     end
 
     it "summarizes lich-5's own parse of a real round" do
-      skip 'lich-5 here has no whole-attack events (needs newer than 5.21)' unless CombatStreamSpec.load_processor
+      skip 'this lich-5 checkout has no whole-attack events (use the CI-pinned release)' unless CombatStreamSpec.load_processor
 
       stub_const('Lich::Gemstone::Combat::Tracker', Module.new)
       allow(Lich::Gemstone::Combat::Tracker).to receive_messages(
