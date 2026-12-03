@@ -7,8 +7,10 @@ require_relative '../spec_helper'
 # runs, so only its BriefCombat module is evaluated here, into a spec-local
 # namespace that stubs the few Lich globals it touches. Combat recognition
 # uses the REAL lich-5 GemStone combat definitions from the local or
-# CI-pinned checkout (5.25.0, the minimum the script requires) (see lich5_path in spec_helper.rb), since "does Lich
+# CI-pinned checkout (see lich5_path in spec_helper.rb), since "does Lich
 # recognize this line" is the point; without a checkout the examples skip.
+# The CI pin must stay at or above the Lich version the script requires
+# (BriefCombat::MIN_LICH).
 #
 # Line shapes are copied from real GS4 XML logs, with player names replaced.
 module BriefCombatSpec

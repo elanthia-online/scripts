@@ -1435,9 +1435,8 @@ module LogSpecHarness::Env
         # ;log plus ;force log --xml: both run as log. ;kill log stops the
         # exact name in Lich's running list, then its hidden list, each in
         # start order, and ;log without ;force is refused while the other
-        # one runs (lich-5 v5.21.0 lib/global_defs.rb:2500,
-        # lib/common/script.rb:744; upstream main
-        # lib/common/client_commands/builtins.rb:72-73).
+        # one runs (CI-pinned lich-5: lib/common/client_commands/builtins.rb
+        # ;kill, lib/common/script.rb Script.start).
         it 'restarts with one ;kill and ;force when this logger started first (another log hidden, as log hides itself)' do
           LogSpecHarness.other_scripts = [OpenStruct.new(name: 'log', hidden: true)]
 
@@ -2875,8 +2874,8 @@ module LogSpecHarness::Env
 
         # R-06, Q-10: without streams, XML mode leaves out the stream content
         # lich-5 keeps out of the main-window text it hands scripts
-        # (lib/common/markup.rb SUPPRESSED_STREAMS and SPELLS_STREAM on
-        # lich-5 main; lib/global_defs.rb strip_xml_simple at v5.21.0): a span
+        # (lib/common/markup.rb SUPPRESSED_STREAMS and SPELLS_STREAM in the
+        # CI-pinned lich-5): a span
         # from a pushStream of the inv, talk, speech, spellfront, bounty,
         # society or reserve stream to the next popStream, followed across
         # lines, and a <stream id="Spells"> element. Every other byte of a
