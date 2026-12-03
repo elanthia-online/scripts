@@ -12,9 +12,10 @@
   v2.0 (2026/12/02)
     - Native Lich WebUI windows replace GTK (requires Lich 5.26.0)
     - Reports and exits when Lich WebUI windows are unavailable
+    - Always on top works on Windows and macOS; the title bar setting works on macOS
     - Status effect edits are discarded by Cancel
     - Zero, blank or non-numeric layout and interval entries keep the previous value
-    - An empty or invalid config.yaml no longer stops startup
+    - An empty config.yaml, or one that isn't a mapping, no longer stops startup
     - Settings saves keep the calibrator window geometry
   v1.1 (2025/12/21)
     - Alt + drag to move window around
@@ -35,6 +36,12 @@ require 'fileutils'
 require 'tempfile'
 require 'uri'
 require 'monitor'
+
+# The classes below subclass Lich::WebUI types, so an older Lich fails while loading them.
+unless defined?(Lich::WebUI::SettingsForm)
+  respond "[CreatureBar] CreatureBar 2.0 needs Lich 5.26.0 or later (Lich WebUI). Update Lich, then start it again."
+  exit
+end
 
 unless defined?(::CreatureBar::NativePanel)
   module ::CreatureBar
@@ -525,8 +532,7 @@ unless defined?(::CreatureBar::NativePanel)
             respond ""
             respond "Updated #{success}/#{updates.size} files."
 
-            # Clear caches so changes take effect
-            CreatureBar.clear_silhouette_config_cache if success > 0
+            respond "Run Reload Configuration in an open CreatureBar to use them." if success > 0
           else
             respond "Update cancelled."
           end
@@ -1101,11 +1107,17 @@ unless defined?(::CreatureBar::NativePanel)
         entry.call('multi_creature.max_shown', 'Max Creatures Shown:', 'Layout', 5)
         COLORS.each { |group, pairs| pairs.each { |label, key| entry.call("colors.#{key}", "#{label}:", group, '#FFFFFF') } }
         entry.call('update_interval', 'Update Interval (ms):', 'Behavior', 250)
-        [['always_on_top', 'Always on top', true], ['decorated', 'Show window title bar', true], ['transparent', 'Enable window transparency', false]].each do |key, label, fallback|
+        [['always_on_top', 'Always on top', true, 'Applies on Windows and macOS; a Linux browser window cannot stay on top.'],
+         ['decorated', 'Show window title bar', true, 'Applies on macOS; other systems always show the title bar.'],
+         ['transparent', 'Enable window transparency', false, nil]].each do |key, label, fallback, applies|
           value = config.dig('window', key)
           values["window.#{key}"] = value.nil? ? fallback : value
-          fields << { key: "window.#{key}", type: :checkbox, label: label, group: 'Behavior', disabled: true,
-            tooltip: 'This desktop window operation is unavailable in the browser host. The saved setting is retained.' }
+          fields << if applies
+                      { key: "window.#{key}", type: :checkbox, label: label, group: 'Behavior', tooltip: applies }
+                    else
+                      { key: "window.#{key}", type: :checkbox, label: label, group: 'Behavior', disabled: true,
+                        tooltip: 'This desktop window operation is unavailable in the browser host. The saved setting is retained.' }
+                    end
         end
         entry.call('wound_markers.opacity', 'Wound Marker Opacity:', 'Behavior', 0.9)
         values['silhouette_style'] = config['silhouette_style'] || 'greyscale'
@@ -1335,7 +1347,7 @@ unless defined?(::CreatureBar::NativePanel)
 
       def show
         dashboard = self
-        props = { bare: true, theme: :dark, density: :compact,
+        props = { bare: true, theme: :dark, density: :compact, presentation: presentation,
           size: [@config.dig('window', 'width') || 100, @config.dig('window', 'height') || 175] }
         if @config.dig('position', 'x') && @config.dig('position', 'y')
           props[:position] = @config['position'].values_at('x', 'y')
@@ -1394,7 +1406,8 @@ unless defined?(::CreatureBar::NativePanel)
           # change. Keep the explicit action separate from ordinary core renders.
           @resize_sequence += 1
           @page.refresh_definition(title: @page.title,
-                                   props: @window_props.merge(resize_request: { id: "tick-#{@resize_sequence}", size: requested_window_size }),
+                                   props: @window_props.merge(presentation: presentation,
+                                                              resize_request: { id: "tick-#{@resize_sequence}", size: requested_window_size }),
                                    on: @page.lifecycle_bindings) if @page
         end
         Lich::WebUI.refresh(@page) if @page && !@closed
@@ -1419,8 +1432,19 @@ unless defined?(::CreatureBar::NativePanel)
             @settings_form&.close
             @settings_form = settings_form.show
           end
+          if (key = @toggle)
+            @toggle = nil
+            window = (@config['window'] ||= {})
+            # Both settings default to on, so a missing value counts as on.
+            window[key] = window[key] == false
+            @save.call(@config)
+            tick
+          end
           if @reload
             @reload = false
+            # An open Settings window holds the pre-reload config; its Apply would undo the reload.
+            @settings_form&.close
+            @settings_form = nil
             @config = @reload_config.call if @reload_config
             @assets.reload
             @records.clear
@@ -1472,6 +1496,13 @@ unless defined?(::CreatureBar::NativePanel)
 
       private
 
+      # Lich applies always_on_top on Windows and macOS and borderless on macOS; elsewhere
+      # the host ignores them.
+      def presentation
+        window = @config['window'] || {}
+        { always_on_top: window['always_on_top'] != false, borderless: window['decorated'] == false }
+      end
+
       def update_interval_seconds
         @config.fetch('update_interval', 250).to_f / 1000
       end
@@ -1500,9 +1531,11 @@ unless defined?(::CreatureBar::NativePanel)
         dashboard = self
         @lock.synchronize do
           tree.group(key: 'creature-menu', label: '', menu: :context) do
-            button(label: 'Toggle Title Bar', disabled: true, tooltip: 'The browser host controls window decoration.')
-            button(label: 'Always on Top', indicator: :check, checked: !!dashboard.instance_variable_get(:@config).dig('window', 'always_on_top'),
-                   disabled: true, tooltip: 'The browser host does not provide an always-on-top operation.')
+            button(label: 'Toggle Title Bar', tooltip: 'Applies on macOS; other systems always show the title bar.',
+                   on: { activate: proc { dashboard.instance_variable_set(:@toggle, 'decorated'); dashboard.send(:wake) } })
+            button(label: 'Always on Top', indicator: :check, checked: dashboard.instance_variable_get(:@config).dig('window', 'always_on_top') != false,
+                   tooltip: 'Applies on Windows and macOS; a Linux browser window cannot stay on top.',
+                   on: { activate: proc { dashboard.instance_variable_set(:@toggle, 'always_on_top'); dashboard.send(:wake) } })
             divider
             button(label: 'Settings...', on: { activate: proc { dashboard.instance_variable_set(:@configure, true); dashboard.send(:wake) } })
             button(label: 'Reload Configuration', on: { activate: proc { dashboard.instance_variable_set(:@reload, true); dashboard.send(:wake) } })
@@ -1647,6 +1680,15 @@ unless defined?(::CreatureBar::NativePanel)
             respond "[CreatureBar] Error during config migration: #{e.message}"
           end
         end
+
+        # Settings refuses zero or non-numeric layout and interval values; apply the same
+        # rule to values already saved, which would otherwise divide by zero or spin.
+        [%w[layout max_columns], %w[layout max_rows], %w[multi_creature max_shown]].each do |section, key|
+          value = @@config.dig(section, key)
+          @@config[section][key] = DEFAULT_CHARACTER_CONFIG[section][key] if value && !value.to_i.positive?
+        end
+        interval = @@config['update_interval']
+        @@config['update_interval'] = DEFAULT_GLOBAL_CONFIG['update_interval'] if interval && !interval.to_i.positive?
       end
 
       # Extract global settings from merged config
