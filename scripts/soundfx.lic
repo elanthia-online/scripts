@@ -10,9 +10,13 @@
   contributors: Nisugi
           game: Gemstone
           tags: sounds
-       version: 0.2
+      required: Lich >= 5.26.0
+       version: 1.0.0
 
   Change Log:
+  v1.0.0 (2026-12-02)
+    - change: the setup window uses the native Lich WebUI instead of GTK (requires Lich 5.26.0)
+    - setup window title shows the script version
   v0.2 (2025-04-21)
     - change mac from system call to using NSSound
     - added some error messaging
@@ -20,7 +24,6 @@
 
 module SoundFX
   require 'rbconfig'
-  require 'gtk3'
   require 'yaml'
 
   @sound_dir = File.join(DATA_DIR, 'SFX')
@@ -158,103 +161,159 @@ module SoundFX
     end
   end
 
-  def self.build_gui
-    Gtk.queue do
-      window = Gtk::Window.new('SoundFX Manager')
-      window.set_default_size(600, 400)
+  # Preserve the original two-column editor, row actions and Hash save
+  # semantics. Draft table edits never change the running trigger collection.
+  class Manager
+    attr_reader :page
 
-      vbox = Gtk::Box.new(:vertical, 5)
-      window.add(vbox)
+    def initialize(owner:, triggers:, sounds:, save:)
+      @owner, @save, @sounds = owner, save, sounds.freeze
+      @next_row = 0
+      @rows = triggers.map { |trigger, sound| [row_key, trigger, sound] }
+      @selected = @rows.first&.first
+      @row_page = @sound_page = 0
+    end
 
-      # main two‑column store: 0 = trigger, 1 = sound_name
-      list_store = Gtk::ListStore.new(String, String)
-      @trigger_sounds.each do |trig, snd|
-        iter = list_store.append
-        iter[0], iter[1] = trig, snd
-      end
+    def show
+      manager = self
+      @page = Lich::WebUI.page(owner: @owner, id: 'soundfx-manager', title: "SoundFX Manager v#{Script.version(@owner.name)}",
+                               props: { bare: true, theme: :light, density: :compact, viewport: false, size: [600, 400] },
+                               on: { close: proc { close } }) { |builder| manager.render(builder) }
+      Lich::WebUI.refresh(@page)
+      Lich::WebUI.start
+      Lich::WebUI.open(page: @page)
+      self
+    rescue StandardError
+      close
+      raise
+    end
 
-      tree_view = Gtk::TreeView.new(list_store)
+    def close
+      Lich::WebUI.close(@page) if @page
+    end
 
-      # —–– Sound column as a Combo –––
-
-      # build a little store of all the .wav filenames (sans “.wav”)
-      sound_store = Gtk::ListStore.new(String)
-      Dir.children(@sound_dir).sort.each do |fn|
-        next unless fn.end_with?('.wav')
-        name = File.basename(fn, '.wav')
-        ri   = sound_store.append
-        ri[0] = name
-      end
-
-      # renderer that shows a dropdown
-      renderer_sound = Gtk::CellRendererCombo.new
-      renderer_sound.editable     = true
-      renderer_sound.model        = sound_store
-      renderer_sound.text_column  = 0
-      renderer_sound.has_entry    = false
-
-      # when user picks a different sound, write it back into column 1
-      renderer_sound.signal_connect('edited') do |_, path, new_text|
-        list_store.get_iter(path)[1] = new_text
-      end
-
-      column_sound = Gtk::TreeViewColumn.new('Sound')
-      column_sound.pack_start(renderer_sound, true)
-      column_sound.set_attributes(renderer_sound, 'text' => 1)
-      tree_view.append_column(column_sound)
-
-      # —–– Trigger column (unchanged) –––
-      renderer_trigger = Gtk::CellRendererText.new
-      renderer_trigger.editable = true
-      renderer_trigger.signal_connect('edited') do |_, path, new_text|
-        list_store.get_iter(path)[0] = new_text
-      end
-      column_trigger = Gtk::TreeViewColumn.new('Trigger', renderer_trigger, text: 0)
-      tree_view.append_column(column_trigger)
-
-      vbox.pack_start(tree_view, expand: true, fill: true, padding: 5)
-
-      hbox_buttons = Gtk::Box.new(:horizontal, 5)
-
-      btn_add = Gtk::Button.new(label: 'Add Trigger')
-      btn_delete = Gtk::Button.new(label: 'Delete Selected')
-      btn_save = Gtk::Button.new(label: 'Save Changes')
-
-      hbox_buttons.pack_start(btn_add, expand: true, fill: true, padding: 5)
-      hbox_buttons.pack_start(btn_delete, expand: true, fill: true, padding: 5)
-      hbox_buttons.pack_end(btn_save, expand: false, fill: false, padding: 5)
-
-      vbox.pack_end(hbox_buttons, expand: false, fill: false, padding: 5)
-
-      btn_add.signal_connect('clicked') do
-        iter = list_store.append
-        iter[1], iter[0] = "sound_name", "New Trigger"
-      end
-
-      btn_delete.signal_connect('clicked') do
-        selection = tree_view.selection
-        list_store.remove(selection.selected) if selection.selected
-      end
-
-      btn_save.signal_connect('clicked') do
-        @trigger_sounds.clear
-        list_store.each { |_, _, iter| @trigger_sounds[iter[0]] = iter[1] }
-        window.destroy
-        File.write(@filename, @trigger_sounds.to_yaml)
-      end
-      window.signal_connect('delete-event') { window.destroy; true }
-      window.show_all
-      GLib::Timeout.add(50) do
-        while Gtk.events_pending?
-          Gtk.main_iteration_do(false)
+    def render(builder)
+      # Keep the complete draft and original Hash save semantics in memory;
+      # only the visible row/choice page crosses the bounded WebUI contract.
+      row_limit = Lich::WebUI::Contract::BOUNDS.fetch(:table_rows)
+      sound_limit = Lich::WebUI::Contract::BOUNDS.fetch(:collection)
+      sound_choices = @sounds.slice(@sound_page * sound_limit, sound_limit) || []
+      sound_editor = { type: :select, options: sound_choices.map { |sound| { value: sound, label: sound } } }
+      if @sounds.size > sound_limit
+        manager = self
+        sound_page = @sound_page
+        sound_count = @sounds.size
+        builder.grid(key: 'sound-pages', cols: 3, homogeneous: false, expand_columns: [2], column_gap: 5) do
+          button(key: 'previous-sounds', label: 'Previous sounds', disabled: sound_page.zero?, on: { activate: proc { manager.turn_page(:sound, -1) } })
+          text(key: 'sound-page-count', content: "Sounds #{sound_page * sound_limit + 1}-#{[sound_count, (sound_page + 1) * sound_limit].min} of #{sound_count}")
+          button(key: 'next-sounds', label: 'Next sounds', disabled: (sound_page + 1) * sound_limit >= sound_count,
+                 on: { activate: proc { manager.turn_page(:sound, 1) } })
         end
-        true
       end
+      visible_rows = @rows.slice(@row_page * row_limit, row_limit) || []
+      table = proc do |parent|
+        parent.table(key: 'triggers', columns: [
+                       { key: 'sound', label: 'Sound', width: 0, editor: sound_editor },
+                       { key: 'trigger', label: 'Trigger', editor: { type: :text } }
+                     ], rows: visible_rows.map { |id, trigger, sound| { key: id, cells: { 'sound' => sound.to_s, 'trigger' => trigger.to_s } } },
+                     fill: true, scrollable: false, border_width: 0, grid_lines: :none, margin: { top: 5, bottom: 5 }, selection: :single, selected: @selected && visible_rows.any? { |row| row.first == @selected } ? [@selected] : [],
+                     on: { selection_change: proc { |event| @selected = event.payload[:rows].first },
+                           cell_edit: proc { |event| edit_cell(event.payload) } })
+      end
+      table.call(builder)
+      if @rows.size > row_limit
+        manager = self
+        row_page = @row_page
+        row_count = @rows.size
+        builder.grid(key: 'trigger-pages', cols: 3, homogeneous: false, expand_columns: [2], column_gap: 5) do
+          button(key: 'previous-triggers', label: 'Previous triggers', disabled: row_page.zero?, on: { activate: proc { manager.turn_page(:row, -1) } })
+          text(key: 'trigger-page-count', content: "Triggers #{row_page * row_limit + 1}-#{[row_count, (row_page + 1) * row_limit].min} of #{row_count}")
+          button(key: 'next-triggers', label: 'Next triggers', disabled: (row_page + 1) * row_limit >= row_count,
+                 on: { activate: proc { manager.turn_page(:row, 1) } })
+        end
+      end
+      manager = self
+      # GTK gives equal extra space to Add/Delete, above their natural widths.
+      builder.grid(key: 'actions', cols: 3, homogeneous: false, expand_columns: [1, 2], column_gap: 15,
+                   margin: { top: 10, bottom: 5, left: 5, right: 5 }) do
+        button(key: 'add', label: 'Add Trigger', on: { activate: proc { manager.add_row } })
+        button(key: 'delete', label: 'Delete Selected', on: { activate: proc { manager.delete_selected } })
+        button(key: 'save', label: 'Save Changes', on: { activate: proc { manager.save } })
+      end
+    end
+
+    def row_key
+      @next_row += 1
+      "trigger-#{@next_row}"
+    end
+
+    def add_row
+      @rows << [row_key, 'New Trigger', 'sound_name']
+      Lich::WebUI.refresh(@page)
+    end
+
+    def turn_page(kind, direction)
+      if kind == :sound
+        limit = Lich::WebUI::Contract::BOUNDS.fetch(:collection)
+        @sound_page = [[@sound_page + direction, 0].max, [(@sounds.size - 1) / limit, 0].max].min
+      else
+        limit = Lich::WebUI::Contract::BOUNDS.fetch(:table_rows)
+        @row_page = [[@row_page + direction, 0].max, [(@rows.size - 1) / limit, 0].max].min
+      end
+      Lich::WebUI.refresh(@page)
+    end
+
+    def edit_cell(payload)
+      row = @rows.find { |entry| entry.first == payload[:row] }
+      return unless row
+      row[payload[:column] == 'sound' ? 2 : 1] = payload[:value]
+    end
+
+    def delete_selected
+      @rows.reject! { |row| row.first == @selected }
+      @selected = nil
+      @row_page = [[@row_page, (@rows.size - 1) / Lich::WebUI::Contract::BOUNDS.fetch(:table_rows)].min, 0].max
+      Lich::WebUI.refresh(@page)
+    end
+
+    def save
+      # Original GTK accepted empty keys, missing sound names and case-distinct
+      # triggers; exact duplicate keys use the last row. Do not add validation.
+      result = @rows.to_h { |_id, trigger, sound| [trigger, sound] }
+      @save.call(result)
+      close
+    end
+  end
+
+  def self.build_gui
+    sounds = Dir.children(@sound_dir).select { |filename| filename.end_with?('.wav') }.sort.map { |filename| File.basename(filename, '.wav') }
+    manager = Manager.new(owner: Script.current, triggers: @trigger_sounds, sounds: sounds, save: proc do |settings|
+      @trigger_sounds.clear
+      @trigger_sounds.merge!(settings)
+      # GTK destroys the editor before persistence, including a failed write.
+      manager.close
+      File.write(@filename, @trigger_sounds.to_yaml)
+    end)
+    manager.show
+  end
+
+  # Lich::API.webui_page is loaded only from Lich 5.26.0, so it tells an old
+  # Lich (where Lich::WebUI can exist once another script required it) from
+  # one running with --no-gui.
+  def self.setup_unavailable_reason
+    if !(defined?(Lich::API) && Lich::API.respond_to?(:webui_page))
+      "--- soundfx setup needs Lich 5.26.0 or later (Lich's WebUI). Please update Lich."
+    elsif !Lich::WebUI.presentation_enabled?
+      '--- soundfx setup has no window while Lich runs with --no-gui.'
     end
   end
 
   if Script.current.vars[0].to_s =~ /setup|gui/
-    build_gui
+    if (reason = setup_unavailable_reason)
+      respond(reason)
+    else
+      build_gui
+    end
   end
 
   def self.parse(server_string)
@@ -282,7 +341,6 @@ module SoundFX
   def self.data
     return @trigger_sounds
   end
-
 
   DOWNSTREAM_HOOK_ID = "#{Script.current.name.downcase}::downstream"
   DownstreamHook.add(DOWNSTREAM_HOOK_ID, proc do |server_string| SoundFX.parse(server_string) end)
