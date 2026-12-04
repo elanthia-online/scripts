@@ -1135,24 +1135,31 @@ unless defined?(::CreatureBar::NativePanel)
 
       # Preserve the original conversions and color validation. No new range,
       # uniqueness or status-color checks.
+      # Validation stays here, so an invalid color is reported in this window.
+      # The changes themselves are handed to the dashboard, which applies them
+      # to its live config on its own thread.
       def apply_values(draft)
         invalid = COLORS.values.flatten(1).map(&:last).reject { |key| valid_color?(draft["colors.#{key}"]) }
         raise ArgumentError, "Invalid color value(s): #{invalid.join(', ')}. Use #RRGGBB or rgba(r, g, b, a)." unless invalid.empty?
-        COLORS.values.flatten(1).each { |_label, key| @config['colors'][key] = draft["colors.#{key}"].to_s.strip }
-        @config['layout']['mode'] = draft['layout.mode'].downcase
-        # Repair: the GTK version stored 0 for a zero, blank or non-numeric
-        # entry; 0 columns or rows divided by zero in the panel layout, 0 ms
-        # updated without pause and 0 shown hid every creature. Now such an
-        # entry keeps the previous value.
-        positive = proc { |key, previous| (value = draft[key].to_i).positive? ? value : previous }
-        %w[max_columns max_rows].each { |key| @config['layout'][key] = positive.call("layout.#{key}", @config['layout'][key]) }
-        @config['multi_creature']['max_shown'] = positive.call('multi_creature.max_shown', @config['multi_creature']['max_shown'])
-        @config['update_interval'] = positive.call('update_interval', @config['update_interval'])
-        @config['status_effects'] = @statuses.map(&:dup)
-        @config['wound_markers']['opacity'] = draft['wound_markers.opacity'].to_f.clamp(0.0, 1.0)
-        @config['silhouette_style'] = draft['silhouette_style']
-        @apply.call(@config)
-        @config
+        statuses = @statuses.map(&:dup)
+        @apply.call(proc do |config|
+          COLORS.values.flatten(1).each { |_label, key| config['colors'][key] = draft["colors.#{key}"].to_s.strip }
+          config['layout']['mode'] = draft['layout.mode'].downcase
+          # Repair: the GTK version stored 0 for a zero, blank or non-numeric
+          # entry; 0 columns or rows divided by zero in the panel layout, 0 ms
+          # updated without pause and 0 shown hid every creature. Now such an
+          # entry keeps the previous value.
+          positive = proc { |key, previous| (value = draft[key].to_i).positive? ? value : previous }
+          %w[max_columns max_rows].each { |key| config['layout'][key] = positive.call("layout.#{key}", config['layout'][key]) }
+          config['multi_creature']['max_shown'] = positive.call('multi_creature.max_shown', config['multi_creature']['max_shown'])
+          config['update_interval'] = positive.call('update_interval', config['update_interval'])
+          config['status_effects'] = statuses
+          config['wound_markers']['opacity'] = draft['wound_markers.opacity'].to_f.clamp(0.0, 1.0)
+          config['silhouette_style'] = draft['silhouette_style']
+          # Checkboxes submit booleans; transparency stays as saved (disabled).
+          window = (config['window'] ||= {})
+          %w[always_on_top decorated].each { |key| window[key] = draft["window.#{key}"] == true }
+        end)
       end
 
       def save_status(index, draft)
@@ -1330,8 +1337,11 @@ unless defined?(::CreatureBar::NativePanel)
       end
     end
 
-    # Live state is sampled on the owning script thread. Host callbacks only
-    # request settings/reload or target an exact still-displayed creature ID.
+    # Live state is sampled, and config changed, on the owning script thread.
+    # Host callbacks only queue work for it (Settings, Reload, menu toggles,
+    # Apply, window moves) or target an exact still-displayed creature ID.
+    # Closing the window runs close on the host thread; it saves the final
+    # geometry under the same lock the script thread uses.
     class NativeDashboard
       attr_reader :page
 
@@ -1341,6 +1351,7 @@ unless defined?(::CreatureBar::NativePanel)
         @wake = @lock.new_cond
         @records, @panels, @message, @closed = [], [], '', false
         @panel_pool = {}
+        @pending_changes = []
         @resize_sequence = 0
         @reload_config = reload
       end
@@ -1354,7 +1365,7 @@ unless defined?(::CreatureBar::NativePanel)
         end
         @window_props = props
         @page = Lich::WebUI.page(owner: @owner, id: 'creaturebar', title: 'CB', props: props,
-                                 on: { close: proc { close }, configure: proc { |event| save_geometry(event.payload) } }) do |tree|
+                                 on: { close: proc { close }, configure: proc { |event| queue_geometry(event.payload) } }) do |tree|
           dashboard.send(:render, tree)
         end
         Lich::WebUI.refresh(@page)
@@ -1432,6 +1443,15 @@ unless defined?(::CreatureBar::NativePanel)
             @settings_form&.close
             @settings_form = settings_form.show
           end
+          changes = @lock.synchronize { @pending_changes.tap { @pending_changes = [] } }
+          changes.each { |change| apply_settings(change) }
+          geometry = @lock.synchronize do
+            next unless @geometry_due && Process.clock_gettime(Process::CLOCK_MONOTONIC) >= @geometry_due
+
+            @geometry_due = nil
+            @pending_geometry
+          end
+          @lock.synchronize { save_geometry(geometry) } if geometry
           if (key = @toggle)
             @toggle = nil
             window = (@config['window'] ||= {})
@@ -1454,7 +1474,7 @@ unless defined?(::CreatureBar::NativePanel)
             @next_tick_at = Process.clock_gettime(Process::CLOCK_MONOTONIC) + update_interval_seconds
           end
           break if @closed
-          due_at = [@next_tick_at, configure_at].compact.min
+          due_at = [@next_tick_at, configure_at, @geometry_due].compact.min
           @lock.synchronize do
             @wake.wait([due_at - Process.clock_gettime(Process::CLOCK_MONOTONIC), 0].max) unless @wake_requested || @closed
             @wake_requested = false
@@ -1470,20 +1490,35 @@ unless defined?(::CreatureBar::NativePanel)
         close
       end
 
+      # As GTK did, width is saved only in vertical mode: in horizontal mode it
+      # follows the panels, and the empty window shrinks back to 200 px.
       def save_geometry(value)
         return unless value
         window = (@config['window'] ||= {})
         position = (@config['position'] ||= {})
-        return if window.values_at('width', 'height') == value.values_at(:width, :height) && position.values_at('x', 'y') == value[:position]
-        window['width'], window['height'] = value.values_at(:width, :height)
+        vertical = @config.dig('layout', 'mode') == 'vertical'
+        return if (!vertical || window['width'] == value[:width]) && window['height'] == value[:height] && position.values_at('x', 'y') == value[:position]
+        window['width'] = value[:width] if vertical
+        window['height'] = value[:height]
         position['x'], position['y'] = value[:position]
         @save.call(@config)
       end
 
+      # The browser reports a moving window every 250 ms; save once it has been
+      # still for a second, as GTK did. close saves the final geometry at once.
+      def queue_geometry(value)
+        @lock.synchronize do
+          @pending_geometry = value
+          @geometry_due = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 1.0
+        end
+        wake
+      end
+
       def close
         return if @closed
-        save_geometry(@page.window_geometry) if @page&.window_geometry
         @lock.synchronize do
+          save_geometry(@page.window_geometry) if @page&.window_geometry
+          @geometry_due = nil
           @closed = true
           @wake.signal
         end
@@ -1594,27 +1629,33 @@ unless defined?(::CreatureBar::NativePanel)
       end
 
       def settings_form
-        old_style = @config['silhouette_style']
-        old_interval = @config['update_interval']
-        tint_keys = %w[silhouette_tint markers_tint wound_rank1_tint wound_rank2_tint wound_rank3_tint]
-        old_tints = @config.fetch('colors', {}).values_at(*tint_keys)
-        NativeAppearance.new(owner: @owner, config: @config, apply: proc do |saved|
-          @save.call(saved)
-          @config = saved
-          new_tints = @config.fetch('colors', {}).values_at(*tint_keys)
+        # Apply runs on the host thread; queue its changes for the run loop.
+        NativeAppearance.new(owner: @owner, config: @config, apply: proc do |change|
+          @lock.synchronize { @pending_changes << change }
+          wake
+        end)
+      end
+
+      TINT_KEYS = %w[silhouette_tint markers_tint wound_rank1_tint wound_rank2_tint wound_rank3_tint].freeze
+
+      def apply_settings(change)
+        @lock.synchronize do
+          return if @closed
+
+          old_style, old_interval = @config['silhouette_style'], @config['update_interval']
+          old_tints = @config.fetch('colors', {}).values_at(*TINT_KEYS)
+          change.call(@config)
+          @save.call(@config)
           # Apply keeps existing panels, including their display caches. The GTK
           # dialog discarded pooled panels only for tint/style changes.
-          @panel_pool.clear if old_style != @config['silhouette_style'] || old_tints != new_tints
+          @panel_pool.clear if old_style != @config['silhouette_style'] || old_tints != @config.fetch('colors', {}).values_at(*TINT_KEYS)
           @restyle = true
           @assets.reload if old_style != @config['silhouette_style']
-          old_style, old_tints = @config['silhouette_style'], new_tints
           if old_interval != @config['update_interval'] && @next_tick_at
             @next_tick_at = Process.clock_gettime(Process::CLOCK_MONOTONIC) + update_interval_seconds
-            wake
           end
-          old_interval = @config['update_interval']
-          Lich::WebUI.refresh(@page) if @page && !@closed
-        end)
+        end
+        tick
       end
     end
     # End native CreatureBar shared presentation
