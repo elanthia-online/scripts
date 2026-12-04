@@ -192,6 +192,10 @@ RSpec.describe 'analytics.lic' do
   describe 'Util and Who' do
     subject(:util) { result('util') }
 
+    it 'reads Vornavis as Solhaven, the one town' do
+      expect(util['town']).to eq(['Solhaven', 'Solhaven', 'Solhaven', "Kraken's Fall", nil, 'bandit task from Solhaven'])
+    end
+
     it 'formats numbers and durations' do
       expect(util.values_at('fmt', 'short', 'hms', 'hm')).to eq(
         [['1,234,567', '-1,234', '12'], ['1.5M', '-2.50B', '950'], '1:02:05', ['1:02', '0:00']]
@@ -342,8 +346,9 @@ RSpec.describe 'analytics.lic' do
     end
 
     it 'shows a gem or herb with its town, and other bounties by creature or area' do
+      # Vornavis is Solhaven, whichever the game said
       expect(town['targets']).to eq(
-        ['piece of leopard skin jasper (Solhaven)', 'Solhaven', 'blue moss (Vornavis)', 'kobold', 'opal', "Ta'Vaalor"]
+        ['piece of leopard skin jasper (Solhaven)', 'Solhaven', 'blue moss (Solhaven)', 'kobold', 'opal', "Ta'Vaalor"]
       )
     end
 
@@ -418,9 +423,10 @@ RSpec.describe 'analytics.lic' do
 
     it "records every task offered, its type when the taskmaster's words settle it, what it turned out to be, and how it ended" do
       expect(offers['rows']).to eq(
-        [['creature_assignment', 'Vornavis', 'shadow of the Sanctum', 'cull', 'lithe veiled sentinel', 20, false, nil, 'completed'],
-         ['bandit_assignment', 'Vornavis', nil, 'bandit', nil, nil, false, nil, 'removed'],
-         ['creature_assignment', 'Vornavis', nil, nil, nil, nil, false, nil, 'removed'],
+        # the taskmaster says "town of Vornavis" for Solhaven's creature and bandit tasks, "Solhaven" for its gem tasks: one town
+        [['creature_assignment', 'Solhaven', 'shadow of the Sanctum', 'cull', 'lithe veiled sentinel', 20, false, nil, 'completed'],
+         ['bandit_assignment', 'Solhaven', nil, 'bandit', nil, nil, false, nil, 'removed'],
+         ['creature_assignment', 'Solhaven', nil, nil, nil, nil, false, nil, 'removed'],
          ['escort', nil, 'Zul Logoth', 'escort', nil, nil, true, 8132, 'removed'],
          ['unknown', nil, nil, nil, nil, nil, false, nil, 'replaced'],
          ['gem_assignment', 'Solhaven', nil, 'gem', nil, nil, false, nil, 'expired']]
@@ -440,7 +446,7 @@ RSpec.describe 'analytics.lic' do
     end
 
     it 'names each task as far as it was known' do
-      expect(offers['labels']).to eq(['cull: lithe veiled sentinel', 'bandit task from Vornavis', 'creature task from Vornavis',
+      expect(offers['labels']).to eq(['cull: lithe veiled sentinel', 'bandit task from Solhaven', 'creature task from Solhaven',
                                       'escort to Zul Logoth', 'Something new the taskmaster says.', 'gem task from Solhaven'])
     end
 

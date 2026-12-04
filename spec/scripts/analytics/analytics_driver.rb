@@ -336,6 +336,8 @@ when 'util'
     'fmt'           => [A::Util.fmt(1_234_567), A::Util.fmt(-1234), A::Util.fmt(12)],
     'short'         => [A::Util.short(1_500_000), A::Util.short(-2_500_000_000), A::Util.short(950)],
     'hms'           => A::Util.hms(3725),
+    'town'          => [A::Util.town('Vornavis'), A::Util.town('vornavis '), A::Util.town('Solhaven'), A::Util.town("Kraken's Fall"),
+                        A::Util.town(nil), A::Util.offer_label('assignment' => 'bandit_assignment', 'town' => 'Vornavis')],
     'hm'            => [A::Util.hm(3725), A::Util.hm(0)],
     'mode'          => A::Util.mode([1, 2, 2, 3, 3]),
     'median'        => [A::Util.median([3, 1, 2]), A::Util.median([1, 2, 3, 4]), A::Util.median([])],
