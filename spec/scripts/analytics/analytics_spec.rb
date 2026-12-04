@@ -261,6 +261,14 @@ RSpec.describe 'analytics.lic' do
       expect(signals.values_at('resting', 'rest_stop')).to eq([[true, true], [true, true]])
     end
 
+    it 'gives rest time to the step script started last, the list deciding a tie' do
+      expect(signals['steps']).to eq(['travel', 'bounty', 'healing', 'spells', 'spells', nil])
+    end
+
+    it 'counts a resting status as the hunt while bigshot still fights (its hunt monitor up)' do
+      expect(signals['resting_in_fight']).to eq([false, true])
+    end
+
     it 'ignores a stale status once bigshot is no longer running' do
       expect(signals.values_at('stale_after_exit', 'nil_status')).to eq([[false, false], [false, true]])
     end
@@ -586,7 +594,8 @@ RSpec.describe 'analytics.lic' do
 
   describe 'the locksmith pool' do
     it 'counts our boxes from its list, ignoring other scripts\' notes, and a box of ours turned away for a full pool' do
-      expect(result('pool')['pool']).to eq([['worker', 3, 2, 0], ['worker', nil, nil, 1]])
+      # a box ready to return is listed without its tip, and the list goes on after it
+      expect(result('pool')['pool']).to eq([['worker', 4, 2, 0], ['worker', nil, nil, 1]])
     end
   end
 
@@ -1029,12 +1038,8 @@ RSpec.describe 'analytics.lic' do
       expect(edges['death']['hunt_reason']).to eq('died (wounded.)')
     end
 
-    it 'leaves no gap where a cycle too short to keep was dropped' do
-      expect(edges['death'].values_at('short_rest_dropped', 'no_gap', 'dead')).to eq([true, true, 'dead'])
-    end
-
-    it 'moves what was written under a dropped cycle to the one that took its time' do
-      expect(edges['death']['short_rows_moved']).to be(true)
+    it 'keeps a cycle that ended in a death however short, the death starting where it ended' do
+      expect(edges['death'].values_at('short_rest_kept', 'no_gap', 'dead')).to eq([true, true, 'dead'])
     end
 
     it 'gives the rest after a death, and a hunt cut at midnight, a reason' do
@@ -1079,8 +1084,18 @@ RSpec.describe 'analytics.lic' do
     end
   end
 
+  describe 'fame at the end of a cycle' do
+    it 'takes the first EXPERIENCE reading soon after a cycle ended without one, before the next hunt' do
+      expect(result('late_fame')['fame']).to eq([123_456, nil, nil])
+    end
+  end
+
   describe 'a cycle too short to keep between two of the same kind' do
     subject(:flap) { result('flap') }
+
+    it 'moves what was written under a dropped cycle to the one that took its time' do
+      expect(flap['short_moved']).to be(true)
+    end
 
     it 'carries on the rest before it, rather than starting a second one' do
       expect(flap['rest']).to eq('resumed' => true, 'open' => true, 'flap_dropped' => true, 'rows_moved' => true)

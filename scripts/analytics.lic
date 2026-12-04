@@ -346,7 +346,7 @@ module GS4Analytics
       [:profile_room_map, {}, 'where idle recovery walks, by bigshot profile: { profile: room }'],
       [:weapon_loadout, nil, 're-arm check: { right: scepter, left: shield, gird: true, get_right: null, get_left: null }'],
       [:rest_steps, { 'go2' => 'travel', 'eloot' => 'eloot', 'ebounty' => 'bounty', 'eherbs' => 'healing', 'ewaggle' => 'spells' },
-       'while resting, time goes to the first of these scripts running: { script: step }'],
+       'while resting, time goes to the last started of these scripts running: { script: step }'],
       [:alerts, [
         [:no_kill_minutes, 10, 'alert when hunting this long without a kill'],
         [:long_rest_minutes, 20, 'alert when one rest lasts this long'],
@@ -772,7 +772,8 @@ module GS4Analytics
       # Closes a cycle and returns its row, or nil when it was too short to
       # keep. A rest keeps the reason it started with; other cycles only take
       # a non-empty reason, so 'hunt stopped' is never overwritten.
-      def end_cycle(cycle_id, vitals, rest_reason, at: Time.now.to_i)
+      # +keep+: kept however short (a cycle that ended in a death)
+      def end_cycle(cycle_id, vitals, rest_reason, at: Time.now.to_i, keep: false)
         now = at
         reason = rest_reason.to_s.empty? ? nil : Util.norm(rest_reason)
         cycles = db[:cycles].where(cycle_id: cycle_id)
@@ -784,7 +785,7 @@ module GS4Analytics
                       rest_reason: Sequel.case({ { cycle_type: 'rest' } => :rest_reason },
                                                Sequel.function(:coalesce, reason, :rest_reason)))
         row = cycles.select(:cycle_type, :start_time, :duration_seconds).with_row_proc(STRING_KEYS).first
-        return row if row && row['duration_seconds'].to_i >= MIN_CYCLE_SECONDS
+        return row if row && (keep || row['duration_seconds'].to_i >= MIN_CYCLE_SECONDS)
 
         cycles.delete
         nil
@@ -805,6 +806,11 @@ module GS4Analytics
 
       def set_rest_reason(cycle_id, reason)
         db[:cycles].where(cycle_id: cycle_id).update(rest_reason: Util.norm(reason))
+      end
+
+      # A cycle's end fame from a reading that came after it ended (CycleManager.fame_read)
+      def late_fame(cycle_id, fame)
+        db[:cycles].where(cycle_id: cycle_id, fame_end: nil).exclude(end_time: nil).update(fame_end: fame)
       end
 
       # Rows written under a cycle dropped as too short (a bounty taken, an offer,
@@ -1763,6 +1769,7 @@ module GS4Analytics
           # the text no other player's words can reach it
           @readings << @block.merge(at: at, state: read)
           @read_at = at
+          CycleManager.fame_read(@block[:fame], at) if @block[:fame]
           @block = nil
         elsif text.strip.match?(STING_GONE_RE)
           @readings << { deaths_sting: 'None', at: Time.now.to_i }
@@ -1954,7 +1961,9 @@ module GS4Analytics
     # silvers." and "     It is waiting to be worked on." for each. Named, so
     # another player's list in the room isn't taken for yours.
     POOL_LIST_RE   = /\A(?:The )?(?<npc>[^,"]+?) says, "(?<name>[^,"]+), here's the list of boxes we have for you\./
-    POOL_BOX_RE    = /\A\s*\d+\.\s+.+ for [\d,]+ silvers?\.\s*\z/
+    # A box the locksmith has finished is listed without its tip ("97.  A
+    # copper-edged thanot box." then "It is ready to be RETURNED.")
+    POOL_BOX_RE    = /\A\s*\d+\.\s+.+?(?: for [\d,]+ silvers?)?\.\s*\z/
     POOL_STATUS_RE = /\A\s{3,}It (?<waiting>is waiting to be worked on)?/
     # A box turned away, the pool holding all it will for you. The worker says
     # it to the room, so it's yours only straight after your own offer.
@@ -3234,6 +3243,19 @@ module GS4Analytics
     class << self
       attr_reader :current_state, :current_cycle_id, :hunt_start_time, :rest_since
 
+      # An EXPERIENCE reading of +fame+ at +at+: the end of the cycle that just
+      # ended without one, when it came soon after and nothing has hunted since
+      def fame_read(fame, at)
+        due = @fame_due
+        return unless due && at >= due[:at]
+
+        @fame_due = nil
+        # a hunt going on now has added its own kills' fame to the reading
+        return if at - due[:at] > Vitals::FRESH_SECONDS || @current_state == :hunt
+
+        Database.async { Database.late_fame(due[:id], fame) }
+      end
+
       # +id+, or the cycle that took its time when it was dropped as too short
       def live_cycle_id(id)
         seen = {}
@@ -3283,9 +3305,17 @@ module GS4Analytics
          "Scripts: #{names.join('; ')}", "Bigshot status: #{bigshot_status.inspect}"]
       end
 
-      # The step of the rest now running: the first listed script running, or nil
+      # The step of the rest now running, or nil: of the listed scripts running,
+      # the one started last (the innermost: ebounty runs the whole rest and
+      # starts eherbs, ewaggle and go2 within it), the first listed of those
+      # seen starting together
       def rest_step
-        @cfg[:rest_steps].find { |script, _| running?(script) }&.last
+        steps = @cfg[:rest_steps]
+        running = steps.keys.select { |script| running?(script) }
+        return if running.empty?
+
+        seen = @step_seen || {}
+        steps[running.each_with_index.max_by { |script, index| [seen[script] || -Float::INFINITY, -index] }.first]
       end
 
       private
@@ -3313,6 +3343,7 @@ module GS4Analytics
         ShopWatcher.tick
         CombatManager.tick
         signals = read_signals
+        note_steps
         track_rest_step if @current_state == :rest
         # The checks a setting turns on can't stop the cycles being tracked:
         # one that fails is reported once and the state still moves
@@ -3370,11 +3401,22 @@ module GS4Analytics
 
       # Bigshot's own status, or nil when it isn't running: the global keeps
       # its last value only until bigshot's teardown, so it is trusted only
-      # while the script is alive
+      # while the script is alive. Bigshot says :resting as soon as a rest
+      # check passes, and can fight on after (a group member stunned, the
+      # fight in hand) until rest() starts, which takes down its hunt monitor
+      # hook first: :resting with that hook still up is still the hunt.
       def bigshot_status
         return unless @cfg[:bigshot_status] && Script.running?('bigshot')
 
-        $bigshot_status if defined?($bigshot_status)
+        status = $bigshot_status if defined?($bigshot_status)
+        status == :resting && bigshot_monitor? ? :hunting : status
+      end
+
+      # Bigshot's hunt monitor ("bigshot_monitor", named after the script) is
+      # up from the start of a hunt to the start of its rest
+      def bigshot_monitor?
+        names = Util.safely { DownstreamHook.list } || []
+        names.any? { |name| name.to_s.end_with?('_monitor') && name.to_s.include?('bigshot') }
       end
 
       def update_state(signals)
@@ -3400,7 +3442,7 @@ module GS4Analytics
         @last_bigshot_status = nil
         name_interrupting_scripts if @current_state == :hunt && target == :rest
         @last_step_at = nil
-        end_current_cycle
+        end_current_cycle(keep: target == :dead)
         @after_death = @current_state == :dead
         @current_state = target
         @hunt_start_time = target == :hunt ? Time.now.to_i : nil
@@ -3476,9 +3518,11 @@ module GS4Analytics
         id = Database.new_id
         # Read from the game before its script started (a death): named when it does
         @unnamed = trigger == type.to_s && SCRIPT_KEYS[type] ? type : nil
-        # A cycle dropped as too short leaves no gap: this one starts where it did
-        at = @carry_from || Time.now.to_i
-        @carry_from = nil
+        # A cycle dropped as too short leaves no gap: this one starts where it
+        # did; otherwise where the last one ended, when that was just now
+        now = Time.now.to_i
+        at = @carry_from || (@ended_at && now - @ended_at <= 1 ? @ended_at : now)
+        @carry_from = @ended_at = nil
         Database.async { Database.start_cycle(*row, id: id, at: at) }
         @current_cycle_id = id
         adopt_dropped(id)
@@ -3564,8 +3608,10 @@ module GS4Analytics
       end
 
       # Queued like the start; the rest steps go in the same job, since they
-      # are stored against the cycle's start time
-      def end_current_cycle
+      # are stored against the cycle's start time. +keep+: a cycle that ended
+      # in a death is kept however short, so the dead cycle starts at the death
+      # and a hunt that died in its first seconds still says so.
+      def end_current_cycle(keep: false)
         id = @current_cycle_id or return
 
         @current_cycle_id = nil
@@ -3575,8 +3621,10 @@ module GS4Analytics
         # until its next hunt, so the idle time after a rest would take it too.
         reason = @current_state == :hunt ? rest_reason : ''
         at = Time.now.to_i
+        # the next cycle starts at this second, not the one after (#start_new_cycle)
+        @ended_at = at
         # Database.end_cycle drops a cycle this short; the next one takes its time
-        short = @cycle_started_at && at - @cycle_started_at < Database::MIN_CYCLE_SECONDS
+        short = !keep && @cycle_started_at && at - @cycle_started_at < Database::MIN_CYCLE_SECONDS
         @carry_from = @cycle_started_at if short
         # Its rows go to the cycle that takes its time (#adopt_dropped)
         (@dropped_ids ||= []) << id if short
@@ -3591,9 +3639,12 @@ module GS4Analytics
         if @current_state == :hunt && !@carry_from
           @last_hunt = { id: id, reason: reason.empty? ? @cycle_reason.to_s : reason, at: at }
         end
+        # Fame is read only from EXPERIENCE, typed by the rest that follows
+        # (tablego, a few seconds in): the first reading after takes its place
+        @fame_due = vitals[:fame].nil? && !short ? { id: id, at: at } : nil
         who = @who
         Database.async do
-          row = Database.end_cycle(id, vitals, reason, at: at)
+          row = Database.end_cycle(id, vitals, reason, at: at, keep: keep)
           save_rest_steps(who, id, row['start_time'], steps) if row && steps
           Log.debug(row ? "Ended cycle (#{Util.hm(row['duration_seconds'])})" : 'Dropped a cycle too short to keep')
         end
@@ -3658,6 +3709,12 @@ module GS4Analytics
       # ----- rest step timing ------------------------------------------------
 
       # Credits the time since the last poll to the first listed script running
+      # When each rest-step script now running was first seen running
+      def note_steps
+        now = monotonic
+        @step_seen = running_steps.to_h { |script| [script, @step_seen&.[](script) || now] }
+      end
+
       def track_rest_step
         return unless @rest_cycle && @rest_cycle == @current_cycle_id
 

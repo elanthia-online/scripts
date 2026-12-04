@@ -88,6 +88,7 @@ class HookSet
   end
 
   def names = @hooks.keys
+  def list = @hooks.keys
   def priority(name) = @priorities[name]
 end
 DownstreamHook = HookSet.new
@@ -1503,15 +1504,10 @@ when 'cycle_edges'
   $rest_reason = 'wounded.'
   manager.send(:transition_to, :rest) # bigshot heads out to rest...
   rest = manager.current_cycle_id
-  # a bounty turned in and a task offered in those few seconds
-  A::Database.async do
-    A::Database.start_bounty(WHO, rest, 'cull', 'troll', 'crags', 5, id: 'short-bounty')
-    A::Database.record_silver(WHO, rest, 'bounty', 1500)
-  end
   manager.send(:transition_to, :dead) # ...and dies a few seconds later
   dead = manager.current_cycle_id
   A::Database.flush
-  short_rows = %w[bounties silver_events].map { |t| A::Database.one("SELECT cycle_id FROM #{t} WHERE cycle_id IN (?, ?)", rest, dead)&.[]('cycle_id') }
+  rest_row = A::Database.one('SELECT end_time FROM cycles WHERE cycle_id = ?', rest)
   ended = A::Database.one('SELECT end_time, rest_reason FROM cycles WHERE cycle_id = ?', hunt)
   died = A::Database.one('SELECT cycle_type, start_time FROM cycles WHERE cycle_id = ?', dead)
   # Revived: the rest that follows says it recovers from the death
@@ -1536,11 +1532,42 @@ when 'cycle_edges'
   A::Database.flush
   reason_of = ->(id) { A::Database.one('SELECT rest_reason FROM cycles WHERE cycle_id = ?', id)&.[]('rest_reason') }
   result['death'] = {
-    'hunt_reason' => ended['rest_reason'], 'short_rest_dropped' => A::Database.all('SELECT 1 FROM cycles WHERE cycle_id = ?', rest).empty?,
-    'short_rows_moved' => short_rows == [dead, dead] && manager.live_cycle_id(rest) == dead,
-    'no_gap' => died['start_time'] == ended['end_time'], 'dead' => died['cycle_type'],
+    'hunt_reason' => ended['rest_reason'], 'short_rest_kept' => !rest_row.nil?,
+    'no_gap' => !rest_row.nil? && died['start_time'] == rest_row['end_time'], 'dead' => died['cycle_type'],
     'after_death' => reason_of.call(recovery), 'midnight' => reason_of.call(cut), 'after_midnight' => reason_of.call(manager.current_cycle_id)
   }
+
+when 'late_fame'
+  # Fame is read only from EXPERIENCE, which the rest after a hunt types: the
+  # first reading after a cycle ended without one is its end
+  A::Database.connect!
+  manager = A::CycleManager
+  manager.instance_variable_set(:@cfg, A::Settings.load(WHO))
+  $read_at = nil
+  hunt_at = lambda do |ago|
+    id = A::Database.start_cycle(WHO, :hunt, 'bigshot', 'splinter_crags', {})
+    run_sql('UPDATE cycles SET start_time = ? WHERE cycle_id = ?', NOW - ago, id)
+    { :@current_state => :hunt, :@current_cycle_id => id, :@cycle_started_at => NOW - ago, :@who => WHO,
+      :@rest_steps => Hash.new(0.0) }.each { |name, value| manager.instance_variable_set(name, value) }
+    id
+  end
+  fame_of = ->(id) { A::Database.flush && A::Database.one('SELECT fame_end FROM cycles WHERE cycle_id = ?', id)['fame_end'] }
+  first = hunt_at.call(600)
+  manager.send(:end_current_cycle)
+  manager.instance_variable_set(:@current_state, :rest)
+  manager.fame_read(123_456, Time.now.to_i + 5)
+  manager.fame_read(999_999, Time.now.to_i + 9) # only the first reading after
+  # A reading that comes once the next hunt is under way counts that hunt's kills: not taken
+  second = hunt_at.call(600)
+  manager.send(:end_current_cycle)
+  manager.instance_variable_set(:@current_state, :hunt)
+  manager.fame_read(222_222, Time.now.to_i + 5)
+  # Nor one long after
+  third = hunt_at.call(600)
+  manager.send(:end_current_cycle)
+  manager.instance_variable_set(:@current_state, :rest)
+  manager.fame_read(333_333, Time.now.to_i + A::Vitals::FRESH_SECONDS + 5)
+  result = { 'fame' => [fame_of.call(first), fame_of.call(second), fame_of.call(third)] }
 
 when 'flap'
   # Bigshot starts and goes straight back to resting (still poisoned): the
@@ -1591,6 +1618,23 @@ when 'flap'
   result['cycles'] = A::Database.all('SELECT cycle_type, end_time - start_time >= 300 AS long, rest_reason FROM cycles ' \
                                      "WHERE cycle_type != 'idle' ORDER BY start_time").map(&:values)
   result['steps'] = A::Database.all('SELECT step, seconds FROM rest_steps WHERE cycle_id = ? ORDER BY step', rest).map(&:values)
+  # A few seconds idle between a hunt and a rest are dropped, the rest taking
+  # their time, and what was written in them (a bounty, its silver) goes with it
+  manager.send(:transition_to, :hunt)
+  backdate.call(600)
+  manager.send(:transition_to, :idle)
+  idle = manager.current_cycle_id
+  A::Database.async do
+    A::Database.start_bounty(WHO, idle, 'cull', 'troll', 'crags', 5, id: 'short-bounty')
+    A::Database.record_silver(WHO, idle, 'bounty', 1500)
+  end
+  manager.send(:transition_to, :rest)
+  after = manager.current_cycle_id
+  A::Database.flush
+  result['short_rows'] = [A::Database.one("SELECT cycle_id FROM bounties WHERE bounty_id = 'short-bounty'")['cycle_id'],
+                          A::Database.one("SELECT cycle_id FROM silver_events WHERE amount = 1500")['cycle_id']]
+  result['short_moved'] = A::Database.all('SELECT 1 FROM cycles WHERE cycle_id = ?', idle).empty? &&
+                          result.delete('short_rows') == [after, after] && manager.live_cycle_id(idle) == after
 
 when 'timeout_flap'
   # max_hunt_minutes asks for a rest (RELEASE) once; bigshot rests a few seconds and
@@ -1793,6 +1837,9 @@ when 'bigshot_status'
     'hunting'          => signals.call(['bigshot'], :hunting),
     'ready'            => signals.call(['bigshot'], :ready),
     'resting'          => signals.call(['bigshot'], :resting),
+    # still fighting: bigshot's hunt monitor is up until rest() takes it down
+    'resting_in_fight' => (DownstreamHook.add('custom/bigshot_monitor', ->(line) { line })
+                           signals.call(['bigshot'], :resting).tap { DownstreamHook.remove('custom/bigshot_monitor') }),
     'rest_stop'        => signals.call(['bigshot'], :rest_stop),
     'stale_after_exit' => signals.call([], :resting),
     'nil_status'       => signals.call(['bigshot'], nil)
@@ -1805,6 +1852,16 @@ when 'bigshot_status'
   $running = ['bigshot']
   $bigshot_status = :resting
   result['status_line'] = manager.status.last
+  # Rest steps: ebounty runs the whole rest and starts the others in it, so the
+  # step is the one started last; scripts seen starting together go by the list
+  step = lambda do |running|
+    $running = running
+    manager.send(:note_steps)
+    manager.rest_step
+  end
+  manager.instance_variable_set(:@step_seen, nil)
+  result['steps'] = [step.call(%w[ebounty go2]), step.call(%w[ebounty]), step.call(%w[ebounty eherbs]),
+                     step.call(%w[ebounty eherbs ewaggle]), step.call(%w[ebounty ewaggle]), step.call([])]
 
 when 'interrupted_hunt'
   # Another script (ebounty) stops bigshot to turn in a bounty: the trip is a rest, not idle
@@ -2728,6 +2785,8 @@ when 'pool'
             ' 2.  A battered tanik strongbox about 20 minutes ago for 750 silvers.',
             '[tsquelch3: End Squelching!]',
             '     It is waiting to be worked on.',
+            ' 3.  A copper-edged thanot box.',
+            '     It is ready to be RETURNED.',
             '10.  An iron-bound maple chest a few days ago for 750 silvers.',
             '     It has been opened.',
             '<prompt time="1794300000">&gt;</prompt>',
