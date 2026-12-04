@@ -388,9 +388,14 @@ module WebUIBeta
 
   # Whether custom/<f> is the user's original that was set aside as OLD_<f>,
   # put back by hand: its content matches the hash taken before the rename.
+  # The hash may be recorded under another spelling of the same file: on a
+  # case-insensitive volume, restoring OLD_Foo.lic makes Foo.lic, which is
+  # also custom/foo.lic.
   def original?(record, f)
-    sha = record['backup_sha'] && record['backup_sha'][f]
-    !sha.nil? && File.exist?(custom_path(f)) && sha256(custom_path(f)) == sha
+    return false unless File.exist?(custom_path(f))
+
+    sums = (record['backup_sha'] || {}).select { |b, _| b == f || (same_name?(b, f) && same_file?(b, f)) }.values
+    !sums.empty? && sums.include?(sha256(custom_path(f)))
   end
 
   # Records a backup and its content hash before the rename that makes it.
@@ -422,10 +427,12 @@ module WebUIBeta
 
   # Brings a record's backups in line with the disk after any interruption.
   # Returns [ok, vacated]: ok is false when the user must resolve a clash
-  # first; vacated lists names a dry run would have renamed away.
+  # first; vacated maps each recorded backup still at its original name to
+  # why it must be set aside. install_one renames those only once its
+  # download has succeeded, so a failed download leaves the original active.
   def reconcile(key, record, dry)
     ok = true
-    vacated = []
+    vacated = {}
     record['backups'].dup.each do |f|
       old = File.exist?(old_path(f))
       # Once the install completed (sha256 set), a backup sharing the installed
@@ -437,14 +444,7 @@ module WebUIBeta
         say "#{key}: custom/#{f} and custom/#{OLD_PREFIX}#{f} both exist; move one of them out of custom/ and run again."
         ok = false
       elsif !old && orig
-        reason = original?(record, f) ? 'your original is back in place' : 'finishing an interrupted run'
-        say "#{key}: #{reason}: renaming custom/#{f} to custom/#{OLD_PREFIX}#{f}."
-        if dry
-          vacated << f
-        else
-          record['backup_sha'][f] = sha256(custom_path(f))
-          File.rename(custom_path(f), old_path(f))
-        end
+        vacated[f] = original?(record, f) ? 'your original is back in place' : 'finishing an interrupted run'
       elsif !old
         say "#{key}: custom/#{OLD_PREFIX}#{f} is gone; nothing to restore for it."
         record['backups'].delete(f) unless dry
@@ -537,10 +537,10 @@ module WebUIBeta
       save_manifest(manifest) unless dry
     end
 
-    ok, vacated = record ? reconcile(key, record, dry) : [true, []]
+    ok, vacated = record ? reconcile(key, record, dry) : [true, {}]
     return :skipped unless ok
 
-    mine = record && File.exist?(custom_path(record['file'])) && vacated.none? { |f| same_file?(f, record['file']) }
+    mine = record && File.exist?(custom_path(record['file'])) && vacated.keys.none? { |f| same_file?(f, record['file']) }
     edited = mine && !ours?(record)
     if edited && !force
       say "#{name}: custom/#{record['file']} is not the copy this script installed (edited, or put back by hand); " \
@@ -548,10 +548,11 @@ module WebUIBeta
       return :skipped
     end
 
-    conflicts = same_name_files(key, record).reject { |f| vacated.include?(f) }
+    conflicts = same_name_files(key, record).reject { |f| vacated.key?(f) }
     # Current means the file on disk already holds this PR's copy under this
     # exact name; this also completes a write whose manifest save was lost.
-    if mine && !edited && record['file'] == name && file_blob(target) == entry['blob'] && conflicts.empty?
+    # A backup still waiting to be set aside goes through the full install.
+    if mine && !edited && record['file'] == name && file_blob(target) == entry['blob'] && conflicts.empty? && vacated.empty?
       unless dry
         record.merge!(entry.reject { |k, _| k == 'name' })
         record['sha256'] = sha256(target)
@@ -577,6 +578,17 @@ module WebUIBeta
     begin
       unless dry
         record ||= (manifest['scripts'][key] = entry.merge('file' => name, 'sha256' => nil, 'backups' => []))
+      end
+      # Backups already recorded, still at their original names: renamed only
+      # now that the download succeeded; undo puts them back if a step fails.
+      vacated.each do |f, reason|
+        say "#{name}: #{reason}: renaming custom/#{f} to custom/#{OLD_PREFIX}#{f}."
+        next if dry
+
+        (record['backup_sha'] ||= {})[f] = sha256(custom_path(f))
+        save_manifest(manifest)
+        File.rename(custom_path(f), old_path(f))
+        renamed << f
       end
       conflicts.each do |f|
         say "#{name}: renaming custom/#{f} to custom/#{OLD_PREFIX}#{f}."
