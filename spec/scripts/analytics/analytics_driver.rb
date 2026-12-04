@@ -549,7 +549,7 @@ when 'collector'
                      'They locate a pile of 5,000 coins on the floor, reclaiming them and returning to her.')
   DownstreamHook.run('You gather the remaining 250 coins from inside your box')
   # Coins off the floor (GET COINS); another line that only mentions coins isn't
-  DownstreamHook.run('You gather the remaining 1,234 coins.')
+  DownstreamHook.run('You gather the remaining 1,111 coins.')
   DownstreamHook.run('Bob says, "You gather the remaining 99 coins."')
   # A creature that melts when searched drops its coins and they're gathered
   # before the prompt: the corpse's silver, counted once with the kill. A second
@@ -570,10 +570,26 @@ when 'collector'
   DownstreamHook.run('A cave troll crumbles into a pile of dust.')
   DownstreamHook.run('<prompt time="1793074672">&gt;</prompt>')
   DownstreamHook.run('You gather the remaining 612 coins.')
-  # An ordinary corpse's silver goes to the purse: a pile the same size is floor silver
+  # A decay the words don't name, its coins rubbed up by a charm straight after:
+  # the corpse's silver, counted once with the kill
+  DownstreamHook.run('You search the hive thrall.')
+  DownstreamHook.run('He had 305 silvers on him.')
+  DownstreamHook.run('A disfigured hive thrall sags inward, the caustic fluids within him eating away at flesh and bone until only a ' \
+                     'grisly smudge remains.')
+  DownstreamHook.run('<prompt time="1793074672">&gt;</prompt>')
+  DownstreamHook.run('You summon a swarm of winged armored bugs from your shell fossil charm, which takes off in search of silvers.  They ' \
+                     'locate a stack of 305 coins on the floor, reclaiming them and returning to you.  The winged armored bugs retreat.')
+  DownstreamHook.run('You search the hive thrall.')
+  DownstreamHook.run('She had 406 silvers on her.')
+  DownstreamHook.run('A disfigured hive thrall shimmers oddly and is gone.')
+  DownstreamHook.run('<prompt time="1793074672">&gt;</prompt>')
+  DownstreamHook.run('You gather the remaining 406 coins.')
+  # An ordinary corpse's silver goes to the purse: a pile the same size, a
+  # minute or more later, is floor silver
   DownstreamHook.run('You search the hill troll.')
   DownstreamHook.run('He had 77 silvers on him.')
   DownstreamHook.run('<prompt time="1793074672">&gt;</prompt>')
+  A::SilverManager.instance_variable_get(:@dropped).map! { |(silver, until_at)| [silver, until_at - 61] }
   DownstreamHook.run('You gather the remaining 77 coins.')
   # A selling script reporting its own visits (only heard with track_shops off)
   A::Settings.instance_variable_set(:@current, cfg.merge(track_shops: false))
@@ -1350,7 +1366,8 @@ when 'other_towns'
     'The infernal death knight crumbles into a pile of dust.', '<prompt time="1793074672">&gt;</prompt>',
     'You search the tatterdemalion ghast.', 'He had 513 silvers on him.',
     'The tatterdemalion ghast fades into transparency, his remnants rapidly dissolving into the air.', '<prompt time="1793074672">&gt;</prompt>',
-    # an ordinary corpse: its 700 went to the purse, so the charm's 700 on the floor is floor silver
+    # an ordinary corpse's 700, rubbed for straight after: no decay named, but a pile its size this
+    # soon is its coins (as a hive thrall's "sags inward" is), counted with the kill
     'You search the hill troll.', 'He had 700 silvers on him.', '<prompt time="1793074672">&gt;</prompt>',
     'You summon a swarm of winged armored bugs from your shell fossil charm, which takes off in search of silvers.  They locate a ' \
     'stack of 322 coins on the ground, reclaiming them and returning to you.  The winged armored bugs retreat back inside the charm.',
@@ -1414,7 +1431,8 @@ when 'teller_listing'
   $bank_lines = ['You currently have the following amounts on deposit:', '      Bank A: 827,750', '      Bank B: 500,000',
                  '      Total: 1,327,750']
   A::SilverManager.take_snapshot
-  feed.call('You deposit your <a exist="1" noun="note">note</a> worth 9,000 into your account.  The teller carefully records ' \
+  # a mining or kraken chit reads as a note does
+  feed.call('You deposit your <a exist="1" noun="chit">chit</a> worth 9,000 into your account.  The teller carefully records ' \
             'the transaction and says, "Thank you, Splinter.  This brings your total to 836,750 silvers.  Have a nice day!"')
   settle.call
   result['after_snapshot'] = total.call
