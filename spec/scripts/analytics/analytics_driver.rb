@@ -1503,9 +1503,15 @@ when 'cycle_edges'
   $rest_reason = 'wounded.'
   manager.send(:transition_to, :rest) # bigshot heads out to rest...
   rest = manager.current_cycle_id
+  # a bounty turned in and a task offered in those few seconds
+  A::Database.async do
+    A::Database.start_bounty(WHO, rest, 'cull', 'troll', 'crags', 5, id: 'short-bounty')
+    A::Database.record_silver(WHO, rest, 'bounty', 1500)
+  end
   manager.send(:transition_to, :dead) # ...and dies a few seconds later
   dead = manager.current_cycle_id
   A::Database.flush
+  short_rows = %w[bounties silver_events].map { |t| A::Database.one("SELECT cycle_id FROM #{t} WHERE cycle_id IN (?, ?)", rest, dead)&.[]('cycle_id') }
   ended = A::Database.one('SELECT end_time, rest_reason FROM cycles WHERE cycle_id = ?', hunt)
   died = A::Database.one('SELECT cycle_type, start_time FROM cycles WHERE cycle_id = ?', dead)
   # Revived: the rest that follows says it recovers from the death
@@ -1531,6 +1537,7 @@ when 'cycle_edges'
   reason_of = ->(id) { A::Database.one('SELECT rest_reason FROM cycles WHERE cycle_id = ?', id)&.[]('rest_reason') }
   result['death'] = {
     'hunt_reason' => ended['rest_reason'], 'short_rest_dropped' => A::Database.all('SELECT 1 FROM cycles WHERE cycle_id = ?', rest).empty?,
+    'short_rows_moved' => short_rows == [dead, dead] && manager.live_cycle_id(rest) == dead,
     'no_gap' => died['start_time'] == ended['end_time'], 'dead' => died['cycle_type'],
     'after_death' => reason_of.call(recovery), 'midnight' => reason_of.call(cut), 'after_midnight' => reason_of.call(manager.current_cycle_id)
   }
@@ -1557,12 +1564,14 @@ when 'flap'
   manager.instance_variable_get(:@rest_steps)['eloot'] += 100.0
   manager.send(:transition_to, :hunt) # a second or two of bigshot...
   flap = manager.current_cycle_id
+  A::Database.async { A::Database.record_silver(WHO, flap, 'floor', 42) }
   manager.send(:transition_to, :rest) # ...and back to resting
   manager.instance_variable_get(:@rest_steps)['travel'] += 50.0
   A::Database.flush
   open_rest = A::Database.one('SELECT end_time FROM cycles WHERE cycle_id = ?', rest)
   result['rest'] = { 'resumed' => manager.current_cycle_id == rest, 'open' => open_rest['end_time'].nil?,
-                     'flap_dropped' => A::Database.all('SELECT 1 FROM cycles WHERE cycle_id = ?', flap).empty? }
+                     'flap_dropped' => A::Database.all('SELECT 1 FROM cycles WHERE cycle_id = ?', flap).empty?,
+                     'rows_moved' => A::Database.one('SELECT cycle_id FROM silver_events WHERE amount = 42')['cycle_id'] == rest }
   # The same for a hunt cut by a flap of rest: it goes on, without the reason it stopped for
   $rest_reason = ''
   manager.send(:transition_to, :hunt)
@@ -1901,8 +1910,10 @@ when 'town_bounty'
 
   # Seen while the work was still to do, then done and left waiting for the turn-in
   # for a long time (the log's 05:32 gem task: finished in seconds, rewarded 17 minutes later)
+  A::CycleManager.instance_variable_set(:@current_cycle_id, 'rest-seen')
   task.call(:gem, '', 'Solhaven', 9, 'piece of leopard skin jasper')
   manager.send(:check_task)
+  A::CycleManager.instance_variable_set(:@current_cycle_id, 'rest-turned-in')
   A::Database.flush
   recorded_while_not_hunting = A::Database.all('SELECT 1 FROM bounties').size
   task.call(:taskmaster)
@@ -1911,6 +1922,9 @@ when 'town_bounty'
   manager.send(:handle_reward, 1250, 1000, 4812)
   A::Database.flush
   gem = row.call(4812)
+  gem_cycles = [A::Database.one('SELECT cycle_id FROM bounties WHERE silver_reward = 4812')['cycle_id'],
+                A::Database.one("SELECT cycle_id FROM silver_events WHERE source_category = 'bounty' AND amount = 4812")['cycle_id']]
+  A::CycleManager.instance_variable_set(:@current_cycle_id, nil)
 
   # Seen, then removed (no task): the reward cannot be for it
   task.call(:herb, '', 'Vornavis', 4, 'blue moss')
@@ -1935,6 +1949,7 @@ when 'town_bounty'
     'recorded_while_not_hunting' => recorded_while_not_hunting,
     'gem'                        => gem.values_at('bounty_type', 'creature', 'area', 'count_required', 'status', 'silver_reward'),
     'received_before_completed'  => gem['received_time'] <= gem['completed_time'] - 900,
+    'gem_cycles'                 => gem_cycles,
     'targets'                    => [A::Util.bounty_target('gem', gem['creature'], gem['area']), A::Util.bounty_target('gem', '', 'Solhaven'),
                                      A::Util.bounty_target('herb', 'blue moss', 'Vornavis'), A::Util.bounty_target('cull', 'kobold', 'Icemule'),
                                      A::Util.bounty_target('gem', 'opal', ''), A::Util.bounty_target('escort', '', "Ta'Vaalor")],

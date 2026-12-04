@@ -555,6 +555,8 @@ module GS4Analytics
 
     # Cycles shorter than this are state flapping, not real hunts or rests
     MIN_CYCLE_SECONDS = 10
+    # The tables whose rows name their cycle, moved when it's dropped (#repoint_cycle)
+    CYCLE_ROW_TABLES = %i[bounties bounty_offers silver_events vendor_visits].freeze
     # A crash this recent: the readings at the next start are the crashed
     # cycle's end. A paid account absorbs 15 exp per 10 minutes logged out
     # (FLAG OFFLINEEXP, on by default), so up to 90 land on it
@@ -803,6 +805,13 @@ module GS4Analytics
 
       def set_rest_reason(cycle_id, reason)
         db[:cycles].where(cycle_id: cycle_id).update(rest_reason: Util.norm(reason))
+      end
+
+      # Rows written under a cycle dropped as too short (a bounty taken, an offer,
+      # silver, a shop stop in its few seconds) go to the cycle that took its
+      # time: the next one, or the one resumed after a flap
+      def repoint_cycle(from_ids, to_id)
+        CYCLE_ROW_TABLES.each { |table| db[table].where(cycle_id: from_ids).update(cycle_id: to_id) }
       end
 
       # An ended cycle carried on (CycleManager.resume_cycle): open again
@@ -1904,7 +1913,7 @@ module GS4Analytics
         end
         who = @who
         Database.async do
-          Database.record_vendor_visit(who, visit[:cycle_id], visit[:vendor], visit[:start], now, visit[:silver],
+          Database.record_vendor_visit(who, CycleManager.live_cycle_id(visit[:cycle_id]), visit[:vendor], visit[:start], now, visit[:silver],
                                        spent: visit[:spent], room_id: visit[:room_id], town: town_of(visit[:room]))
         end
       end
@@ -2696,8 +2705,9 @@ module GS4Analytics
         # still counts, so reward totals stay complete
         unless @bounty_id
           # Gem, herb and skin tasks are often finished in town without hunting,
-          # so describe it from the task the poll last saw
-          task, received_at = untracked_task
+          # so describe it from the task the poll last saw, filed under the
+          # cycle it was first seen in (the reward's silver is the turn-in's)
+          task, received_at, received_in = untracked_task
           @type = task ? task[:type] : 'untracked'
           start = [task ? task[:creature] : '', task ? task[:area] : '', task&.[](:count)]
           received_at ||= at
@@ -2712,7 +2722,7 @@ module GS4Analytics
         creature = @creature
         Database.async do
           Database.retype_bounty(id, type, creature) if retype
-          Database.start_bounty(who, cycle, type, *start, received_at: received_at, id: id) if start
+          Database.start_bounty(who, received_in || cycle, type, *start, received_at: received_at, id: id) if start
           Database.complete_bounty(id, silver, exp, bp, at: at)
           Database.record_silver(who, cycle, 'bounty', silver, bounty_type: type, at: at)
         end
@@ -2799,13 +2809,15 @@ module GS4Analytics
         Database.async { Database.link_offer(id, bounty_id) }
       end
 
-      # [task, when it was first seen] for a reward that arrived with no tracked bounty
+      # [task, when it was first seen, the cycle it was first seen in] for a
+      # reward that arrived with no tracked bounty
       def untracked_task
+        seen_in = CycleManager.live_cycle_id(@seen&.[](:cycle))
         live = task_info
-        return [live, @seen&.[](:at) || Time.now.to_i] if live
-        return [@seen[:task], @seen[:at]] if @seen
+        return [live, @seen&.[](:at) || Time.now.to_i, seen_in] if live
+        return [@seen[:task], @seen[:at], seen_in] if @seen
 
-        [nil, nil]
+        [nil, nil, nil]
       end
 
       def handle_abandon
@@ -2919,7 +2931,7 @@ module GS4Analytics
         same = @seen && @seen[:task].values_at(:type, :creature, :area) == task.values_at(:type, :creature, :area)
         # The count left only goes down, so the first one seen is closest to what was asked for
         task = task.merge(count: [@seen[:task][:count], task[:count]].compact.max) if same
-        @seen = { task: task, at: same ? @seen[:at] : Time.now.to_i }
+        @seen = same ? @seen.merge(task: task) : { task: task, at: Time.now.to_i, cycle: cycle_id }
       end
 
       def task_matches_tracked?(task)
@@ -3222,6 +3234,13 @@ module GS4Analytics
     class << self
       attr_reader :current_state, :current_cycle_id, :hunt_start_time, :rest_since
 
+      # +id+, or the cycle that took its time when it was dropped as too short
+      def live_cycle_id(id)
+        seen = {}
+        id = @replaced[id] while id && @replaced&.key?(id) && !seen[id] && (seen[id] = true)
+        id
+      end
+
       def start(who, cfg)
         @who = who
         @cfg = cfg
@@ -3462,6 +3481,7 @@ module GS4Analytics
         @carry_from = nil
         Database.async { Database.start_cycle(*row, id: id, at: at) }
         @current_cycle_id = id
+        adopt_dropped(id)
         @cycle_started_at = at
         @cycle_reason = nil
         if type == :rest && reason
@@ -3492,6 +3512,7 @@ module GS4Analytics
         # ended with is taken off; a rest keeps the one it started with.
         Database.async { Database.reopen_cycle(id, keep_reason: type != :hunt) }
         @current_cycle_id = id
+        adopt_dropped(id)
         @cycle_started_at = cycle[:started_at]
         @cycle_reason = type == :hunt ? nil : cycle[:reason]
         if type == :hunt
@@ -3506,6 +3527,20 @@ module GS4Analytics
         end
         link_silver
         Log.debug("Resumed the #{type} cycle")
+      end
+
+      # The cycles just dropped as too short: their rows, queued before the
+      # drop, are moved to +id+ after it, and an id still held elsewhere (a
+      # task first seen in one) is answered with +id+ (#live_cycle_id)
+      def adopt_dropped(id)
+        dropped = @dropped_ids
+        @dropped_ids = nil
+        return if dropped.nil? || dropped.empty?
+
+        @replaced ||= {}
+        dropped.each { |old| @replaced[old] = id }
+        @replaced.shift while @replaced.size > 50
+        Database.async { Database.repoint_cycle(dropped, id) }
       end
 
       def start_rest(cycle_id, alert: true)
@@ -3543,6 +3578,9 @@ module GS4Analytics
         # Database.end_cycle drops a cycle this short; the next one takes its time
         short = @cycle_started_at && at - @cycle_started_at < Database::MIN_CYCLE_SECONDS
         @carry_from = @cycle_started_at if short
+        # Its rows go to the cycle that takes its time (#adopt_dropped)
+        (@dropped_ids ||= []) << id if short
+        @dropped_ids = nil unless short
         steps = @rest_cycle == id && !@rest_steps.empty? ? @rest_steps.dup : nil
         @rest_cycle = nil if @rest_cycle == id
         # Kept so a flap (see resume_cycle) can carry it on

@@ -343,6 +343,10 @@ RSpec.describe 'analytics.lic' do
       expect(town['received_before_completed']).to be(true)
     end
 
+    it 'files the bounty under the cycle it was first seen in, and its silver under the turn-in' do
+      expect(town['gem_cycles']).to eq(%w[rest-seen rest-turned-in])
+    end
+
     it 'falls back to untracked when the task was removed, replaced or never seen' do
       expect(town['untracked']).to eq([9, 55, 100])
     end
@@ -1029,6 +1033,10 @@ RSpec.describe 'analytics.lic' do
       expect(edges['death'].values_at('short_rest_dropped', 'no_gap', 'dead')).to eq([true, true, 'dead'])
     end
 
+    it 'moves what was written under a dropped cycle to the one that took its time' do
+      expect(edges['death']['short_rows_moved']).to be(true)
+    end
+
     it 'gives the rest after a death, and a hunt cut at midnight, a reason' do
       expect(edges['death'].values_at('after_death', 'midnight', 'after_midnight')).to eq(['after death', 'midnight', nil])
     end
@@ -1075,7 +1083,7 @@ RSpec.describe 'analytics.lic' do
     subject(:flap) { result('flap') }
 
     it 'carries on the rest before it, rather than starting a second one' do
-      expect(flap['rest']).to eq('resumed' => true, 'open' => true, 'flap_dropped' => true)
+      expect(flap['rest']).to eq('resumed' => true, 'open' => true, 'flap_dropped' => true, 'rows_moved' => true)
     end
 
     it 'keeps the rest steps from before the flap' do
