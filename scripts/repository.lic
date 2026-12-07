@@ -9,10 +9,15 @@
  maintained by: Tillmen, EO team, SpiffyJr
           game: any
           tags: core
-      required: Lich > 5.0.1
-       version: 2.77
+      required: Lich >= 5.19.0
+       version: 2.78
 
   changelog:
+    2.78 (2026-12-06):
+      Clearer message when the repository server is down, with working JINX commands to use instead
+      Give up after a short wait when the server stops answering, instead of hanging (and holding up login)
+      Report a connection dropped partway through a download or the list, instead of a script error or saying scripts are up to date
+      Requires Lich 5.19.0 or newer
     2.77 (2026-11-11):
       logxml.lic is no longer a default or core script: it left the repository, and ;log --xml writes the XML log
     2.76 (2026-10-07):
@@ -54,6 +59,7 @@ rescue LoadError
   exit
 end
 
+require 'socket'
 require 'openssl'
 require 'digest/md5'
 
@@ -73,6 +79,17 @@ module RepositoryTillmen
   @client_version = get_script_version
   @hostname = 'repo.lichproject.org'
   @port = 7157
+  # Seconds to wait to look up and connect to the server, and for each read or
+  # write after that, so an unresponsive server can't hold up login
+  @connect_timeout = 10
+  @io_timeout = 30
+  # The reply to an upload waits while the server checks the whole file, so it
+  # gets longer
+  @upload_reply_timeout = 300
+  # Errors that mean the server went away or stopped answering partway through a
+  # request
+  @network_errors = [EOFError, IO::TimeoutError, Errno::ECONNRESET, Errno::ECONNABORTED,
+                     Errno::EPIPE, Errno::ETIMEDOUT, OpenSSL::SSL::SSLError]
 
   @ca_cert = OpenSSL::X509::Certificate.new(
     "-----BEGIN CERTIFICATE-----\n" \
@@ -100,7 +117,8 @@ module RepositoryTillmen
   )
 
   class << self
-    attr_reader :client_version, :hostname, :port, :ca_cert
+    attr_reader :client_version, :hostname, :port, :ca_cert, :connect_timeout, :io_timeout, :upload_reply_timeout,
+                :network_errors
   end
 
   # Command line parser
@@ -238,6 +256,9 @@ module RepositoryTillmen
   # Network connection handler
   class Connection
     @jinx_context = {}
+    # Hints for the request in progress, in case the connection is lost after it
+    # was made
+    @connected_hints = []
 
     class << self
       attr_accessor :jinx_context
@@ -267,7 +288,9 @@ module RepositoryTillmen
         ssl_context.verify_mode = verify_mode
       end
 
-      socket = TCPSocket.new(RepositoryTillmen.hostname, RepositoryTillmen.port)
+      socket = Socket.tcp(RepositoryTillmen.hostname, RepositoryTillmen.port,
+                          open_timeout: RepositoryTillmen.connect_timeout)
+      socket.timeout = RepositoryTillmen.io_timeout
       ssl_socket = OpenSSL::SSL::SSLSocket.new(socket, ssl_context)
       ssl_socket.connect
 
@@ -284,38 +307,91 @@ module RepositoryTillmen
       end
 
       ssl_socket.define_singleton_method(:geth) do
+        line = gets
+        # The server closed the connection without replying
+        raise EOFError, 'connection closed by the server' if line.nil?
+
         hash = {}
-        gets.scan(/[^\t]+\t[^\t]+(?:\t|\n)/).each do |s|
+        line.scan(/[^\t]+\t[^\t]+(?:\t|\n)/).each do |s|
           parts = s.chomp.split("\t")
           hash[parts[0].downcase] = parts[1]
         end
         hash
       end
 
+      # Read a reply body of a known size; a short read means the server closed
+      # the connection partway through
+      ssl_socket.define_singleton_method(:read_exactly) do |size|
+        data = read(size)
+        raise EOFError, 'connection closed during the reply' unless data && data.bytesize == size
+
+        data
+      end
+
+      ssl_socket.define_singleton_method(:geth_after_upload) do
+        io.timeout = RepositoryTillmen.upload_reply_timeout
+        geth
+      ensure
+        io.timeout = RepositoryTillmen.io_timeout
+      end
+
       ssl_socket.define_singleton_method(:puth) do |h|
         puts h.to_a.flatten.join("\t")
       end
 
+      @connected_hints = @jinx_context[:hints].to_a
       [ssl_socket, socket]
     rescue => e
-      echo "error connecting to server: #{e}"
-
-      if @jinx_context[:show_alternative] && @jinx_context[:command] && @jinx_context[:filename]
-        echo "Alternatively: You can use JINX while REPOSITORY is currently unavailable"
-        echo "Syntax: #{$clean_lich_char}jinx #{@jinx_context[:command]} #{@jinx_context[:filename]}"
-      end
+      report_unavailable(e)
+      show_hints(@jinx_context[:hints].to_a)
 
       ssl_socket.close rescue nil
       socket.close rescue nil
       exit
     end
 
-    def self.set_jinx_context(command: nil, filename: nil)
-      @jinx_context = {
-        show_alternative: !command.nil? && !filename.nil?,
-        command: command,
-        filename: filename
-      }
+    # Tell the player the repository server can't be reached, and why
+    def self.report_unavailable(error)
+      echo "error: can't reach the script repository at #{RepositoryTillmen.hostname} (#{failure_reason(error)})"
+      echo 'The repository server may be down. Try again later.'
+    end
+
+    # The server stopped answering or closed the connection partway through
+    def self.report_lost(error)
+      echo "error: lost the connection to the script repository at #{RepositoryTillmen.hostname} (#{failure_reason(error)})"
+      echo 'The repository server may be down. Try again later.'
+      show_hints(@connected_hints)
+    end
+
+    def self.show_hints(hints)
+      return if hints.empty?
+
+      echo 'In the meantime, you can try JINX, which downloads from other servers:'
+      # A label goes before the command, so the command can be copied as is
+      hints.each do |hint|
+        label, args = hint.is_a?(Array) ? hint : [nil, hint]
+        echo "  #{"#{label}: " if label}#{$clean_lich_char}jinx #{args}"
+      end
+    end
+
+    def self.failure_reason(error)
+      if error.is_a?(Errno::ECONNREFUSED)
+        'connection refused'
+      elsif error.is_a?(Errno::ETIMEDOUT) || error.is_a?(IO::TimeoutError)
+        'no response from the server'
+      elsif error.is_a?(SocketError)
+        "could not look up #{RepositoryTillmen.hostname}"
+      else
+        error.message
+      end
+    end
+
+    # JINX commands to suggest if the server can't be reached. Pass command and
+    # filename for one file, or hints for a list: each hint is the JINX
+    # arguments, or a [label, arguments] pair.
+    def self.set_jinx_context(command: nil, filename: nil, hints: nil)
+      hints ||= command && filename ? ["#{command} #{filename}"] : []
+      @jinx_context = { hints: hints }
     end
 
     def self.clear_jinx_context
@@ -508,7 +584,7 @@ module RepositoryTillmen
     end
 
     def read_response_data(ssl_socket, response)
-      data = ssl_socket.read(response['size'].to_i)
+      data = ssl_socket.read_exactly(response['size'].to_i)
 
       if response['compression'] == 'gzip'
         data = decompress_gzip(data)
@@ -1434,7 +1510,7 @@ module RepositoryTillmen
           ssl_socket.write(f.read(remainder)) unless remainder == 0
         end
 
-        response = ssl_socket.geth
+        response = ssl_socket.geth_after_upload
 
         echo "warning: server says: #{response['warning']}" if response['warning']
 
@@ -1524,7 +1600,7 @@ module RepositoryTillmen
           ssl_socket.write(f.read(remainder)) unless remainder == 0
         end
 
-        response = ssl_socket.geth
+        response = ssl_socket.geth_after_upload
 
         echo "warning: server says: #{response['warning']}" if response['warning']
 
@@ -1624,7 +1700,7 @@ module RepositoryTillmen
         ssl_socket.write(f.read(remainder)) unless remainder == 0
       end
 
-      response = ssl_socket.geth
+      response = ssl_socket.geth_after_upload
 
       echo "warning: server says: #{response['warning']}" if response['warning']
 
@@ -1882,7 +1958,11 @@ module RepositoryTillmen
         request['current-md5sum'] = Digest::MD5.file(current_map).to_s
       end
 
-      Connection.set_jinx_context(command: 'update', filename: 'mapdb.json')
+      # download-updates sets its own, longer list of hints; keep it
+      outer_jinx_context = Connection.jinx_context
+      if outer_jinx_context[:hints].to_a.empty?
+        Connection.set_jinx_context(command: 'update', filename: 'mapdb.json')
+      end
 
       ssl_socket, socket = Connection.connect(force: @options.force)
 
@@ -1908,7 +1988,7 @@ module RepositoryTillmen
         echo 'done'
         true
       ensure
-        Connection.clear_jinx_context
+        Connection.jinx_context = outer_jinx_context
         ssl_socket.close rescue nil
         socket.close rescue nil
       end
@@ -1999,9 +2079,9 @@ module RepositoryTillmen
 
       # Download to temp file
       File.open(temp_filename, 'wb') do |f|
-        (response['size'] / 1_000_000).times { f.write(ssl_socket.read(1_000_000)) }
+        (response['size'] / 1_000_000).times { f.write(ssl_socket.read_exactly(1_000_000)) }
         remainder = response['size'] % 1_000_000
-        f.write(ssl_socket.read(remainder)) unless remainder == 0
+        f.write(ssl_socket.read_exactly(remainder)) unless remainder == 0
       end
 
       # Decompress if needed
@@ -2092,9 +2172,9 @@ module RepositoryTillmen
       end
 
       File.open(temp_filename, 'wb') do |f|
-        (response['size'] / 1_000_000).times { f.write(ssl_socket.read(1_000_000)) }
+        (response['size'] / 1_000_000).times { f.write(ssl_socket.read_exactly(1_000_000)) }
         remainder = response['size'] % 1_000_000
-        f.write(ssl_socket.read(remainder)) unless remainder == 0
+        f.write(ssl_socket.read_exactly(remainder)) unless remainder == 0
       end
 
       if response['compression'] == 'gzip'
@@ -2188,9 +2268,9 @@ module RepositoryTillmen
       echo "downloading #{response['file']}..."
 
       File.open(temp_filename, 'wb') do |f|
-        (response['size'] / 1_000_000).times { f.write(ssl_socket.read(1_000_000)) }
+        (response['size'] / 1_000_000).times { f.write(ssl_socket.read_exactly(1_000_000)) }
         remainder = response['size'] % 1_000_000
-        f.write(ssl_socket.read(remainder)) unless remainder == 0
+        f.write(ssl_socket.read_exactly(remainder)) unless remainder == 0
       end
 
       if Digest::MD5.file(temp_filename).to_s != response['md5sum']
@@ -2455,6 +2535,7 @@ module RepositoryTillmen
 
     def execute_list
       check_no_arguments
+      Connection.set_jinx_context(hints: ['list', 'search NAME'])
       list = repo_list.fetch_list
       list = repo_list.add_comments_to_list(list)
       list = list_processor.filter_list(list)
@@ -2583,7 +2664,7 @@ module RepositoryTillmen
           exit
         end
 
-        data = ssl_socket.read(response['size'].to_i)
+        data = ssl_socket.read_exactly(response['size'].to_i)
 
         list.unshift(original_headers)
         output = "\n#{list_processor.format_list(list)}\n\n"
@@ -2611,7 +2692,7 @@ module RepositoryTillmen
       check_single_argument
 
       # Set JINX context early, before any connection attempts
-      Connection.set_jinx_context(command: 'download', filename: @parser.arguments[0])
+      Connection.set_jinx_context(command: 'update', filename: @parser.arguments[0])
 
       list = find_matching_files(@parser.arguments[0])
       headers = list.shift
@@ -2635,7 +2716,7 @@ module RepositoryTillmen
       end
 
       # Update with actual resolved filename
-      Connection.set_jinx_context(command: 'download', filename: file)
+      Connection.set_jinx_context(command: 'update', filename: file)
 
       echo "downloading #{file} in 3 seconds... (;k repository to cancel)"
       sleep 3
@@ -2659,6 +2740,11 @@ module RepositoryTillmen
 
       Settings['updatable'][:scripts] ||= []
       Settings['updatable'][:mapdb] ||= {}
+
+      hints = []
+      hints << ['map database', 'update mapdb.json'] if Settings['updatable'][:mapdb][XMLData.game]
+      hints << ["each script in #{$clean_lich_char}repository show-updatable", 'update SCRIPTNAME'] unless Settings['updatable'][:scripts].empty?
+      Connection.set_jinx_context(hints: hints)
 
       if Settings['updatable'][:mapdb][XMLData.game]
         downloader.download_mapdb
@@ -2783,6 +2869,7 @@ module RepositoryTillmen
         exit
       end
 
+      Connection.set_jinx_context(hints: ['list', 'search NAME'])
       list = repo_list.fetch_list
       list = repo_list.add_comments_to_list(list)
       RepositoryGUI::Setup.new(list)
@@ -3060,4 +3147,8 @@ RepositoryTillmen::SettingsManager.initialize_settings
 
 tillmen_repository_parser = RepositoryTillmen::CommandParser.new(script.vars[1..-1])
 tillmen_repository_executor = RepositoryTillmen::CommandExecutor.new(tillmen_repository_parser)
-tillmen_repository_executor.execute
+begin
+  tillmen_repository_executor.execute
+rescue *RepositoryTillmen.network_errors => e
+  RepositoryTillmen::Connection.report_lost(e)
+end
