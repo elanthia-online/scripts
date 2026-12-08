@@ -430,6 +430,12 @@ RSpec.describe EtrawlSpec::Harness::ManaTrawl do
       expect(described_class.find_container('cloak')).to be_nil
     end
 
+    it 'does not offer a held container, since unpacking needs both hands' do
+      harness::GameObj.inv = [backpack]
+      harness::GameObj.right_hand = obj.new('102', 'satchel', 'black silk satchel')
+      expect(described_class.find_container('satchel')).to be_nil
+    end
+
     it 'encodes the help so its <name> placeholders are shown, not eaten as XML' do
       harness::Lich::Messaging.output.clear
       described_class.show_help
