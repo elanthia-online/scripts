@@ -112,7 +112,7 @@ RSpec.describe EtrawlSpec::Harness::ManaTrawl do
     end
 
     it 'reads every catch tier' do
-      ['Shallow Cast', 'Favored Cast', 'Fair Catch', 'Grand Reel', 'Deep Bounty', 'Lustrous Haul', 'Gilded Catch'].each do |tier|
+      described_class::CATCH_TIERS.each_key do |tier|
         expect("** You won a #{tier}! **"[described_class::CATCH, :tier]).to eq(tier)
       end
     end
@@ -434,6 +434,25 @@ RSpec.describe EtrawlSpec::Harness::ManaTrawl do
       harness::Lich::Messaging.output.clear
       described_class.show_help
       expect(harness::Lich::Messaging.output.last).to include(';etrawl set container &lt;name&gt;').and include('&lt;number&gt;')
+    end
+
+    it 'labels catches with their prize tier' do
+      expect(described_class.catch_label('Shallow Cast')).to eq('Shallow Cast (T1)')
+      expect(described_class.catch_label('Fair Catch')).to eq('Fair Catch (T2)')
+      expect(described_class.catch_label('Favored Cast')).to eq('Favored Cast (T3)')
+      expect(described_class.catch_label('Grand Reel')).to eq('Grand Reel (T4)')
+      expect(described_class.catch_label('Lustrous Haul')).to eq('Lustrous Haul (T5)')
+      expect(described_class.catch_label('Gilded Catch')).to eq('Gilded Catch (T6)')
+      expect(described_class.catch_label('Unknown')).to eq('Unknown')
+    end
+
+    it 'shows the tier next to each catch in the stats' do
+      allow(described_class).to receive(:log_path).and_return('etrawl.csv')
+      described_class.stats['catches'].merge!('Shallow Cast' => 4, 'Grand Reel' => 1)
+      harness::Lich::Messaging.output.clear
+      described_class.show_stats
+
+      expect(harness::Lich::Messaging.output.last).to include('      4  Shallow Cast (T1)').and include('      1  Grand Reel (T4)')
     end
 
     it 'quotes CSV fields only when needed' do
