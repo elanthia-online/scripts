@@ -446,13 +446,15 @@ RSpec.describe EtrawlSpec::Harness::ManaTrawl do
       expect(described_class.catch_label('Unknown')).to eq('Unknown')
     end
 
-    it 'shows the tier next to each catch in the stats' do
+    it 'shows the catches highest tier first, each with its tier' do
       allow(described_class).to receive(:log_path).and_return('etrawl.csv')
-      described_class.stats['catches'].merge!('Shallow Cast' => 4, 'Grand Reel' => 1)
+      described_class.stats['catches'].merge!('Shallow Cast' => 4, 'Mystery Catch' => 2, 'Grand Reel' => 1, 'Fair Catch' => 3, 'Favored Cast' => 4)
       harness::Lich::Messaging.output.clear
       described_class.show_stats
 
-      expect(harness::Lich::Messaging.output.last).to include('      4  Shallow Cast (T1)').and include('      1  Grand Reel (T4)')
+      catches = harness::Lich::Messaging.output.last[/Catches:\n(.*?)\n\n/m, 1].lines.map(&:strip)
+      # Highest tier first, unknown catches last.
+      expect(catches).to eq(['1  Grand Reel (T4)', '4  Favored Cast (T3)', '3  Fair Catch (T2)', '4  Shallow Cast (T1)', '2  Mystery Catch'])
     end
 
     it 'quotes CSV fields only when needed' do
