@@ -154,7 +154,9 @@ RSpec.describe EtrawlSpec::Harness::ManaTrawl do
 
   # A scripted game: each command gets the next reply queued for it (nil when
   # none is queued or the reply doesn't match the pattern, as a timeout), and
-  # get? hands out the lines that follow a waggle.
+  # get? hands out the lines that follow a waggle. Hands follow the commands:
+  # a successful GET (or a :silent one, which sends no text, as the game does
+  # for some container GETs) puts the item in a hand, and PUT/DROP empty it.
   let(:sent) { [] }
   let(:replies) { Hash.new { |hash, key| hash[key] = [] } }
   let(:stream) { [] }
@@ -172,11 +174,13 @@ RSpec.describe EtrawlSpec::Harness::ManaTrawl do
     described_class.instance_variable_set(:@attempts_left, nil)
 
     game = self
-    described_class.define_singleton_method(:dothistimeout) do |command, _timeout, pattern|
+    described_class.define_singleton_method(:dothistimeout) do |command, _timeout, pattern, interrupt: nil|
       game.sent << command
       reply = game.replies.find { |prefix, _| command.start_with?(prefix) }&.last&.shift
       reply = reply.call if reply.respond_to?(:call)
-      reply&.match?(pattern) ? reply : nil
+      game.update_hands(command, reply)
+      next nil if interrupt&.call
+      reply.is_a?(String) && reply.match?(pattern) ? reply : nil
     end
     described_class.define_singleton_method(:get?) { game.stream.shift }
     described_class.define_singleton_method(:msg) { |type, text| game.messages << [type, text] }
@@ -189,6 +193,22 @@ RSpec.describe EtrawlSpec::Harness::ManaTrawl do
   end
 
   def pulls = messages.select { |type, _| type == :pull }.map(&:last)
+
+  # @param command [String] what the script sent
+  # @param reply [String, Symbol, nil] the scripted reply
+  def update_hands(command, reply)
+    id = command[/\A(?:get|put|drop) #(\d+)/, 1] or return
+    hands = EtrawlSpec::Harness::GameObj
+    if command.start_with?('get')
+      return unless reply == :silent || reply.to_s.match?(described_class::GOT)
+
+      item = hands.contents.values.flatten.find { |o| o.id == id }
+      hands.right_hand ? hands.left_hand = item : hands.right_hand = item
+    elsif reply.to_s.match?(/\AYou (?:put|toss|drop)/)
+      hands.right_hand = nil if hands.right_hand&.id == id
+      hands.left_hand = nil if hands.left_hand&.id == id
+    end
+  end
 
   describe '.play' do
     before do
@@ -275,6 +295,42 @@ RSpec.describe EtrawlSpec::Harness::ManaTrawl do
       expect(sent.last).to eq('put #200 in #100')
     end
 
+    context 'when the box contents never show up' do
+      let(:empty_reply) { 'You try to empty the contents of your saltglass-lined box into your heavy backpack' }
+
+      before do
+        harness::GameObj.contents.delete(box.id)
+        # Don't sit out the real 3-second wait for contents that never come.
+        allow(described_class).to receive(:wait_for).and_return(false)
+      end
+
+      it 'empties the box into the container, checks it is empty, then drops it' do
+        replies['empty #200'] << "#{empty_reply}, and everything falls in quite nicely."
+        replies['look in #200'] << 'There is nothing in there.'
+        expect(described_class.unpack(box, 'Fair Catch')).to eq(['unknown (from saltglass-lined box)'])
+        expect(sent).to eq(['open #200', 'look in #200', 'empty #200 in #100', 'look in #200', 'drop #200'])
+      end
+
+      [
+        ['the container is full', ', but nothing will fit.'],
+        ['only some of it fits', ', but you fill up the backpack with 1 item, leaving the rest in the box.'],
+        ['the game does not answer', nil]
+      ].each do |label, ending|
+        it "pauses instead of dropping the box when #{label}" do
+          replies['empty #200'] << "#{empty_reply}#{ending}" if ending
+          expect { described_class.unpack(box, 'Fair Catch') }.to raise_error('paused')
+          expect(sent).not_to include('drop #200')
+        end
+      end
+
+      it 'pauses when the EMPTY looks fine but the box is not empty after all' do
+        replies['empty #200'] << "#{empty_reply}, and everything falls in quite nicely."
+        replies['look in #200'] << 'In the saltglass-lined box you see a vissi extractor.'
+        expect { described_class.unpack(box, 'Fair Catch') }.to raise_error('paused')
+        expect(sent).not_to include('drop #200')
+      end
+    end
+
     it 'pauses instead of dropping a box it could not empty' do
       replies['get #202'].clear
       expect { described_class.unpack(box, 'Fair Catch') }.to raise_error('paused')
@@ -309,6 +365,34 @@ RSpec.describe EtrawlSpec::Harness::ManaTrawl do
       expect(described_class.stats['traded_aevit']).to eq(30)
       expect(described_class.pending_trades).to be_empty
       expect(messages).to include(['info', 'Traded for 30 aevit.'])
+    end
+
+    it 'trades a prize whose GET sends no text, only the hand update' do
+      replies['get #201'].replace([:silent])
+      replies['ask #300'].push(lines[:confirm], lines[:paid])
+      described_class.trade_pending
+
+      expect(sent).to eq(['look in #100', 'get #201 from #100', 'ask #300 about trade', 'ask #300 about trade'])
+      expect(described_class.stats['traded_aevit']).to eq(30)
+    end
+
+    it 'puts back anything already in your hands before the next GET' do
+      leftover = obj.new('202', 'flakes', 'ruby red fish flakes')
+      harness::GameObj.right_hand = leftover
+      replies['put #202'] << 'You put some ruby red fish flakes in your heavy backpack.'
+      replies['ask #300'].push(lines[:confirm], lines[:paid])
+      described_class.trade_pending
+
+      expect(sent.first(3)).to eq(['look in #100', 'put #202 in #100', 'get #201 from #100'])
+      expect(described_class.pending_trades).to be_empty
+    end
+
+    it 'keeps a prize it could not pick up on the list' do
+      replies['get #201'].replace(['You need a free hand to pick that up.'])
+      described_class.trade_pending
+
+      expect(sent).not_to include('ask #300 about trade')
+      expect(described_class.pending_trades).to eq(['201'])
     end
 
     it 'puts a refused prize back and drops it from the list' do

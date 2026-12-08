@@ -26,8 +26,8 @@ module ManaTrawl
     POOL_ROOM_IDS POOL_ROOM_ID TRADE_ROOM_ID RESULT_TIMEOUT TRADE_TIERS NEVER_TRADE
     WAGGLE_RESPONSE NEW_ENTRY ATTEMPTS_LEFT NO_AEVARCH NO_POOL
     CONSOLATION CATCH HANDOFF
-    OPEN_RESPONSE OPENED LOOK_RESPONSE LOOK_EMPTY GET_RESPONSE GOT
-    PUT_RESPONSE PUT_OK PUT_FULL EMPTY_RESPONSE DROP_RESPONSE
+    OPEN_RESPONSE OPENED LOOK_RESPONSE LOOK_EMPTY GET_RESPONSE GET_FAILED GOT
+    PUT_RESPONSE PUT_OK PUT_FULL EMPTIED EMPTY_RESPONSE DROP_RESPONSE
     TRADE_ASK_RESPONSE TRADE_CONFIRM TRADE_REFUSED TRADE_PAID
     DEFAULT_STATS HELP
   ].each { |name| remove_const(name) if const_defined?(name, false) }
@@ -71,11 +71,19 @@ module ManaTrawl
   LOOK_EMPTY     = /^There is nothing in there\.|^There is nothing in it\./
   LOOK_RESPONSE  = Regexp.union(/^(?:In|On) the .+?(?: you see .+|:)$/, LOOK_EMPTY, /What were you referring to/)
   GOT            = /^You (?:remove|grab|take|pick up)\b/
-  GET_RESPONSE   = Regexp.union(GOT, /^Get what\?|What were you referring to/)
+  # A GET from your own containers can come back with no text at all, only
+  # the hand update, so the hand is what decides (see .take).
+  GET_FAILED     = /^Get what\?|What were you referring to|You need a free hand/
+  GET_RESPONSE   = Regexp.union(GOT, GET_FAILED)
   PUT_OK         = /^You (?:put|place|tuck|slip|add)\b/
   PUT_FULL       = /won't fit|is full|no room|can't fit|too full/
   PUT_RESPONSE   = Regexp.union(PUT_OK, PUT_FULL, /What were you referring to|can't put/)
-  EMPTY_RESPONSE = /everything falls in|won't fit|You try to empty|nothing in|What were you referring to/
+  # EMPTY always answers "You try to empty the contents of your box into your
+  # <container>, ..."; only these endings leave the box empty. Others are
+  # "but nothing will fit", "but you fill up the <container> with N items,
+  # leaving the rest in the box" and "but you can't quite get one item to come out".
+  EMPTIED        = /and everything falls in quite nicely\.|but nothing comes out\./
+  EMPTY_RESPONSE = /You try to empty the contents|What were you referring to/
   DROP_RESPONSE  = /^You (?:toss aside|drop|throw away|discard)|What were you referring to/
 
   # --- TRADING ---------------------------------------------------------------
@@ -418,21 +426,34 @@ module ManaTrawl
     wait_for(3) { prize.contents&.any? } unless look.nil? || look.match?(LOOK_EMPTY)
     contents = prize.contents || []
 
-    found = []
     if contents.empty? && look && !look.match?(LOOK_EMPTY)
       # The contents never showed up; empty the box straight into the container.
-      dothistimeout("empty ##{prize.id} in ##{@container.id}", 5, EMPTY_RESPONSE)
-      found << "unknown (from #{prize.name})"
+      emptied = empty_into_container(prize)
+      dispose(prize, emptied ? [] : ['something'])
+      return emptied ? ["unknown (from #{prize.name})"] : []
     end
+
+    found = []
     left_behind = contents.reject do |item|
-      next false unless dothistimeout("get ##{item.id} from ##{prize.id}", 5, GET_RESPONSE)&.match?(GOT)
+      next false unless take(item, prize)
 
       found << item.name if stow_prize(item, tier)
       true
     end
 
-    dispose(prize, left_behind)
+    dispose(prize, left_behind.map(&:name))
     found
+  end
+
+  # EMPTYs a box into the container, then looks again to be sure it is empty,
+  # since a full container leaves the rest in the box.
+  #
+  # @param box [GameObj]
+  # @return [Boolean] true only when the box is confirmed empty
+  def self.empty_into_container(box)
+    return false unless dothistimeout("empty ##{box.id} in ##{@container.id}", 5, EMPTY_RESPONSE)&.match?(EMPTIED)
+
+    dothistimeout("look in ##{box.id}", 5, LOOK_RESPONSE)&.match?(LOOK_EMPTY) || false
   end
 
   # @param item [GameObj]
@@ -450,11 +471,11 @@ module ManaTrawl
   # GameObj contents still list what was taken; trust the GETs instead.
   #
   # @param box [GameObj] an opened prize box
-  # @param left_behind [Array<GameObj>] items the script could not take out
+  # @param left_behind [Array<String>] names of what the script could not take out
   # @return [void]
   def self.dispose(box, left_behind)
     unless left_behind.empty?
-      msg('error', "Your #{box.name} still has #{left_behind.map(&:name).join(', ')} in it. Empty it, then ;unpause etrawl.")
+      msg('error', "Your #{box.name} still has #{left_behind.join(', ')} in it. Empty it, then ;unpause etrawl.")
       pause_script
     end
     return stow(box) if keep_boxes?
@@ -524,7 +545,9 @@ module ManaTrawl
   # @param girl [String] the pale girl's #id or noun
   # @return [Integer, nil] aevit received, or nil when the girl isn't here
   def self.trade(item, girl)
-    return 0 unless dothistimeout("get ##{item.id} from ##{@container.id}", 5, GET_RESPONSE)&.match?(GOT)
+    # Put back anything an earlier step left in your hands, so this GET has room.
+    held_items.each { |obj| stow(obj) }
+    return 0 unless take(item, @container)
 
     response = dothistimeout("ask #{girl} about trade", 5, TRADE_ASK_RESPONSE)
     response = dothistimeout("ask #{girl} about trade", 5, TRADE_ASK_RESPONSE) if response&.match?(TRADE_CONFIRM)
@@ -570,6 +593,21 @@ module ManaTrawl
         words = obj.name.to_s.downcase.split
         wanted.all? { |part| words.any? { |word| word.start_with?(part) } }
       end
+  end
+
+  # GETs an item and reports whether it reached your hands. The game may send
+  # no text for the GET, so the wait also ends as soon as the item is held.
+  #
+  # @param item [GameObj]
+  # @param from [GameObj] the container it is in
+  # @return [Boolean]
+  def self.take(item, from)
+    response = dothistimeout("get ##{item.id} from ##{from.id}", 5, GET_RESPONSE, interrupt: -> { held?(item) })
+    return true if held?(item)
+    return false if response.nil? || response.match?(GET_FAILED)
+
+    # The text came first; give the hand update a moment to land.
+    wait_for(1) { held?(item) }
   end
 
   # @return [Array<GameObj>] the items in your hands
