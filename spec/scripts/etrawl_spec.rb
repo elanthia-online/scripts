@@ -447,8 +447,11 @@ RSpec.describe EtrawlSpec::Harness::ManaTrawl do
       expect(described_class.catch_label('Fair Catch')).to eq('Fair Catch (T2)')
       expect(described_class.catch_label('Favored Cast')).to eq('Favored Cast (T3)')
       expect(described_class.catch_label('Grand Reel')).to eq('Grand Reel (T4)')
-      expect(described_class.catch_label('Lustrous Haul')).to eq('Lustrous Haul (T5)')
-      expect(described_class.catch_label('Gilded Catch')).to eq('Gilded Catch (T6)')
+      expect(described_class.catch_label('Deep Bounty')).to eq('Deep Bounty (T5)')
+      expect(described_class.catch_label('Lustrous Haul')).to eq('Lustrous Haul (T6)')
+      expect(described_class.catch_label('Radiant Pull')).to eq('Radiant Pull (T7)')
+      expect(described_class.catch_label('Gilded Catch')).to eq('Gilded Catch (T7)')
+      expect(described_class.catch_label('Mythic Haul')).to eq('Mythic Haul (T8)')
       expect(described_class.catch_label('Unknown')).to eq('Unknown')
     end
 
