@@ -1,0 +1,683 @@
+=begin
+
+  Plays Mana Trawl at the Nyessem Inquisitor event, unpacks every prize into
+  your container, keeps lifetime stats and a CSV log, and can trade unwanted
+  prizes to the pale girl for aevit.
+
+  See ;etrawl help for setup and usage.
+
+  https://gswiki.play.net/Mana_Trawl
+
+            author: Elanthia-Online
+              game: Gemstone
+              tags: event, inquisitor, nyessem, mana trawl, aevit
+          requires: Lich >= 5.22.0
+           version: 1.0.0
+
+  1.0.0 (2026-12-08)
+    - initial release
+
+=end
+
+module ManaTrawl
+  # Drop constants left by an earlier run this session so a restart loads the
+  # current definitions without already-initialized warnings.
+  %i[
+    POOL_ROOM_IDS POOL_ROOM_ID TRADE_ROOM_ID RESULT_TIMEOUT CATCH_TIERS TRADE_TIERS NEVER_TRADE
+    WAGGLE_RESPONSE NEW_ENTRY ATTEMPTS_LEFT NO_AEVARCH NO_POOL
+    CONSOLATION CATCH HANDOFF
+    OPEN_RESPONSE OPENED LOOK_RESPONSE LOOK_EMPTY GET_RESPONSE GET_FAILED GOT
+    PUT_RESPONSE PUT_OK PUT_FULL EMPTIED EMPTY_RESPONSE DROP_RESPONSE
+    TRADE_ASK_RESPONSE TRADE_CONFIRM TRADE_REFUSED TRADE_PAID
+    DEFAULT_STATS HELP
+  ].each { |name| remove_const(name) if const_defined?(name, false) }
+
+  # Mana Trawl can be played at the pool in Indigo Pools (36683) or in the
+  # Fire-lit Caverns (36685), where the trawl-caster stands.
+  POOL_ROOM_IDS   = [36683, 36685].freeze
+  POOL_ROOM_ID    = 36683
+  TRADE_ROOM_ID   = 36702
+  RESULT_TIMEOUT  = 15
+
+  # Prize tier of each catch, most common first, as on the gswiki Mana Trawl
+  # page (https://gswiki.play.net/Mana_Trawl), from the GM's pool rates:
+  # tier 1 is pool 8 (5% per pull) up to tier 8, pool 1 (0.01% per pull).
+  # Radiant Pull (Wisdom) and Gilded Catch (Wealth) are one pool.
+  CATCH_TIERS = {
+    'Shallow Cast'  => 1,
+    'Fair Catch'    => 2,
+    'Favored Cast'  => 3,
+    'Grand Reel'    => 4,
+    'Deep Bounty'   => 5,
+    'Lustrous Haul' => 6,
+    'Radiant Pull'  => 7,
+    'Gilded Catch'  => 7,
+    'Mythic Haul'   => 8
+  }.freeze
+
+  # Prize tiers whose contents may be traded for aevit, and items never to
+  # trade whatever the tier.
+  TRADE_TIERS = ['Shallow Cast', 'Fair Catch', 'Grand Reel'].freeze
+  NEVER_TRADE = /\bvissi\b|\bextractor\b/i
+
+  # --- WAGGLE POOL -----------------------------------------------------------
+  # The trawl-caster answers every waggle before the waggle itself resolves:
+  #   ... says, "Good luck!  That's good for 10 tries!" as you hand over an aevarch from your redeemed supply.
+  #   ... says, "You're all set, you still have 3 remaining attempts.  Good luck!"
+  #   ... says, "You don't have a valid aevarch to play this game!"
+  NEW_ENTRY       = /That's good for (?<tries>\d+) tries!/
+  ATTEMPTS_LEFT   = /you still have (?<left>\d+) remaining attempts?\./
+  NO_AEVARCH      = /You don't have a valid aevarch to play this game!/
+  NO_POOL         = /^What were you referring to\?/
+  WAGGLE_RESPONSE = Regexp.union(NEW_ENTRY, ATTEMPTS_LEFT, NO_AEVARCH, NO_POOL)
+
+  # --- PULL RESULT -----------------------------------------------------------
+  # A miss: ... while stuffing 26 consolation aevit into your pocket.
+  CONSOLATION = /stuffing (?<aevit>\d+) consolation aevit into your pocket/
+  # A catch: ** You won a Fair Catch! **, then the trawl-caster hands you a box.
+  CATCH       = /\*\* You won an? (?<tier>.+?)! \*\*/
+  # Only your own handoffs; other players' read "presents it to <name>" or
+  # "in <name>'s hands".
+  HANDOFF     = /trawl-caster .*(?:\bhand(?:s|ing)? you\b|\bpassing you\b|\boffers you\b|presents it to you\.|in your hands\.)/
+
+  # --- PRIZE BOXES -----------------------------------------------------------
+  OPENED         = /^You open|already open/
+  OPEN_RESPONSE  = Regexp.union(OPENED, /can't open|cannot open|not something you can open|What were you referring to/)
+  # Plain view: "In the saltglass-lined box you see ...". Sorted view: "In the backpack:".
+  LOOK_EMPTY     = /^There is nothing in there\.|^There is nothing in it\./
+  LOOK_RESPONSE  = Regexp.union(/^(?:In|On) the .+?(?: you see .+|:)$/, LOOK_EMPTY, /What were you referring to/)
+  GOT            = /^You (?:remove|grab|take|pick up)\b/
+  # A GET from your own containers can come back with no text at all, only
+  # the hand update, so the hand is what decides (see .take).
+  GET_FAILED     = /^Get what\?|What were you referring to|You need a free hand/
+  GET_RESPONSE   = Regexp.union(GOT, GET_FAILED)
+  PUT_OK         = /^You (?:put|place|tuck|slip|add)\b/
+  PUT_FULL       = /won't fit|is full|no room|can't fit|too full/
+  PUT_RESPONSE   = Regexp.union(PUT_OK, PUT_FULL, /What were you referring to|can't put/)
+  # EMPTY always answers "You try to empty the contents of your box into your
+  # <container>, ..."; only these endings leave the box empty. Others are
+  # "but nothing will fit", "but you fill up the <container> with N items,
+  # leaving the rest in the box" and "but you can't quite get one item to come out".
+  EMPTIED        = /and everything falls in quite nicely\.|but nothing comes out\./
+  EMPTY_RESPONSE = /You try to empty the contents|What were you referring to/
+  DROP_RESPONSE  = /^You (?:toss aside|drop|throw away|discard)|What were you referring to/
+
+  # --- TRADING ---------------------------------------------------------------
+  #   ... says, "Please confirm you want to trade your pale abyssal formation in for 30 aevit.  ..."
+  #   ... grumbles, "... That's okay, here's some aevit!" as she hands you 30 aevit.
+  #   ... mumbles, "I'm sorry, that isn't an item that I am willing to trade."
+  TRADE_CONFIRM      = /Please confirm you want to trade your .+ in for [\d,]+ aevit/
+  TRADE_PAID         = /as she hands you (?<aevit>[\d,]+) aevit\./
+  TRADE_REFUSED      = /isn't an item that I am willing to trade|looks at you for a moment with puzzlement/
+  TRADE_ASK_RESPONSE = Regexp.union(TRADE_CONFIRM, TRADE_PAID, TRADE_REFUSED, /What were you referring to/)
+
+  DEFAULT_STATS = {
+    'pulls'        => 0,
+    'entries'      => 0,
+    'aevit'        => 0,
+    'traded_aevit' => 0,
+    'catches'      => {},
+    'items'        => {}
+  }.freeze
+
+  HELP = <<~HELP.freeze
+    Mana Trawl at the Nyessem Inquisitor event.
+
+    Before the first run:
+      1. ASK MAGISTER ABOUT REDEEMED at the Nyessem Arena Magister until he says he
+         has recorded your preference (three times when it is off), so the
+         trawl-caster takes entries from your redeemed supply.
+      2. ;etrawl set container <name>   e.g. ;etrawl set container backpack
+      3. Stand at the pool in Indigo Pools (36683) or Fire-lit Caverns (36685) with empty hands.
+
+    Usage:
+      ;etrawl                         play until you run out of entries
+      ;etrawl <number>                play that many new entries (any part-used entry is finished first)
+      ;etrawl trade                   trade your saved prizes to the pale girl now
+      ;etrawl stats                   show lifetime stats
+      ;etrawl reset                   reset lifetime stats (the CSV log is kept)
+      ;etrawl set container <name>    container your prizes go into (now: %<container>s)
+      ;etrawl set trade on|off        trade prizes at the end of each run (now: %<trade>s)
+      ;etrawl set boxes keep|drop     keep or drop the empty prize boxes (now: %<boxes>s)
+      ;etrawl help                    show this help
+
+    Trading only uses Shallow Cast, Fair Catch and Grand Reel prizes, and never
+    vissi or vissi extractors. The pale girl is in the Dark Cave next to the pool;
+    etrawl walks there, trades, and walks back. Prizes waiting to be traded are
+    remembered between runs, so ;etrawl trade picks up where a stopped run left off.
+  HELP
+
+  # ===========================================================================
+  # Entry point
+  # ===========================================================================
+
+  # @param args [Array<String>] the script arguments, without the full-line vars[0]
+  # @return [void]
+  def self.main(args)
+    case args.first&.downcase
+    when nil              then run
+    when /\A\d+\z/        then run(limit: args.first.to_i)
+    when 'trade'          then setup! && trade_pending
+    when 'stats', 'stat'  then show_stats
+    when 'reset'          then reset_stats
+    when 'set'            then change_setting(args[1], args[2..].join(' '))
+    else                       show_help
+    end
+  end
+
+  # ===========================================================================
+  # Settings (per character)
+  # ===========================================================================
+
+  # @return [String, nil] the container prizes go into
+  def self.container_name
+    CharSettings['container']
+  end
+
+  # @return [Boolean]
+  def self.auto_trade?
+    CharSettings['auto_trade'] == true
+  end
+
+  # @return [Boolean]
+  def self.keep_boxes?
+    CharSettings['keep_boxes'] == true
+  end
+
+  # @return [Array<String>] ids of stowed prizes still waiting to be traded
+  def self.pending_trades
+    CharSettings['pending_trade']&.dup || []
+  end
+
+  # @param ids [Array<String>]
+  # @return [void]
+  def self.pending_trades=(ids)
+    CharSettings['pending_trade'] = ids.uniq
+  end
+
+  # @param key [String, nil]
+  # @param value [String]
+  # @return [void]
+  def self.change_setting(key, value)
+    case key&.downcase
+    when 'container'
+      return msg('error', 'Usage: ;etrawl set container <name>') if value.empty?
+
+      CharSettings['container'] = value
+      msg('info', "Prizes will go into your #{value}.")
+    when 'trade'
+      return msg('error', 'Usage: ;etrawl set trade on|off') unless value =~ /\A(?:on|off)\z/i
+
+      CharSettings['auto_trade'] = value.casecmp?('on')
+      msg('info', "Trading at the end of each run is #{value.downcase}.")
+    when 'boxes'
+      return msg('error', 'Usage: ;etrawl set boxes keep|drop') unless value =~ /\A(?:keep|drop)\z/i
+
+      CharSettings['keep_boxes'] = value.casecmp?('keep')
+      msg('info', "Empty prize boxes will be #{keep_boxes? ? 'kept' : 'dropped'}.")
+    else
+      show_help
+    end
+  end
+
+  # ===========================================================================
+  # Stats and CSV log
+  # ===========================================================================
+
+  # @return [Hash] lifetime stats, loaded on first use
+  def self.stats
+    @stats ||= default_stats.merge(CharSettings['stats']&.dup || {})
+  end
+
+  # @return [Hash] a fresh copy of DEFAULT_STATS, inner hashes included
+  def self.default_stats
+    Marshal.load(Marshal.dump(DEFAULT_STATS))
+  end
+
+  # @return [void]
+  def self.save_stats
+    CharSettings['stats'] = stats
+  end
+
+  # @return [void]
+  def self.reset_stats
+    @stats = default_stats
+    save_stats
+    msg('info', "Lifetime stats reset. The CSV log at #{log_path} was kept.")
+  end
+
+  # @return [String]
+  def self.log_path
+    dir = File.join(DATA_DIR, XMLData.game)
+    dir = DATA_DIR unless File.directory?(dir)
+    File.join(dir, "etrawl-#{XMLData.name}.csv")
+  end
+
+  # @param value [Object]
+  # @return [String] value quoted for a CSV field
+  def self.csv_field(value)
+    text = value.to_s
+    text.match?(/[",\r\n]/) ? %("#{text.gsub('"', '""')}") : text
+  end
+
+  # @param tier [String, nil] the catch tier, nil for a consolation pull
+  # @param aevit [Integer] consolation aevit won
+  # @param items [Array<String>] names of the items found
+  # @return [void]
+  def self.record_pull(tier, aevit, items)
+    stats['pulls'] += 1
+    stats['aevit'] += aevit
+    stats['catches'][tier] = stats['catches'].fetch(tier, 0) + 1 if tier
+    items.each { |name| stats['items'][name] = stats['items'].fetch(name, 0) + 1 }
+    save_stats
+
+    @session[:pulls] += 1
+    @session[:aevit] += aevit
+
+    new_log = !File.exist?(log_path)
+    File.open(log_path, 'a') do |file|
+      file.puts('timestamp,catch_tier,aevit,items') if new_log
+      file.puts([Time.now.iso8601, tier || 'Consolation', aevit, items.join(' | ')].map { |v| csv_field(v) }.join(','))
+    end
+  rescue SystemCallError => e
+    msg('warn', "Could not write the CSV log: #{e.message}")
+  end
+
+  # @return [void]
+  def self.show_stats
+    lines = ['Mana Trawl lifetime stats', '-' * 40]
+    lines << format('%<label>-22s %<value>s', label: 'Pulls', value: stats['pulls'])
+    lines << format('%<label>-22s %<value>s', label: 'Entries', value: stats['entries'])
+    lines << format('%<label>-22s %<value>s', label: 'Consolation aevit', value: stats['aevit'])
+    lines << format('%<label>-22s %<value>s', label: 'Aevit from trades', value: stats['traded_aevit'])
+    unless stats['catches'].empty?
+      lines << '' << 'Catches:'
+      # Highest tier first; catches with no known tier go last.
+      catches = stats['catches'].sort_by { |name, count| [-CATCH_TIERS.fetch(name, 0), -count, name] }
+      catches.each { |name, count| lines << format('  %<count>5d  %<name>s', count: count, name: catch_label(name)) }
+    end
+    unless stats['items'].empty?
+      lines << '' << 'Items:'
+      stats['items'].sort_by { |_, count| -count }.each { |name, count| lines << format('  %<count>5d  %<name>s', count: count, name: name) }
+    end
+    lines << '' << "Waiting to trade: #{pending_trades.size}" << "CSV log: #{log_path}"
+    # Encoded: item names and the help placeholders (<name>) are text, not XML.
+    Lich::Messaging.mono(lines.join("\n"), encode: true)
+  end
+
+  # @param name [String] a catch name, e.g. "Grand Reel"
+  # @return [String] the name with its prize tier, e.g. "Grand Reel (T4)"; a
+  #   catch missing from CATCH_TIERS is shown by name alone
+  def self.catch_label(name)
+    tier = CATCH_TIERS[name]
+    tier ? "#{name} (T#{tier})" : name
+  end
+
+  # @return [void]
+  def self.show_help
+    text = format(HELP, container: container_name || 'not set', trade: auto_trade? ? 'on' : 'off',
+                        boxes: keep_boxes? ? 'keep' : 'drop')
+    Lich::Messaging.mono(text, encode: true)
+  end
+
+  # ===========================================================================
+  # Playing
+  # ===========================================================================
+
+  # Checks the container and hands before anything is moved.
+  #
+  # @return [Boolean] true when ready
+  def self.setup!
+    unless container_name
+      msg('error', 'Set a container first: ;etrawl set container <name>')
+      return false
+    end
+    unless (@container = find_container(container_name))
+      msg('error', "Could not find your #{container_name}. Wear it, or change it with ;etrawl set container <name>.")
+      return false
+    end
+    unless held_items.empty?
+      msg('error', 'Empty your hands before starting.')
+      return false
+    end
+    true
+  end
+
+  # @param limit [Integer, nil] new entries to play; nil plays until out of entries
+  # @return [void]
+  def self.run(limit: nil)
+    return unless setup!
+    return msg('error', 'The entry count must be at least 1.') if limit && limit < 1
+
+    # At 36683 the pool is only in the room description, not the loot list.
+    unless POOL_ROOM_IDS.include?(Room.current.id) ||
+           (Array(GameObj.loot) + Array(GameObj.room_desc)).any? { |obj| obj.noun == 'pool' }
+      return msg('error', "Go to the pool first: ;go2 #{POOL_ROOM_ID}")
+    end
+
+    @session = { pulls: 0, entries: 0, aevit: 0 }
+    @attempts_left = nil
+    before_dying { session_summary }
+
+    msg('info', limit ? "Playing #{limit} new #{limit == 1 ? 'entry' : 'entries'}." : 'Playing until you run out of entries.')
+    play(limit)
+    trade_pending if auto_trade? && !pending_trades.empty?
+  end
+
+  # @param limit [Integer, nil]
+  # @return [void]
+  def self.play(limit)
+    loop do
+      if limit && @session[:entries] >= limit && @attempts_left.to_i.zero?
+        msg('info', "Finished #{limit} #{limit == 1 ? 'entry' : 'entries'}.")
+        break
+      end
+
+      waitrt?
+      response = dothistimeout('waggle pool', 10, WAGGLE_RESPONSE)
+      case response
+      when NEW_ENTRY
+        @attempts_left = Regexp.last_match[:tries].to_i - 1
+        @session[:entries] += 1
+        stats['entries'] += 1
+      when ATTEMPTS_LEFT
+        @attempts_left = Regexp.last_match[:left].to_i - 1
+      when NO_AEVARCH
+        msg('info', 'Out of entries.')
+        msg('info', 'If EVENT ENTRIES shows Inquisitor entries, ASK MAGISTER ABOUT REDEEMED at the Arena Magister until he records your preference.') if @session[:pulls].zero?
+        break
+      when NO_POOL
+        msg('error', "There's no pool here. Go to the pool first: ;go2 #{POOL_ROOM_ID}")
+        break
+      else
+        msg('error', 'The trawl-caster did not answer the waggle. Stopping.')
+        break
+      end
+
+      tier, aevit = await_result
+      items = held_items.flat_map { |prize| unpack(prize, tier) }
+      record_pull(tier, aevit, items)
+
+      next unless @attempts_left.zero?
+
+      msg('info', "Entry used up. Session: #{@session[:entries]} entries, #{@session[:pulls]} pulls, #{@session[:aevit]} aevit.")
+    end
+  end
+
+  # Reads the game lines that follow a waggle until the pull resolves.
+  #
+  # @return [Array(String, Integer)] the catch tier (nil for a consolation
+  #   pull) and the consolation aevit won
+  def self.await_result
+    tier     = nil
+    deadline = Time.now + RESULT_TIMEOUT
+    while Time.now < deadline
+      line = get?
+      if line.nil?
+        # The hand can fill before its lines reach this script; read what is
+        # buffered so the catch line isn't missed, then take the prize.
+        if held_items.any?
+          while (line = get?)
+            tier ||= line[CATCH, :tier]
+          end
+          return [tier || 'Unknown', 0]
+        end
+        pause 0.1
+      elsif (match = CONSOLATION.match(line))
+        return [nil, match[:aevit].to_i]
+      elsif (match = CATCH.match(line))
+        tier = match[:tier]
+        msg('info', "Catch: #{tier}!")
+      elsif line.match?(HANDOFF)
+        wait_for(3) { held_items.any? }
+        return [tier || 'Unknown', 0]
+      end
+    end
+    msg('warn', 'No result seen for that pull.') unless tier
+    [tier, 0]
+  end
+
+  # Opens a prize, stows what is inside it, then drops (or keeps) the box.
+  #
+  # @param prize [GameObj] the item the trawl-caster handed over
+  # @param tier [String, nil] the catch tier it came from
+  # @return [Array<String>] names of the items found
+  def self.unpack(prize, tier)
+    unless dothistimeout("open ##{prize.id}", 5, OPEN_RESPONSE)&.match?(OPENED)
+      # Not a box: keep the prize itself.
+      return stow_prize(prize, tier) ? [prize.name] : []
+    end
+
+    look = dothistimeout("look in ##{prize.id}", 5, LOOK_RESPONSE)
+    wait_for(3) { prize.contents&.any? } unless look.nil? || look.match?(LOOK_EMPTY)
+    contents = prize.contents || []
+
+    if contents.empty? && look && !look.match?(LOOK_EMPTY)
+      # The contents never showed up; empty the box straight into the container.
+      emptied = empty_into_container(prize)
+      dispose(prize, emptied ? [] : ['something'])
+      return emptied ? ["unknown (from #{prize.name})"] : []
+    end
+
+    found = []
+    left_behind = contents.reject do |item|
+      next false unless take(item, prize)
+
+      found << item.name if stow_prize(item, tier)
+      true
+    end
+
+    dispose(prize, left_behind.map(&:name))
+    found
+  end
+
+  # EMPTYs a box into the container, then looks again to be sure it is empty,
+  # since a full container leaves the rest in the box.
+  #
+  # @param box [GameObj]
+  # @return [Boolean] true only when the box is confirmed empty
+  def self.empty_into_container(box)
+    return false unless dothistimeout("empty ##{box.id} in ##{@container.id}", 5, EMPTY_RESPONSE)&.match?(EMPTIED)
+
+    dothistimeout("look in ##{box.id}", 5, LOOK_RESPONSE)&.match?(LOOK_EMPTY) || false
+  end
+
+  # @param item [GameObj]
+  # @param tier [String, nil]
+  # @return [Boolean] true when stowed
+  def self.stow_prize(item, tier)
+    msg('info', "Found: #{item.name}")
+    return false unless stow(item)
+
+    self.pending_trades = pending_trades << item.id if TRADE_TIERS.include?(tier) && !item.name.match?(NEVER_TRADE)
+    true
+  end
+
+  # GemStone doesn't send a container update when you GET from a box, so its
+  # GameObj contents still list what was taken; trust the GETs instead.
+  #
+  # @param box [GameObj] an opened prize box
+  # @param left_behind [Array<String>] names of what the script could not take out
+  # @return [void]
+  def self.dispose(box, left_behind)
+    unless left_behind.empty?
+      msg('error', "Your #{box.name} still has #{left_behind.join(', ')} in it. Empty it, then ;unpause etrawl.")
+      pause_script
+    end
+    return stow(box) if keep_boxes?
+
+    dothistimeout("drop ##{box.id}", 5, DROP_RESPONSE)
+  end
+
+  # Puts an item in the container, pausing for the player if it's full.
+  #
+  # @param item [GameObj]
+  # @return [Boolean] true when the item left your hands
+  def self.stow(item)
+    loop do
+      response = dothistimeout("put ##{item.id} in ##{@container.id}", 5, PUT_RESPONSE)
+      return true if response&.match?(PUT_OK) || !held?(item)
+
+      reason = response&.match?(PUT_FULL) ? "Your #{@container.name} is full." : "Could not put away your #{item.name}."
+      msg('error', "#{reason} Make room, then ;unpause etrawl.")
+      pause_script
+      return true unless held?(item)
+    end
+  end
+
+  # ===========================================================================
+  # Trading
+  # ===========================================================================
+
+  # Walks to the pale girl, trades every saved prize, and walks back.
+  #
+  # @return [void]
+  def self.trade_pending
+    ids = pending_trades
+    return msg('info', 'Nothing is waiting to be traded.') if ids.empty?
+
+    unless dothistimeout("look in ##{@container.id}", 5, LOOK_RESPONSE)
+      return msg('error', "Could not look in your #{@container.name}. Your prizes are still saved; try ;etrawl trade later.")
+    end
+
+    # The container's known contents can be stale until this look's update
+    # lands, so wait for the saved prizes to show up rather than for any item.
+    wait_for(3) { (ids - Array(@container.contents).map(&:id)).empty? }
+    items = Array(@container.contents).select { |obj| ids.include?(obj.id) }
+    self.pending_trades = items.map(&:id)
+    return msg('info', "None of the saved prizes are in your #{@container.name} any more.") if items.empty?
+
+    start_room = Room.current.id
+    go_to(TRADE_ROOM_ID)
+    msg('info', "Trading #{items.size} #{items.size == 1 ? 'prize' : 'prizes'}.")
+    earned = 0
+    items.each do |item|
+      aevit = trade(item, girl_target)
+      break if aevit.nil?
+
+      earned += aevit
+    end
+    msg('info', "Traded for #{earned} aevit.")
+    go_to(start_room)
+  end
+
+  # @return [String] the pale girl's #id, or "girl" when Lich doesn't list her
+  def self.girl_target
+    girl = (Array(GameObj.npcs) + Array(GameObj.room_desc) + Array(GameObj.loot)).find { |obj| obj.noun == 'girl' }
+    girl ? "##{girl.id}" : 'girl'
+  end
+
+  # @param item [GameObj] a prize in the container
+  # @param girl [String] the pale girl's #id or noun
+  # @return [Integer, nil] aevit received, or nil when the girl isn't here
+  def self.trade(item, girl)
+    # Put back anything an earlier step left in your hands, so this GET has room.
+    held_items.each { |obj| stow(obj) }
+    return 0 unless take(item, @container)
+
+    response = dothistimeout("ask #{girl} about trade", 5, TRADE_ASK_RESPONSE)
+    response = dothistimeout("ask #{girl} about trade", 5, TRADE_ASK_RESPONSE) if response&.match?(TRADE_CONFIRM)
+
+    if (match = response&.match(TRADE_PAID))
+      self.pending_trades = pending_trades - [item.id]
+      aevit = match[:aevit].delete(',').to_i
+      stats['traded_aevit'] += aevit
+      save_stats
+      return aevit
+    end
+
+    stow(item)
+    if response.nil? || !response.match?(TRADE_REFUSED)
+      msg('error', "The pale girl didn't answer. Your prizes are still saved; try ;etrawl trade later.")
+      return nil
+    end
+
+    self.pending_trades = pending_trades - [item.id]
+    msg('warn', "The girl wouldn't take your #{item.name}; put it back.")
+    0
+  end
+
+  # @param room_id [Integer]
+  # @return [void]
+  def self.go_to(room_id)
+    return if Room.current.id == room_id
+
+    Script.run('go2', room_id.to_s)
+  end
+
+  # ===========================================================================
+  # Helpers
+  # ===========================================================================
+
+  # Only worn containers count: unpacking a prize needs both hands free.
+  #
+  # @param name [String] the container setting, e.g. "backpack" or "black silk satchel"
+  # @return [GameObj, nil] the worn container that best matches it
+  def self.find_container(name)
+    wanted = name.downcase.split
+    candidates = Array(GameObj.inv)
+    candidates.find { |obj| obj.noun.to_s.casecmp?(name) } ||
+      candidates.find do |obj|
+        words = obj.name.to_s.downcase.split
+        wanted.all? { |part| words.any? { |word| word.start_with?(part) } }
+      end
+  end
+
+  # GETs an item and reports whether it reached your hands. The game may send
+  # no text for the GET, so the wait also ends as soon as the item is held.
+  #
+  # @param item [GameObj]
+  # @param from [GameObj] the container it is in
+  # @return [Boolean]
+  def self.take(item, from)
+    response = dothistimeout("get ##{item.id} from ##{from.id}", 5, GET_RESPONSE, interrupt: -> { held?(item) })
+    return true if held?(item)
+    return false if response.nil? || response.match?(GET_FAILED)
+
+    # The text came first; give the hand update a moment to land.
+    wait_for(1) { held?(item) }
+  end
+
+  # @return [Array<GameObj>] the items in your hands
+  def self.held_items
+    [GameObj.right_hand, GameObj.left_hand].compact.select(&:id)
+  end
+
+  # @param item [GameObj]
+  # @return [Boolean]
+  def self.held?(item)
+    held_items.any? { |obj| obj.id == item.id }
+  end
+
+  # @param seconds [Numeric]
+  # @yieldreturn [Boolean]
+  # @return [Boolean] true when the block became true in time
+  def self.wait_for(seconds)
+    deadline = Time.now + seconds
+    until yield
+      return false if Time.now >= deadline
+
+      pause 0.1
+    end
+    true
+  end
+
+  # @return [void]
+  def self.session_summary
+    return unless @session
+
+    msg('info', "Session: #{@session[:entries]} entries, #{@session[:pulls]} pulls, #{@session[:aevit]} consolation aevit.")
+    msg('info', "Lifetime: #{stats['pulls']} pulls, #{stats['aevit']} consolation aevit, #{stats['traded_aevit']} from trades. ;etrawl stats for more.")
+    remaining = pending_trades.size
+    msg('info', "#{remaining} #{remaining == 1 ? 'prize is' : 'prizes are'} waiting to be traded: ;etrawl trade") if remaining.positive?
+  end
+
+  # @param type [String] a Lich::Messaging type
+  # @param text [String]
+  # @return [void]
+  def self.msg(type, text)
+    Lich::Messaging.msg(type, "[etrawl] #{text}")
+  end
+end
+
+ManaTrawl.main(Script.current.vars[1..] || [])
