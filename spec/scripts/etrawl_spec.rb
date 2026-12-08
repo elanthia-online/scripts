@@ -44,6 +44,18 @@ module EtrawlSpec
       def contents = GameObj.contents[id]
     end
 
+    module Lich
+      module Messaging
+        class << self
+          def output = (@output ||= [])
+
+          def mono(text, encode: false)
+            output << (encode ? text.gsub('<', '&lt;').gsub('>', '&gt;') : text)
+          end
+        end
+      end
+    end
+
     module Room
       class << self
         attr_accessor :current_id
@@ -191,6 +203,8 @@ RSpec.describe EtrawlSpec::Harness::ManaTrawl do
       expect(sent.count('waggle pool')).to eq(12)
       expect(described_class.instance_variable_get(:@session)).to include(entries: 1, pulls: 12)
       expect(messages).to include(['info', 'Finished 1 entry.'])
+      # Once when the part-used entry runs out, once when the new one does.
+      expect(messages.count { |_, text| text.to_s.start_with?('Entry used up.') }).to eq(2)
     end
 
     it 'stops on the out-of-entries line and points at the magister on a first-pull failure' do
@@ -330,6 +344,12 @@ RSpec.describe EtrawlSpec::Harness::ManaTrawl do
       expect(described_class.find_container('backpack')).to eq(backpack)
       expect(described_class.find_container('bl sil')).to eq(satchel)
       expect(described_class.find_container('cloak')).to be_nil
+    end
+
+    it 'encodes the help so its <name> placeholders are shown, not eaten as XML' do
+      harness::Lich::Messaging.output.clear
+      described_class.show_help
+      expect(harness::Lich::Messaging.output.last).to include(';etrawl set container &lt;name&gt;').and include('&lt;number&gt;')
     end
 
     it 'quotes CSV fields only when needed' do
