@@ -31,12 +31,19 @@ module EbrayernSpec
 
     module Script
       class << self
-        def runs = (@runs ||= [])
-        def reset! = (@runs = [])
+        attr_accessor :stuck
 
+        def runs = (@runs ||= [])
+
+        def reset!
+          @runs = []
+          @stuck = false
+        end
+
+        # go2 takes you there, unless the test says it gets stuck.
         def run(name, args)
           runs << [name, args]
-          Room.current_id = args.to_i if name == 'go2'
+          Room.current_id = args.to_i if name == 'go2' && !stuck
         end
       end
     end
@@ -152,7 +159,22 @@ RSpec.describe EbrayernSpec::Harness::BrayernIntro do
 
   def messages = EbrayernSpec::Harness::Lich::Messaging.output.map(&:last)
 
+  # Another player quoting the game's lines.
+  speech = {
+    finished: %(Bob says, "Introduction to Brayern Isle is finished!  Use QUEST COMPLETE to claim rewards."),
+    boy_wake: %(Bob says, "\"Wake up now!\"  It's the robe-clad boy standing above you."),
+    completed: %(Bob says, "You have completed Introduction to Brayern Isle!"),
+    step_done: %(Bob says, "You recall that the next vision called you to climb some white stone stairs.")
+  }
+
   describe 'game text' do
+    it "doesn't take another player's speech for the game's lines" do
+      expect(speech[:finished]).not_to match(described_class::FINISHED)
+      expect(speech[:boy_wake]).not_to match(described_class::BOY_WAKE)
+      expect(speech[:completed]).not_to match(described_class::COMPLETED)
+      expect(speech[:step_done]).not_to match(described_class::STEP_DONE)
+    end
+
     it 'maps every QUEST INFO step to the right action' do
       step_texts.each do |text, name|
         expect(described_class::STEPS.find { |step| text.match?(step[:step]) }&.fetch(:name)).to eq(name)
@@ -185,6 +207,12 @@ RSpec.describe EbrayernSpec::Harness::BrayernIntro do
       expect(sent).to be_empty
     end
 
+    it 'says when QUEST LIST got no reply, rather than that the quest is done' do
+      queue('quest list', [])
+      expect(described_class.start_quest).to be_nil
+      expect(messages.last).to include('No reply to QUEST LIST')
+    end
+
     it 'stops when it is on cooldown or not listed' do
       queue('quest list', list_xml.map { |line| format(line, status: 'On Cooldown') }, list_xml.first(4))
       expect(described_class.start_quest).to be_nil
@@ -195,6 +223,12 @@ RSpec.describe EbrayernSpec::Harness::BrayernIntro do
   end
 
   describe '.current_step' do
+    it 'ignores speech while QUEST INFO prints' do
+      step = step_texts.keys[1]
+      queue('quest info 4', info_xml.call(step).insert(3, speech[:finished]))
+      expect(described_class.current_step(4)).to eq(step)
+    end
+
     it 'reads the step line from QUEST INFO' do
       step = step_texts.keys[1]
       queue('quest info 4', info_xml.call(step), info_xml.call(:not_accepted))
@@ -219,6 +253,13 @@ RSpec.describe EbrayernSpec::Harness::BrayernIntro do
       described_class.do_step(step_named('look into the viewing glass'))
       expect(harness::Script.runs).to eq([%w[go2 36666], %w[go2 36667]])
       expect(sent).to be_empty
+    end
+
+    it "doesn't end the quest on someone quoting the finish line" do
+      harness::Room.current_id = 36640
+      stream.push(speech[:finished], lines[:step_done])
+      expect(described_class.do_step(step_named('touch the statue on the beach'))).to be_nil
+      expect(sent).to eq(['touch statue'])
     end
 
     it 'reports the end of the quest' do
@@ -248,7 +289,7 @@ RSpec.describe EbrayernSpec::Harness::BrayernIntro do
       queue('quest list', list_xml.map { |line| format(line, status: 'Available  ') })
       queue('quest info 4', *step_texts.keys.map { |text| info_xml.call(text) })
       done = []
-      described_class.define_singleton_method(:do_step) do |step|
+      allow(described_class).to receive(:do_step) do |step|
         done << step[:name]
         step[:name] == 'go through the gem-studded arch' ? :finished : nil
       end
@@ -263,13 +304,22 @@ RSpec.describe EbrayernSpec::Harness::BrayernIntro do
       queue('quest list', list_xml.map { |line| format(line, status: 'In Progress') })
       queue('quest info 4', *Array.new(4) { info_xml.call(step_texts.keys[2]) })
       tries = 0
-      described_class.define_singleton_method(:do_step) do |_step|
+      allow(described_class).to receive(:do_step) do |_step|
         tries += 1
         nil
       end
       described_class.run
       expect(tries).to eq(2)
       expect(messages.last).to include('Tried twice to climb the stairs')
+    end
+
+    it "stops when go2 can't get to a step's room" do
+      queue('quest list', list_xml.map { |line| format(line, status: 'In Progress') })
+      queue('quest info 4', info_xml.call(step_texts.keys[1]))
+      harness::Script.stuck = true
+      described_class.run
+      expect(messages.last).to include("Couldn't get to room 36640")
+      expect(sent).not_to include('touch statue')
     end
 
     it 'refuses to start away from the event' do
