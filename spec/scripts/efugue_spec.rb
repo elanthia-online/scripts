@@ -68,7 +68,10 @@ module EfugueSpec
 
     module Lich
       module Messaging
-        def self.msg(_type, _text) = nil
+        class << self
+          def output = (@output ||= [])
+          def msg(_type, text) = output << text
+        end
       end
     end
   end
@@ -91,7 +94,9 @@ RSpec.describe EfugueSpec::Harness::FugueElanthians do
     one_left: '[You need to find 1 more tormented denizen to receive the daily prize.]',
     prize: %(A gruff male voice echoes in your mind.  "You have alerted us to 5 tormented denizens today.  For your diligence, you've been awarded this prize."  A wax-sealed velvet-lined package pops into your hands.),
     already: 'You have already discovered the kobold and realize you cannot help her further.',
-    host: 'You point at a Nyessemian host!'
+    host: 'You point at a Nyessemian host!',
+    # Another player quoting the prize line.
+    prize_speech: %(Bob says, "You have alerted us to 5 tormented denizens today.  For your diligence, you've been awarded this prize.")
   }
 
   # Every kind on the Ring Loop's weathered wooden board (December 2026), plus
@@ -121,6 +126,7 @@ RSpec.describe EfugueSpec::Harness::FugueElanthians do
       expect(lines[:host]).to match(described_class::NOT_ONE)
       [:found, :already, :host].each { |key| expect(lines[key]).to match(described_class::POINT_RESPONSE) }
       expect(lines[:found]).not_to match(described_class::NOT_ONE)
+      expect(lines[:prize_speech]).not_to match(described_class::PRIZE)
     end
   end
 
@@ -135,6 +141,7 @@ RSpec.describe EfugueSpec::Harness::FugueElanthians do
     harness::GameObj.reset!
     harness::Room.reset!
     harness::Script.reset!
+    harness::Lich::Messaging.output.clear
     described_class.instance_variable_set(:@pointed, {})
     described_class.instance_variable_set(:@found, 0)
     described_class.instance_variable_set(:@uncounted, 0)
@@ -199,6 +206,35 @@ RSpec.describe EfugueSpec::Harness::FugueElanthians do
       expect(described_class.denizens).to be_empty
     end
 
+    it "doesn't stop on another player quoting the prize line" do
+      replies << lines[:found]
+      stream.push(lines[:prize_speech], lines[:four_left])
+      expect(described_class.point_at(elf)).to be_nil
+      expect(described_class.instance_variable_get(:@found)).to eq(1)
+    end
+
+    it 'counts a point with no reply toward giving up, so a day already done stops' do
+      npcs = (1..3).map { |n| obj.new(n.to_s, 'elf', 'tormented elf') }
+      expect(npcs.map { |npc| described_class.point_at(npc) }).to eq([nil, nil, :done])
+      expect(sent.size).to eq(3)
+      expect(harness::Lich::Messaging.output.first).to include("the game didn't answer")
+      expect(harness::Lich::Messaging.output.last).to include('You may already have')
+    end
+
+    it 'still counts a lagged point whose countdown comes after the reply timed out' do
+      stream << lines[:four_left]
+      expect(described_class.point_at(elf)).to be_nil
+      expect(described_class.instance_variable_get(:@found)).to eq(1)
+      expect(described_class.instance_variable_get(:@uncounted)).to eq(0)
+    end
+
+    it 'counts an unexpected reply toward giving up, but not a denizen that has gone' do
+      replies.push(lines[:host], 'What were you referring to?')
+      described_class.point_at(elf)
+      described_class.point_at(obj.new('2', 'elf', 'tormented elf'))
+      expect(described_class.instance_variable_get(:@uncounted)).to eq(1)
+    end
+
     it 'gives up after three uncounted points in a row, and a counted one resets the run' do
       npcs = (1..5).map { |n| obj.new(n.to_s, 'elf', 'tormented elf') }
       2.times { replies << lines[:found] }
@@ -231,6 +267,12 @@ RSpec.describe EfugueSpec::Harness::FugueElanthians do
       route = described_class.build_route
       expect(route).to eq([2, 1, 3, 1])
       expect(route).not_to include(4, 9)
+    end
+
+    it 'reads the map fresh each run' do
+      expect(described_class.grounds).to contain_exactly(1, 2, 3)
+      harness::Room.add(5, '[Nyessem, Gardens East]', { 1 => 'go opening' })
+      expect(described_class.grounds).to contain_exactly(1, 2, 3, 5)
     end
 
     it 'plans nothing from outside the grounds' do
