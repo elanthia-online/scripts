@@ -1,0 +1,296 @@
+=begin
+
+  Does the Fugue Elanthians daily at the Nyessem Inquisitor event: walks the
+  event grounds, POINTs at every tormented denizen it finds (each one only
+  once), and stops when the daily prize package lands in your hands.
+
+  Start it anywhere in Nyessem. It empties your hands first so the package
+  has somewhere to go, waits 3 seconds in each room, and loops the grounds
+  until you have found five.
+
+  Usage:
+    ;efugue          walk the grounds until the daily prize is awarded
+    ;efugue help     show this help
+
+  https://gswiki.play.net/Fugue_Elanthians
+
+            author: Elanthia-Online
+              game: Gemstone
+              tags: event, inquisitor, nyessem, fugue elanthians, daily
+          requires: Lich >= 5.22.0
+           version: 1.0.0
+
+  1.0.0 (2026-12-09)
+    - initial release
+
+=end
+
+module FugueElanthians
+  # Drop constants left by an earlier run this session so a restart loads the
+  # current definitions without already-initialized warnings.
+  %i[
+    DWELL_SECONDS POLL_SECONDS RESULT_SECONDS MAX_UNCOUNTED ROOM_TITLE SKIP_ROOMS DENIZEN
+    FOUND REMAINING PRIZE ALREADY NOT_ONE NO_TARGET POINT_RESPONSE HELP
+  ].each { |name| remove_const(name) if const_defined?(name, false) }
+
+  DWELL_SECONDS  = 3
+  POLL_SECONDS   = 0.25
+  RESULT_SECONDS = 3
+  MAX_UNCOUNTED  = 3
+
+  # Every room on the event grounds has a "[Nyessem, ...]" title.
+  ROOM_TITLE = /\A\[Nyessem, /
+  # Rooms past the Indigo Pools with no denizen sightings in any log; left out
+  # of the walk to keep each lap short.
+  SKIP_ROOMS = ['Watery Expanse', 'Crystalline Cavern', 'The Platforms', 'Dark Island'].freeze
+
+  # The denizens are not all "tormented". The weathered wooden board on the
+  # Ring Loop lists every kind found so far, e.g. a tormented dwarf, a
+  # tyrannized kobold, a hopeless emperor. June also had despairing, crushed
+  # and possessed ones (a despairing empress, a crushed magnate, a possessed
+  # outlander). GameObj#name has no article.
+  DENIZEN = /\A(?:tormented|tyrannized|hopeless|despairing|crushed|possessed) /
+
+  # --- POINT -----------------------------------------------------------------
+  # A denizen:
+  #   You point at the dwarf, unsure how to bring peace to the hapless soul.  A gruff male voice ...
+  #   [You need to find 2 more tormented denizens to receive the daily prize.]
+  # or, on the fifth:
+  #   A gruff male voice echoes in your mind.  "You have alerted us to 5 tormented denizens today.  ..."
+  # One you found earlier today (after a restart, say):
+  #   You have already discovered the kobold and realize you cannot help her further.
+  # Anything else: You point at a Nyessemian host!
+  FOUND          = /^You point at .+, unsure how to bring peace to the hapless soul\./
+  REMAINING      = /^\[You need to find (?<left>\d+) more tormented denizens? to receive the daily prize\.\]/
+  PRIZE          = /^A gruff male voice echoes in your mind\.  "You have alerted us to \d+ tormented denizens today\./
+  ALREADY        = /^You have already discovered .+ and realize you cannot help (?:him|her|it|them) further\./
+  NOT_ONE        = /^You point at .+!$/
+  NO_TARGET      = /^What were you referring to\?|^I could not find what you were referring to\./
+  POINT_RESPONSE = Regexp.union(FOUND, ALREADY, NOT_ONE, NO_TARGET)
+
+  HELP = <<~HELP.freeze
+    Fugue Elanthians daily at the Nyessem Inquisitor event.
+
+    Start anywhere in Nyessem. efugue empties your hands, then walks the event
+    grounds, waiting #{DWELL_SECONDS} seconds in each room, and POINTs at each tormented
+    denizen it sees (tormented, tyrannized, hopeless and so on), once each.
+    It stops when the daily prize package lands in your hands.
+
+    Usage:
+      ;efugue          walk the grounds until the daily prize is awarded
+      ;efugue help     show this help
+  HELP
+
+  # ===========================================================================
+  # Entry point
+  # ===========================================================================
+
+  # @param args [Array<String>] the script arguments, without the full-line vars[0]
+  # @return [void]
+  def self.main(args)
+    return msg('info', HELP) if args.first
+
+    run
+  end
+
+  # @return [void]
+  def self.run
+    return msg('error', 'Go to Nyessem first (EVENT TRANSPORT INQUISITOR).') unless in_nyessem?
+    return msg('error', "Couldn't empty your hands. Put things away and start again.") unless hands_free!
+
+    @pointed = {}
+    @found = 0
+    @uncounted = 0
+    before_dying { msg('info', "Pointed at #{@found} #{@found == 1 ? 'denizen' : 'denizens'} this run.") }
+
+    route = build_route
+    return msg('error', "Couldn't plan a walk from this room. Go to the Ring Loop and start again.") if route.empty?
+
+    msg('info', "Walking #{route.uniq.size} rooms. Stop with ;kill efugue.")
+    nil until walk_lap(route) == :done
+  end
+
+  # @param route [Array<Integer>]
+  # @return [Symbol, nil] :done once the daily prize is awarded
+  def self.walk_lap(route)
+    route.each do |room_id|
+      return :done if search_room == :done
+
+      walk_to(room_id)
+    end
+    nil
+  end
+
+  # ===========================================================================
+  # Searching
+  # ===========================================================================
+
+  # Waits in the room, pointing at any denizen there or one that stumbles in.
+  #
+  # @return [Symbol, nil] :done once the daily prize is awarded
+  def self.search_room
+    deadline = Time.now + DWELL_SECONDS
+    while Time.now < deadline
+      denizens.each do |npc|
+        return :done if point_at(npc) == :done
+      end
+      pause POLL_SECONDS
+    end
+    nil
+  end
+
+  # @return [Array<GameObj>] denizens in the room not yet pointed at
+  def self.denizens
+    Array(GameObj.npcs).select { |npc| npc.name.to_s.match?(DENIZEN) && !@pointed.key?(npc.id) }
+  end
+
+  # @param npc [GameObj]
+  # @return [Symbol, nil] :done once the daily prize is awarded
+  def self.point_at(npc)
+    @pointed[npc.id] = true
+    waitrt?
+    response = dothistimeout("point ##{npc.id}", 5, POINT_RESPONSE)
+    # Found earlier today, or gone: neither counts either way.
+    return nil if response&.match?(ALREADY) || response&.match?(NO_TARGET)
+
+    # A found reply, and also no reply at all: a lagged point can still be
+    # followed by its countdown or the prize.
+    line = await_result if response.nil? || response.match?(FOUND)
+    if line&.match?(PRIZE)
+      @found += 1
+      msg('info', "Daily prize awarded after the #{npc.name}. Your package is in your hands.")
+      :done
+    elsif (remaining = line&.match(REMAINING))
+      @found += 1
+      @uncounted = 0
+      msg('info', "Found the #{npc.name}. #{remaining[:left]} more to go.")
+      nil
+    else
+      uncounted(npc, response)
+    end
+  end
+
+  # Any point with no countdown: someone else may have reported this one, the
+  # game may not have answered, or you may already have today's prize. Gives
+  # up after a few in a row so a second run on the same day doesn't walk forever.
+  #
+  # @param npc [GameObj]
+  # @param response [String, nil] the POINT reply
+  # @return [Symbol, nil] :done after too many in a row
+  def self.uncounted(npc, response)
+    @uncounted += 1
+    reason = response ? "the game didn't count it" : "the game didn't answer"
+    msg('warn', "Pointed at the #{npc.name}, but #{reason}.")
+    return nil if @uncounted < MAX_UNCOUNTED
+
+    msg('warn', "#{MAX_UNCOUNTED} in a row weren't counted. You may already have today's prize.")
+    :done
+  end
+
+  # The countdown or the prize message follows the POINT text.
+  #
+  # @return [String, nil] the countdown or prize line
+  def self.await_result
+    deadline = Time.now + RESULT_SECONDS
+    while Time.now < deadline
+      line = get?
+      if line
+        return line if line.match?(REMAINING) || line.match?(PRIZE)
+      else
+        pause 0.1
+      end
+    end
+    nil
+  end
+
+  # ===========================================================================
+  # Walking
+  # ===========================================================================
+
+  # @return [Boolean]
+  def self.in_nyessem?
+    Array(Room.current&.title).any? { |title| title.match?(ROOM_TITLE) }
+  end
+
+  # @return [Array<Integer>] the event-ground rooms to walk
+  def self.grounds
+    Room.list.select do |room|
+      title = Array(room&.title).first.to_s
+      title.match?(ROOM_TITLE) && SKIP_ROOMS.none? { |name| title.include?(", #{name}]") }
+    end.map(&:id)
+  end
+
+  # A depth-first walk over the grounds from the current room, stepping back
+  # through rooms already seen to reach the next branch, then back to the start
+  # so the route can loop.
+  #
+  # @return [Array<Integer>] room ids to visit in order, excluding the start
+  def self.build_route
+    allowed = grounds.to_h { |id| [id, true] }
+    start = Room.current.id
+    return [] unless allowed[start]
+
+    route = []
+    seen = { start => true }
+    visit = lambda do |id|
+      neighbours(id, allowed).each do |next_id|
+        next if seen[next_id]
+
+        seen[next_id] = true
+        route << next_id
+        visit.call(next_id)
+        route << id
+      end
+    end
+    visit.call(start)
+    route
+  end
+
+  # @param id [Integer]
+  # @param allowed [Hash{Integer => true}]
+  # @return [Array<Integer>] adjacent event-ground rooms
+  def self.neighbours(id, allowed)
+    Room[id].wayto.keys.map(&:to_i).select { |next_id| allowed[next_id] }.sort
+  end
+
+  # Takes the map's step to an adjacent room, or lets go2 find the way when
+  # that fails.
+  #
+  # @param room_id [Integer]
+  # @return [void]
+  def self.walk_to(room_id)
+    return if Room.current.id == room_id
+
+    way = Room.current.wayto[room_id.to_s]
+    if way.is_a?(StringProc)
+      way.call
+    elsif way
+      move(way)
+    end
+    Script.run('go2', room_id.to_s) unless Room.current.id == room_id
+  end
+
+  # ===========================================================================
+  # Helpers
+  # ===========================================================================
+
+  # @return [Boolean] true when both hands are empty
+  def self.hands_free!
+    empty_hands if held_items.any?
+    held_items.empty?
+  end
+
+  # @return [Array<GameObj>] the items in your hands
+  def self.held_items
+    [GameObj.right_hand, GameObj.left_hand].compact.select(&:id)
+  end
+
+  # @param type [String] a Lich::Messaging type
+  # @param text [String]
+  # @return [void]
+  def self.msg(type, text)
+    Lich::Messaging.msg(type, "[efugue] #{text}")
+  end
+end
+
+FugueElanthians.main(Script.current.vars[1..] || [])
