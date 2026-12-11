@@ -60,7 +60,7 @@ RSpec.describe 'ELoot sell sacks read fresh contents' do
   end
 
   let(:data) do
-    Struct.new(:settings, :look_regex, :sell_exclude_regex, :alchemy_mode, :silver_breakdown, :disk, :sacks_full)
+    Struct.new(:settings, :look_regex, :sell_exclude_regex, :alchemy_mode, :silver_breakdown, :disk, :sacks_full, :sell_keep_items)
           .new({ sell_loot_types: %w[skin gem], sell_appraise_types: [] }, /In the/, exclude, false, Hash.new(0), nil,
                { 'last cleared' => [] })
   end
@@ -118,6 +118,7 @@ RSpec.describe 'ELoot sell sacks read fresh contents' do
     stub_const('Inventory', inventory)
     stub_const('Sell', sell)
     eloot.module_eval(extract_lic_method(source, 'fresh_contents', source_path: eloot_path))
+    eloot.module_eval(extract_lic_method(source, 'sell_excluded?', source_path: eloot_path))
     sell.module_eval(%w[selling_type? furrier gemshop].map do |m|
       extract_lic_method(sell_source, m, source_path: eloot_path)
     end.push(*%w[check_bounty_furrier check_bounty_gems].map do |m|

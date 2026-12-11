@@ -24,6 +24,7 @@ RSpec.describe 'ELoot::Sell.handle_ingot' do
   let(:knapsack) { Struct.new(:id, :name, :contents).new('500', 'knapsack', stored + [gem]) }
   let(:refused_ids) { [] }
   let(:sell_exclude) { /(?!)/ }
+  let(:sell_keep_counts) { [] }
   let(:sell_types) { %w[gem valuable] }
   let(:selling_containers) { [knapsack] }
   let(:calls) { [] }
@@ -39,7 +40,8 @@ RSpec.describe 'ELoot::Sell.handle_ingot' do
     silver = [0]
     empty = empty_hand
     ledger = breakdown
-    data = Struct.new(:silver_breakdown, :sell_exclude_regex, :put_regex).new(ledger, sell_exclude, /put/)
+    data = Struct.new(:silver_breakdown, :sell_exclude_regex, :put_regex, :sell_keep_counts, :sell_keep_items, :disk)
+                 .new(ledger, sell_exclude, /put/, sell_keep_counts, {})
 
     mod = Module.new
     mod.define_singleton_method(:go2) { |place| recorder << [:go2, place] }
@@ -47,6 +49,7 @@ RSpec.describe 'ELoot::Sell.handle_ingot' do
     mod.define_singleton_method(:silver_deposit) { |**kw| recorder << [:silver_deposit, ledger['Gemshop']] && recorder << [:deposit_opts, kw] }
     mod.define_singleton_method(:in_hand?) { |item| hands.any? { |h| h.id == item.id } }
     mod.define_singleton_method(:data) { data }
+    mod.define_singleton_method(:msg) { |**| nil }
     mod.define_singleton_method(:set_selling_containers) { |type:| recorder << [:set_selling_containers, type] && sacks }
     mod.define_singleton_method(:fresh_contents) { |container| recorder << [:look, container.id] && container.contents.to_a }
     mod.define_singleton_method(:get_command) do |cmd, _regex, **|
@@ -68,6 +71,7 @@ RSpec.describe 'ELoot::Sell.handle_ingot' do
     gameobj = Module.new
     gameobj.define_singleton_method(:right_hand) { hands[0] }
     gameobj.define_singleton_method(:left_hand) { hands[1] }
+    gameobj.define_singleton_method(:inv) { [sack] }
     mod.const_set(:GameObj, gameobj)
 
     inventory = Module.new
@@ -94,7 +98,10 @@ RSpec.describe 'ELoot::Sell.handle_ingot' do
     sell.define_singleton_method(:selling_type?) { |obj| types.include?(obj.type) }
     mod.const_set(:Sell, sell)
 
-    %w[handle_ingot sell_stored_ingots sell_stored_ingot stow_held_note].each do |name|
+    %w[
+      handle_ingot sell_stored_ingots sell_stored_ingot stow_held_note
+      sell_excluded? protect_keep_counts known_possessions
+    ].each do |name|
       mod.module_eval(extract_lic_method(source, name, source_path: eloot_path))
     end
     mod.define_singleton_method(:hands) { hands }
@@ -198,6 +205,17 @@ RSpec.describe 'ELoot::Sell.handle_ingot' do
       harness.handle_ingot(stuck)
 
       expect(sold).to eq(%w[100])
+    end
+  end
+
+  context 'when a counted exclusion keeps two gold ingots' do
+    let(:sell_keep_counts) { [{ count: 2, regex: /\bgold ingot\b/, text: '2 gold ingot' }] }
+
+    it 'sells the stuck ingot and only the excess stored ingot' do
+      harness.handle_ingot(stuck)
+
+      expect(sold).to eq(%w[100 103])
+      expect(knapsack.contents.map(&:id)).to eq(%w[101 102 200])
     end
   end
 end
