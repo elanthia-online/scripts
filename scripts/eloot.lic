@@ -15,10 +15,15 @@
               game: Gemstone
               tags: loot
           required: Lich >= 5.22.0
-           version: 2.14.4
+           version: 2.15.0
 
   Improvements:
   Major_change.feature_addition.bugfix
+  v2.15.0 (2026-12-10)
+    - feature: a sell_exclude entry that starts with a number keeps that many and sells the rest,
+      for example "4 small statue" keeps 4 small statues and sells any beyond that
+      Counted exclusions also keep the requested reserve on hand when hoarding gems or reagents.
+      For a literal name starting with digits, use a regex such as "[4] small statue".
   v2.14.4 (2026-11-15)
     - fix: when a gold ingot won't fit during a locksmith pool return, eloot now sells all your
       stored ingots in one gemshop trip and banks the coins, instead of one trip per ingot.
@@ -461,7 +466,7 @@ module ELoot # Data
                   :urchin_msg, :gemshop_first, :reject_loot_names, :reject_loot_nouns, :version, :debug_logger, :details_check, :coin_bag_full,
                   :use_house_locker, :che_rooms, :che_entry, :che_exit, :towns, :gambling_kit, :gambling_kit_full, :ready_lines, :weapon_inv, :original_readylist, :blood_band,
                   :transmog_cache, :loot_exclude_regex, :critter_exclude_regex, :loot_keep_regex, :allowed_special_types, :sell_exclude_regex, :no_vib_regex, :vib_scrolls_regex,
-                  :pool_command, :town_refused
+                  :pool_command, :town_refused, :sell_keep_counts, :sell_keep_items
 
     def initialize(settings)
       @settings = settings
@@ -794,8 +799,16 @@ module ELoot # Data
       @critter_exclude_regex = build_word_boundary_regexes(@settings[:critter_exclude])
       @loot_keep_regex = build_word_boundary_regexes(@settings[:loot_keep])
 
-      # Word Boundaries for sell exceptions
-      @sell_exclude_regex = build_word_boundary_regexes(@settings[:sell_exclude])
+      # Word Boundaries for sell exceptions. An entry that starts with a number, like
+      # "4 small statue", keeps that many and lets the rest sell (Sell.protect_keep_counts).
+      keep_count_re = /\A\s*(\d+)\s+(\S.*?)\s*\z/
+      plain, counted = Array(@settings[:sell_exclude]).partition { |entry| entry.is_a?(Regexp) || entry.to_s !~ keep_count_re }
+      @sell_exclude_regex = build_word_boundary_regexes(plain)
+      @sell_keep_counts = counted.map do |entry|
+        count, name = entry.to_s.match(keep_count_re).captures
+        { count: count.to_i, regex: build_word_boundary_regexes([name]), text: entry.to_s }
+      end
+      @sell_keep_items = nil
     end
   end
 end
@@ -1464,7 +1477,7 @@ module ELoot # UI Setup
         self['keep_silvers_label'].tooltip_text = "Setting this will ensure you keep a certain number of silvers on you after selling."
 
         # Selling Grid
-        self['exclusions_label'].tooltip_text = "Exclusions should be entered one line at a time.\nRegular expressions are supported.\nEnter (?:aquamarine|gold) wand and gold ring as separate entries."
+        self['exclusions_label'].tooltip_text = "Enter one exclusion at a time. Regular expressions are supported.\nA leading count keeps that many and sells the excess. For example: 4 small statue."
         self['keep_scrolls_label'].tooltip_text = "Add spells to this list to prevent selling scrolls that have matching spells.\nVibrant scrolls are supported.\nExample: Enter 101v or 101 vibrant for the vibrant scrolls\nEnter just the spell number otherwise - 101"
 
         # Skinning Tab
@@ -3135,6 +3148,8 @@ module ELoot # Script utility type methods
     rows << ["  #{$lich_char}#{Script.current.name} settings sell_exclude \"black opal\" \"uncut diamond\""]
     rows << [{ value: "Wrong -- creates 2 separate one-word entries instead of 1:", alignment: :left }]
     rows << ["  #{$lich_char}#{Script.current.name} settings sell_exclude black opal"]
+    rows << [{ value: "Start a sell_exclude entry with a number to keep that many and sell the rest:", alignment: :left }]
+    rows << ["  #{$lich_char}#{Script.current.name} settings sell_exclude \"4 small statue\" \"black opal\""]
     rows << :separator
     rows << [{ value: "Clearing and resetting", alignment: :left }]
     rows << [{ value: "Give the setting name with nothing after it to clear a list to empty:", alignment: :left }]
@@ -3166,6 +3181,30 @@ module ELoot # Script utility type methods
       method_name = $3.sub(/^block in /, '')
       "#{method_name}(#{line_number})"
     end
+  end
+
+  # True when sell_exclude protects this item: it matches a plain entry, or it is one of
+  # the items held back by a "keep N" entry (see Sell.protect_keep_counts).
+  # @param obj [GameObj]
+  # @return [Boolean]
+  def self.sell_excluded?(obj)
+    return true if obj.name.to_s.match?(ELoot.data.sell_exclude_regex)
+
+    ELoot.counted_sell_excluded?(obj)
+  end
+
+  # Keep ordinary sell exclusions separate from holds for hoarding and recovery.
+  def self.counted_sell_excluded?(obj)
+    rules = ELoot.data.sell_keep_counts
+    return false unless rules&.any?
+    checked = ELoot.data.sell_keep_items
+    return checked[obj.id] if checked&.key?(obj.id)
+    return false unless rules.any? { |rule| obj.name.to_s.match?(rule[:regex]) }
+
+    # A shop can check an item outside the previous pass using the inventory
+    # Lich already knows about, without opening or inspecting containers.
+    Sell.protect_keep_counts(Sell.check_inventory(refresh: false) + [obj])
+    ELoot.data.sell_keep_items.fetch(obj.id, false)
   end
 
   def self.msg(type: "yellow", text: "", space: false)
@@ -4378,7 +4417,11 @@ module ELoot # Inventory methods
       # If item wasn't stored, pause and address
       unless stored
         ELoot.refuse_room_operation!('continue with full containers; make space and retry')
-        if Room.current.tags.any?(/locksmith|locksmith pool/i) && (gold_ingot = [GameObj.right_hand, GameObj.left_hand].find { |obj| obj.name =~ /gold ingot/ })
+        if Room.current.tags.any?(/locksmith|locksmith pool/i)
+          gold_ingot = [GameObj.right_hand, GameObj.left_hand].find { |obj| obj.name =~ /gold ingot/ }
+          Sell.protect_keep_counts([gold_ingot]) if gold_ingot
+        end
+        if gold_ingot && !ELoot.counted_sell_excluded?(gold_ingot)
           Sell.handle_ingot(gold_ingot)
         elsif on_full == :signal
           # Caller (box looting during a locksmith pool return) handles the recovery.
@@ -5313,7 +5356,7 @@ module ELoot # Gem and Reagent hoarding
         next unless Hoard.validate_hoarding_settings
 
         # Create the list of items to store
-        Hoard.hoarding_list
+        Hoard.hoarding_list(selling: !just_deposit)
 
         # Next unless there is something for use to do
         next unless Hoard.need_to_hoard?(just_deposit)
@@ -5424,7 +5467,7 @@ module ELoot # Gem and Reagent hoarding
       ELoot.save_hoard_profile if need_save
     end
 
-    def self.hoarding_list(single = nil)
+    def self.hoarding_list(single = nil, selling: false)
       ELoot.data.items_to_hoard = []
       obj_type = ELoot.data.hoard_type == 'alchemy' ? 'reagent' : ELoot.data.hoard_type
 
@@ -5446,21 +5489,30 @@ module ELoot # Gem and Reagent hoarding
         ELoot.data.items_to_hoard.concat(container.contents.to_a)
       end
 
+      candidates = ELoot.data.items_to_hoard.reject do |item|
+        item.type !~ /#{obj_type}/ || $sell_ignore.include?(item.id)
+      end
       if single
-        return ELoot.data.items_to_hoard.select { |item|
-          item.name =~ /\A#{Regexp.escape(single)}\z/ && item.type =~ /#{obj_type}/ && !$sell_ignore.include?(item.id)
-        }
+        candidates.select! { |item| item.name =~ /\A#{Regexp.escape(single)}\z/ }
+      else
+        if ELoot.data.everything_list && ELoot.data.everything.any?
+          candidates.reject! { |item| item.name =~ Regexp.union(ELoot.data.everything) }
+        end
+        if ELoot.data.only_list && ELoot.data.only.any?
+          candidates.select! { |item| item.name =~ Regexp.union(ELoot.data.only) }
+        end
       end
 
-      ELoot.data.items_to_hoard.reject! { |item| item.type !~ /#{obj_type}/ || $sell_ignore.include?(item.id) }
-
-      if ELoot.data.everything_list && ELoot.data.everything.any?
-        ELoot.data.items_to_hoard.reject! { |item| item.name =~ Regexp.union(ELoot.data.everything) }
+      if ELoot.data.sell_keep_counts&.any?
+        # Reserve from all items that can leave the player during this run.
+        sale_candidates = selling ? Sell.check_inventory(refresh: false) : []
+        Sell.protect_keep_counts(sale_candidates, hoard_candidates: candidates)
+        candidates.reject! { |item| ELoot.counted_sell_excluded?(item) }
       end
 
-      if ELoot.data.only_list && ELoot.data.only.any?
-        ELoot.data.items_to_hoard.select! { |item| item.name =~ Regexp.union(ELoot.data.only) }
-      end
+      return candidates if single
+
+      ELoot.data.items_to_hoard = candidates
     end
 
     def self.process_gems(inventory_gems)
@@ -6035,6 +6087,7 @@ module ELoot # Room looting
     # @param data [Hash] silver breakdown ledger, forwarded to appraise/sell_item
     # @return [void]
     def self.sell_box_contents(box, data, items = box.contents.to_a)
+      Sell.protect_keep_counts(items)
       routed = items.filter_map do |item|
         next if $sell_ignore.include?(item.id)
 
@@ -6061,6 +6114,7 @@ module ELoot # Room looting
 
         items_here.each do |item, shop|
           next if $sell_ignore.include?(item.id)
+          next if ELoot.counted_sell_excluded?(item)
 
           unless ELoot.in_hand?(item)
             next unless box.contents.to_a.include?(item)
@@ -7029,7 +7083,7 @@ module ELoot # Sells the loot
         bulk_sell = true
         bulk_sell = false if sack.contents.any? { |obj| obj.name =~ /bundle of/ }
 
-        if sack.contents.any? { |obj| obj.name.match?(ELoot.data.sell_exclude_regex) && obj.sellable =~ /furrier/ }
+        if sack.contents.any? { |obj| ELoot.sell_excluded?(obj) && obj.sellable =~ /furrier/ }
           bulk_sell = false
         end
 
@@ -7056,7 +7110,7 @@ module ELoot # Sells the loot
           sack.contents.each do |item|
             next if $sell_ignore.include?(item.id)
             next unless item.sellable =~ /furrier/
-            next if item.name.match?(ELoot.data.sell_exclude_regex)
+            next if ELoot.sell_excluded?(item)
             next unless item.name =~ /#{skin}|#{bundled_skins}/i
 
             $sell_ignore.push(item.id)
@@ -7130,7 +7184,7 @@ module ELoot # Sells the loot
         bulk_sell = true
         bulk_sell = false if sack.contents.any? { |obj| obj.name !~ /#{gem}/ && obj.type =~ /gem/ }
 
-        if sack.contents.any? { |obj| obj.name.match?(ELoot.data.sell_exclude_regex) && obj.sellable =~ /gemshop/ }
+        if sack.contents.any? { |obj| ELoot.sell_excluded?(obj) && obj.sellable =~ /gemshop/ }
           bulk_sell = false
         end
 
@@ -7175,11 +7229,12 @@ module ELoot # Sells the loot
       ELoot.data.gemshop_first = false
 
       all_contents = items.nil? ? Sell.check_inventory : items
+      Sell.protect_keep_counts(all_contents)
 
       all_contents.each { |thing|
         next if $sell_ignore.include?(thing.id)
         next if ReadyList.ready_list.find { |_k, v| v.id == thing.id }
-        next if thing.name.match?(ELoot.data.sell_exclude_regex)
+        next if ELoot.sell_excluded?(thing)
         next if thing.name =~ /\bbound\b|^shimmering \w+ orb$/
         next if selling.include?(thing.type) && !thing.type.nil?
         if !specific.nil?
@@ -7216,7 +7271,57 @@ module ELoot # Sells the loot
       return selling
     end
 
-    def self.check_inventory
+    # Applies the "keep N" entries of sell_exclude (for example "4 small statue"). Of the
+    # matching items in `candidates`, protects enough that you still have N, counting the
+    # matching items you hold outside `candidates` first. Keep the chosen IDs for
+    # this invocation, including nested pool recovery, without adding them to
+    # $sell_ignore. Only items still visible in inventory or in candidates count.
+    # @param candidates [Array<GameObj>] items about to be considered for sale
+    # @param hoard_candidates [Array<GameObj>] items that may be moved into hoard storage
+    # @return [void]
+    def self.protect_keep_counts(candidates, hoard_candidates: [])
+      rules = ELoot.data.sell_keep_counts
+      return if rules.nil? || rules.empty?
+
+      checked = (ELoot.data.sell_keep_items ||= {})
+      hoard_ids = hoard_candidates.map(&:id).to_set
+      candidates = (hoard_candidates + Array(candidates)).compact.uniq(&:id)
+      candidates.each { |obj| checked[obj.id] = false unless checked.key?(obj.id) }
+      otherwise_held, candidates = candidates.partition do |obj|
+        # Plain sell exclusions still allow an item to be hoarded.
+        $sell_ignore.include?(obj.id) || (!hoard_ids.include?(obj.id) && obj.name.to_s.match?(ELoot.data.sell_exclude_regex))
+      end
+      already_kept, unprotected = candidates.partition { |obj| checked[obj.id] }
+      candidates = already_kept + unprotected
+      candidate_ids = candidates.map(&:id).to_set
+      owned = (Sell.known_possessions + otherwise_held).uniq(&:id).reject { |obj| candidate_ids.include?(obj.id) }
+
+      rules.each do |rule|
+        held = owned.count { |obj| obj.name.to_s.match?(rule[:regex]) }
+
+        candidates.each do |obj|
+          break if held >= rule[:count]
+          next unless obj.name.to_s.match?(rule[:regex])
+
+          held += 1
+          next if checked[obj.id]
+
+          checked[obj.id] = true
+          ELoot.msg(type: "debug", text: "protect_keep_counts: keeping #{obj.name} (##{obj.id}) for \"#{rule[:text]}\"")
+        end
+      end
+    end
+
+    # Hands, worn items, and the visible contents of their containers. Disk
+    # items come from refreshed sale candidates because the disk cache can be stale.
+    # @return [Array<GameObj>]
+    def self.known_possessions
+      carried = [GameObj.right_hand, GameObj.left_hand].compact + GameObj.inv.to_a
+      found = carried + carried.flat_map { |obj| obj.contents.to_a }
+      found.reject { |obj| obj.id.nil? }.uniq(&:id)
+    end
+
+    def self.check_inventory(refresh: true)
       ELoot.msg(type: "debug")
 
       all_contents = []
@@ -7225,11 +7330,11 @@ module ELoot # Sells the loot
         next unless container
         next unless ELoot.data.settings[:sell_container].any? { |sell| item.to_s.match?(/#{Regexp.escape(sell)}/) }
 
-        Inventory.open_single_container(container)
+        Inventory.open_single_container(container) if refresh
         all_contents += container.contents.to_a
       end
 
-      all_contents += ELoot.disk_contents if ELoot.data.settings[:use_disk]
+      all_contents += ELoot.disk_contents if refresh && ELoot.data.settings[:use_disk]
 
       # Remove items from all_contents if their id is in the $sell_ignore array
       all_contents.reject! { |thing| $sell_ignore.include?(thing.id) }
@@ -7264,7 +7369,7 @@ module ELoot # Sells the loot
           next if $sell_ignore.include?(thing.id)
           next unless thing.type == "collectible"
           next if ReadyList.ready_list.find { |_k, v| v.id == thing.id }
-          next if thing.name.match?(ELoot.data.sell_exclude_regex)
+          next if ELoot.sell_excluded?(thing)
           next if thing.name =~ /bound/
 
           $sell_ignore.push(thing.id)
@@ -7303,7 +7408,7 @@ module ELoot # Sells the loot
           next unless thing.sellable.include?("consignment")
           next unless Sell.selling_type?(thing)
           next if ReadyList.ready_list.find { |_k, v| v.id == thing.id }
-          next if thing.name.match?(ELoot.data.sell_exclude_regex)
+          next if ELoot.sell_excluded?(thing)
           next if thing.name =~ /bound/
 
           if ELoot.data.alchemy_mode
@@ -7350,6 +7455,7 @@ module ELoot # Sells the loot
         ELoot.wait_rt
 
         items_to_sell.each do |item|
+          next if ELoot.sell_excluded?(item)
           next if ELoot.data.settings[:keep_transmogs] && Inventory.is_transmog?(item)
 
           Inventory.drag(item)
@@ -7495,7 +7601,7 @@ module ELoot # Sells the loot
                       Vars.needed_reagents.is_a?(String) &&
                       !Vars.needed_reagents.empty? &&
                       item.name =~ /#{Vars.needed_reagents}/
-        next false if item.name.match?(ELoot.data.sell_exclude_regex)
+        next false if ELoot.sell_excluded?(item)
         next false if ELoot.data.settings[:keep_transmogs] && Inventory.is_transmog?(item)
         true
       end
@@ -7557,7 +7663,7 @@ module ELoot # Sells the loot
         bulk_sell = false if ELoot.data.alchemy_mode
 
         # Bulk sell would also hand over furrier items of types the user isn't selling
-        if sack.contents.any? { |obj| obj.sellable =~ /furrier/ && (obj.name.match?(ELoot.data.sell_exclude_regex) || !wanted.call(obj)) }
+        if sack.contents.any? { |obj| obj.sellable =~ /furrier/ && (ELoot.sell_excluded?(obj) || !wanted.call(obj)) }
           bulk_sell = false
         end
 
@@ -7589,7 +7695,7 @@ module ELoot # Sells the loot
         sack.contents.each do |item|
           next if $sell_ignore.include?(item.id)
           next unless wanted.call(item)
-          next if item.name.match?(ELoot.data.sell_exclude_regex)
+          next if ELoot.sell_excluded?(item)
 
           if ELoot.data.alchemy_mode
             next if item.name =~ /#{Vars.needed_reagents}/ && Vars.needed_reagents.length.to_i > 0
@@ -7649,7 +7755,7 @@ module ELoot # Sells the loot
 
         # Bulk sell sack if it has gems and no exclusions
         if sack.contents.any? { |obj| obj.type =~ /gem/ } &&
-           sack.contents.none? { |obj| obj.type =~ /gem/ && obj.name.match?(ELoot.data.sell_exclude_regex) } &&
+           sack.contents.none? { |obj| obj.type =~ /gem/ && ELoot.sell_excluded?(obj) } &&
            ELoot.data.settings[:sell_loot_types].include?("gem") && !ELoot.data.alchemy_mode
           if type.nil? || type.include?('gem')
             Inventory.drag(sack) if [checkleft, checkright].index(sack.noun).nil?
@@ -7677,7 +7783,7 @@ module ELoot # Sells the loot
           next if $sell_ignore.include?(item.id)
           next unless item.sellable.include?("gemshop") || item.noun =~ /thorn|berry/ || item.type =~ /scarab/
           next unless Sell.selling_type?(item)
-          next if item.name.match?(ELoot.data.sell_exclude_regex)
+          next if ELoot.sell_excluded?(item)
 
           next if ELoot.data.settings[:sell_gold_rings] && item.name =~ ELoot.data.regex_gold_rings
           next if item.name =~ /\bbound\b|^shimmering \w+ orb$/
@@ -7853,6 +7959,7 @@ module ELoot # Sells the loot
           sack.contents.each do |item|
             next if $sell_ignore.include?(item.id)
             next unless item.name =~ ELoot.data.regex_gold_rings
+            next if ELoot.counted_sell_excluded?(item)
 
             $sell_ignore.push(item.id)
             Inventory.drag(item)
@@ -7900,11 +8007,13 @@ module ELoot # Sells the loot
     # @return [void]
     def self.sell_stored_ingots
       ELoot.set_selling_containers(type: 'gem').each do |sack|
-        ingots = ELoot.fresh_contents(sack).select do |obj|
+        contents = ELoot.fresh_contents(sack)
+        Sell.protect_keep_counts(contents)
+        ingots = contents.select do |obj|
           obj.name =~ /gold ingot/ &&
             Sell.selling_type?(obj) &&
             !$sell_ignore.include?(obj.id) &&
-            !obj.name.match?(ELoot.data.sell_exclude_regex)
+            !ELoot.sell_excluded?(obj)
         end
 
         break unless ingots.all? { |ingot| Sell.sell_stored_ingot(ingot, sack) }
@@ -8298,7 +8407,7 @@ module ELoot # Sells the loot
         next if $sell_ignore.include?(thing.id)
         next unless (thing.sellable.include?("pawnshop") && !thing.sellable.include?("gemshop")) || thing.type == "box" || thing.type =~ /clothing/
         next if ReadyList.ready_list.find { |_k, v| v.id == thing.id }
-        next if thing.name.match?(ELoot.data.sell_exclude_regex)
+        next if ELoot.sell_excluded?(thing)
         next unless Sell.selling_type?(thing)
         next if thing.name =~ /\bbound\b|^shimmering \w+ orb$/
         next if ELoot.data.settings[:sell_gold_rings] && thing.name =~ ELoot.data.regex_gold_rings
@@ -8582,6 +8691,9 @@ module ELoot # Sells the loot
       # Break rocks
       Sell.break_rocks if ELoot.data.settings[:sell_loot_types].include?("breakable")
 
+      # Hold back the items that "keep N" sell_exclude entries ask for
+      Sell.protect_keep_counts(Sell.check_inventory) if ELoot.data.sell_keep_counts&.any?
+
       # Hoard Stuff
       if ELoot.data.settings[:gem_horde] || ELoot.data.settings[:alchemy_horde]
         Hoard.hoard_items
@@ -8695,8 +8807,9 @@ module ELoot # Starts the script
   # sync up group disk variables
   ELoot.reset_disk_full(rebuild: false)
 
-  # Cleared every run so a prior ;eloot pool command does not carry over.
+  # Pool mode and quantity exclusions are scoped to this invocation.
   ELoot.data.pool_command = false
+  ELoot.data.sell_keep_items = nil
 
   # Sorter shows inventory checks so we kill it and restart
   ELoot.manage_sorter
