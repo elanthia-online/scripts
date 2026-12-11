@@ -15,7 +15,7 @@ RSpec.describe 'ELoot::Sell.handle_ingot' do
   let(:eloot_path) { find_lic_source('eloot.lic', from: File.expand_path('..', __dir__)) }
   let(:source) { File.read(eloot_path) }
 
-  let(:obj_class) { Struct.new(:id, :name, :noun, :type) }
+  let(:obj_class) { Struct.new(:id, :name, :noun, :type, :contents) }
   let(:empty_hand) { obj_class.new(nil, 'Empty', nil, nil) }
   let(:box) { obj_class.new('900', 'scuffed mithril box', 'box', 'box') }
   let(:stuck) { obj_class.new('100', 'bright gold ingot', 'ingot', 'valuable') }
@@ -100,7 +100,7 @@ RSpec.describe 'ELoot::Sell.handle_ingot' do
 
     %w[
       handle_ingot sell_stored_ingots sell_stored_ingot stow_held_note
-      sell_excluded? protect_keep_counts known_possessions
+      sell_excluded? counted_sell_excluded? protect_keep_counts known_possessions
     ].each do |name|
       mod.module_eval(extract_lic_method(source, name, source_path: eloot_path))
     end

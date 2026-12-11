@@ -142,6 +142,7 @@ RSpec.describe 'ELoot::Loot.sell_box_contents' do
     data_obj = Object.new
     data_obj.define_singleton_method(:put_regex) { /put/ }
     mod.define_singleton_method(:data) { data_obj }
+    mod.define_singleton_method(:counted_sell_excluded?) { |_| false }
     # Mirrors ELoot.nearest_shop: nil when the town hasn't got the shop.
     mod.define_singleton_method(:nearest_shop) { |shop| missing.include?(shop) ? nil : "#{shop}-room" }
     mod.const_set(:ELoot, mod)
@@ -2734,6 +2735,7 @@ RSpec.describe 'ELoot::Hoard.hoarding_list' do
 
     eloot = Module.new
     eloot.define_singleton_method(:data) { data }
+    eloot.define_singleton_method(:counted_sell_excluded?) { |_| false }
 
     stow_list = Module.new
     stow_list.define_singleton_method(:stow_list) { { pouch: container } }
@@ -2807,6 +2809,7 @@ RSpec.describe 'ELoot::Hoard.hoarding_list (duplicate-grouping, gem type)' do
 
     eloot = Module.new
     eloot.define_singleton_method(:data) { data }
+    eloot.define_singleton_method(:counted_sell_excluded?) { |_| false }
 
     stow_list = Module.new
     stow_list.define_singleton_method(:stow_list) { { backpack: backpack, mantle: mantle } }
