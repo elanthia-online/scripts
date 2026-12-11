@@ -5,7 +5,7 @@ require_relative '../../spec_helper'
 RSpec.describe 'eLoot counted sell exclusions' do
   let(:path) { find_lic_source('eloot.lic', from: File.expand_path('..', __dir__)) }
   let(:source) { File.read(path) }
-  let(:item) { Struct.new(:id, :name, :type, :sellable, :contents) }
+  let(:item) { Struct.new(:id, :name, :type, :sellable, :contents, :noun) }
   let(:statues) { (1..7).map { |id| item.new(id.to_s, 'a small statue', 'magic', 'pawnshop') } }
   let(:pack) { item.new('100', 'pack', nil, nil, statues.dup) }
   let(:outer_bag) { item.new('101', 'unsold bag', nil, nil, []) }
@@ -153,5 +153,113 @@ RSpec.describe 'eLoot counted sell exclusions' do
     sell.custom_list('small statue')
 
     expect(pack.contents.map(&:id)).to eq(%w[1 2 3 4])
+  end
+
+  context 'when recovering a held box with full containers at the pool' do
+    let(:loot) { Module.new }
+    let(:box) { item.new('200', 'a strongbox', 'box', nil, statues.first(3), 'strongbox') }
+
+    before do
+      settings[:sell_exclude] = ['2 small statue']
+      data.build_compiled_filters
+      pack.contents.clear
+      hands << box
+      loot.module_eval(extract_lic_method(source, 'sell_box_contents', source_path: path))
+      stub_const('Room', Module.new)
+      allow(Room).to receive(:current).and_return(double(dijkstra: [nil, { 'pawn' => 1 }]))
+      allow(Room).to receive(:[]).with('pawn').and_return(double(tags: ['pawnshop']))
+      allow(eloot).to receive(:nearest_shop).with('pawnshop').and_return('pawn')
+      allow(eloot).to receive(:in_hand?) { |object| hands.include?(object) }
+      allow(GameObj).to receive(:left_hand) { hands[1] || item.new }
+      allow(Inventory).to receive(:drag) do |object|
+        hands << object
+        box.contents.delete(object)
+      end
+      allow(sell).to receive(:appraise) do |object, *_args|
+        sold << object.id
+        hands.delete(object)
+      end
+    end
+
+    it 'routes only the excess from the box to a shop' do
+      loot.sell_box_contents(box, {})
+
+      expect(sold).to eq(['3'])
+      expect(box.contents.map(&:id)).to eq(%w[1 2])
+    end
+
+    it 'counts a statue already carried outside the box toward the reserve' do
+      pack.contents << box.contents.pop
+
+      loot.sell_box_contents(box, {})
+
+      expect(sold).to eq(['2'])
+      expect((box.contents + pack.contents).map(&:id)).to eq(%w[1 3])
+    end
+  end
+
+  context 'when hoarding gems from a pouch outside the sell containers' do
+    let(:hoard) { Module.new }
+    let(:diamonds) { (21..26).map { |id| item.new(id.to_s, 'an uncut diamond', 'gem', 'gemshop') } }
+
+    before do
+      settings[:sell_exclude] = ['2 uncut diamond']
+      settings[:sell_loot_types] = ['gem']
+      data.build_compiled_filters
+      pack.contents.clear
+      outer_bag.contents.replace(diamonds.first(3))
+      data.hoard_type = 'gem'
+      data.container_settings = [:pouch]
+      data.use_hoarding = true
+      stub_const('Hoard', hoard)
+      stub_const('Room', Module.new)
+      allow(Room).to receive(:current).and_return(double(id: 5))
+      %w[hoard_items hoarding_list].each do |method|
+        hoard.module_eval(extract_lic_method(source, method, source_path: path))
+      end
+      allow(StowList).to receive(:stow_list).and_return({ default: pack, pouch: outer_bag })
+      allow(hoard).to receive(:set_type_vars)
+      allow(hoard).to receive(:validate_hoarding_settings).and_return(true)
+      allow(hoard).to receive(:need_to_hoard?).and_return(false)
+      allow(hoard).to receive(:leave_locker)
+    end
+
+    it 'reserves two pouch diamonds and permits a single excess diamond to be hoarded' do
+      hoard.hoard_items('gem', true)
+
+      expect(data.items_to_hoard.map(&:id)).to eq(['23'])
+      expect(hoard.hoarding_list('an uncut diamond').map(&:id)).to eq(['23'])
+    end
+
+    it 'reserves the pouch diamonds when the matching sell-sack diamonds are about to sell' do
+      pack.contents.replace(diamonds.last(3))
+      sell.protect_keep_counts(sell.check_inventory)
+      expect(pack.contents.none? { |diamond| eloot.sell_excluded?(diamond) }).to be(true)
+
+      hoard.hoard_items('gem')
+
+      expect(data.items_to_hoard.map(&:id)).to eq(['23'])
+      outer_bag.contents.delete(diamonds[2])
+      sell.custom_list('uncut diamond')
+      expect(sold).to eq(%w[24 25 26])
+      expect(outer_bag.contents.map(&:id)).to eq(%w[21 22])
+    end
+
+    it 'counts diamonds in the sell sack as carried when only hoarding' do
+      pack.contents.replace(diamonds.last(3))
+
+      hoard.hoard_items('gem', true)
+
+      expect(data.items_to_hoard.map(&:id)).to eq(%w[21 22 23])
+    end
+
+    it 'can reserve some of the gems when a plain exclusion also matches them' do
+      settings[:sell_exclude] << 'uncut diamond'
+      data.build_compiled_filters
+
+      hoard.hoard_items('gem', true)
+
+      expect(data.items_to_hoard.map(&:id)).to eq(['23'])
+    end
   end
 end

@@ -22,6 +22,7 @@
   v2.15.0 (2026-12-10)
     - feature: a sell_exclude entry that starts with a number keeps that many and sells the rest,
       for example "4 small statue" keeps 4 small statues and sells any beyond that
+      Counted exclusions also keep the requested reserve on hand when hoarding gems or reagents.
       For a literal name starting with digits, use a regex such as "[4] small statue".
   v2.14.4 (2026-11-15)
     - fix: when a gold ingot won't fit during a locksmith pool return, eloot now sells all your
@@ -5355,7 +5356,7 @@ module ELoot # Gem and Reagent hoarding
         next unless Hoard.validate_hoarding_settings
 
         # Create the list of items to store
-        Hoard.hoarding_list
+        Hoard.hoarding_list(selling: !just_deposit)
 
         # Next unless there is something for use to do
         next unless Hoard.need_to_hoard?(just_deposit)
@@ -5466,7 +5467,7 @@ module ELoot # Gem and Reagent hoarding
       ELoot.save_hoard_profile if need_save
     end
 
-    def self.hoarding_list(single = nil)
+    def self.hoarding_list(single = nil, selling: false)
       ELoot.data.items_to_hoard = []
       obj_type = ELoot.data.hoard_type == 'alchemy' ? 'reagent' : ELoot.data.hoard_type
 
@@ -5488,25 +5489,30 @@ module ELoot # Gem and Reagent hoarding
         ELoot.data.items_to_hoard.concat(container.contents.to_a)
       end
 
+      candidates = ELoot.data.items_to_hoard.reject do |item|
+        item.type !~ /#{obj_type}/ || $sell_ignore.include?(item.id)
+      end
       if single
-        return ELoot.data.items_to_hoard.select do |item|
-          next false unless item.name =~ /\A#{Regexp.escape(single)}\z/ && item.type =~ /#{obj_type}/
-
-          !$sell_ignore.include?(item.id) && !ELoot.counted_sell_excluded?(item)
+        candidates.select! { |item| item.name =~ /\A#{Regexp.escape(single)}\z/ }
+      else
+        if ELoot.data.everything_list && ELoot.data.everything.any?
+          candidates.reject! { |item| item.name =~ Regexp.union(ELoot.data.everything) }
+        end
+        if ELoot.data.only_list && ELoot.data.only.any?
+          candidates.select! { |item| item.name =~ Regexp.union(ELoot.data.only) }
         end
       end
 
-      ELoot.data.items_to_hoard.reject! do |item|
-        item.type !~ /#{obj_type}/ || $sell_ignore.include?(item.id) || ELoot.counted_sell_excluded?(item)
+      if ELoot.data.sell_keep_counts&.any?
+        # Reserve from all items that can leave the player during this run.
+        sale_candidates = selling ? Sell.check_inventory(refresh: false) : []
+        Sell.protect_keep_counts(sale_candidates, hoard_candidates: candidates)
+        candidates.reject! { |item| ELoot.counted_sell_excluded?(item) }
       end
 
-      if ELoot.data.everything_list && ELoot.data.everything.any?
-        ELoot.data.items_to_hoard.reject! { |item| item.name =~ Regexp.union(ELoot.data.everything) }
-      end
+      return candidates if single
 
-      if ELoot.data.only_list && ELoot.data.only.any?
-        ELoot.data.items_to_hoard.select! { |item| item.name =~ Regexp.union(ELoot.data.only) }
-      end
+      ELoot.data.items_to_hoard = candidates
     end
 
     def self.process_gems(inventory_gems)
@@ -6081,6 +6087,7 @@ module ELoot # Room looting
     # @param data [Hash] silver breakdown ledger, forwarded to appraise/sell_item
     # @return [void]
     def self.sell_box_contents(box, data, items = box.contents.to_a)
+      Sell.protect_keep_counts(items)
       routed = items.filter_map do |item|
         next if $sell_ignore.include?(item.id)
 
@@ -7270,16 +7277,19 @@ module ELoot # Sells the loot
     # this invocation, including nested pool recovery, without adding them to
     # $sell_ignore. Only items still visible in inventory or in candidates count.
     # @param candidates [Array<GameObj>] items about to be considered for sale
+    # @param hoard_candidates [Array<GameObj>] items that may be moved into hoard storage
     # @return [void]
-    def self.protect_keep_counts(candidates)
+    def self.protect_keep_counts(candidates, hoard_candidates: [])
       rules = ELoot.data.sell_keep_counts
       return if rules.nil? || rules.empty?
 
       checked = (ELoot.data.sell_keep_items ||= {})
-      candidates = Array(candidates).compact.uniq(&:id)
+      hoard_ids = hoard_candidates.map(&:id).to_set
+      candidates = (hoard_candidates + Array(candidates)).compact.uniq(&:id)
       candidates.each { |obj| checked[obj.id] = false unless checked.key?(obj.id) }
       otherwise_held, candidates = candidates.partition do |obj|
-        $sell_ignore.include?(obj.id) || obj.name.to_s.match?(ELoot.data.sell_exclude_regex)
+        # Plain sell exclusions still allow an item to be hoarded.
+        $sell_ignore.include?(obj.id) || (!hoard_ids.include?(obj.id) && obj.name.to_s.match?(ELoot.data.sell_exclude_regex))
       end
       already_kept, unprotected = candidates.partition { |obj| checked[obj.id] }
       candidates = already_kept + unprotected
