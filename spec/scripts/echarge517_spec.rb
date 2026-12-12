@@ -16,6 +16,11 @@ module Echarge517Spec
   module Harness; end
   Harness.module_eval(PARSE_SRC, SOURCE_PATH)
   Parse = Harness::Parse
+
+  module Charging
+    Parse = Echarge517Spec::Parse
+  end
+  Charging.module_eval(extract_lic_method(SOURCE, 'charge_item', source_path: SOURCE_PATH), SOURCE_PATH)
 end
 
 RSpec.describe 'echarge517.lic Parse' do
@@ -40,6 +45,16 @@ RSpec.describe 'echarge517.lic Parse' do
                'A strand of pure essence leaps from the orb and onto the crystal!',
                'It flares a sickening green and then goes dim.']
       expect(parse.rub_result(lines).first).to eq(:greened)
+    end
+
+    it 'waits for the player reply when a bystander rub ends in a green flare' do
+      bystander = ['Someone gestures over the pulsating orb while holding a hollowed small statue near it.',
+                   'A strand of pure essence leaps from the orb and onto the statue!',
+                   'It flares a sickening green and then goes dim.']
+      expect(bystander.grep(parse::RUB_START)).to be_empty
+      expect(parse.rub_result([bystander.last])).to eq([:unknown, nil])
+      expect(parse.rub_result(["The orb isn't properly prepared for recharging.", bystander.last])).to eq([:not_ready, nil])
+      expect('You gesture over the pulsating orb while holding a small statue near it.').to match(parse::RUB_START)
     end
 
     it 'reads the other outcomes' do
@@ -277,5 +292,47 @@ RSpec.describe 'echarge517.lic Parse' do
   it 'reloads without constant warnings' do
     expect { Echarge517Spec::Harness.module_eval(Echarge517Spec::PARSE_SRC, Echarge517Spec::SOURCE_PATH) }
       .not_to output.to_stderr
+  end
+end
+
+RSpec.describe 'echarge517.lic shared-workshop charging' do
+  subject(:charge) { script.charge_item(item, orb, 5) }
+
+  let(:script) { Echarge517Spec::Charging }
+  let(:item) { double('small statue', id: '200') }
+  let(:orb) { double('recorded orb', id: '300') }
+  let(:other_orb) { double('bystander orb', id: '301') }
+  let(:shrink) { 'The pulsating orb shrinks somewhat.' }
+  let(:bystander_cast) { ['Someone gestures over the pulsating orb while muttering a few arcane phrases.', shrink] }
+  let(:added) { ['You successfully add 1 additional charge to the small statue.'] }
+
+  before do
+    allow(script).to receive(:to_right_hand).with(item).and_return(true)
+    allow(script).to receive(:detect).with(item).and_return([3, 24, false])
+    allow(script).to receive(:right_id).and_return(item.id)
+    allow(script).to receive(:room_orbs).and_return([orb, other_orb])
+    allow(script).to receive(:clear).and_return([])
+  end
+
+  it 'does not recast for a bystander shrink before or during a rub' do
+    allow(script).to receive(:clear).and_return(bystander_cast, [])
+    allow(script).to receive(:capture).with('rub #300', Echarge517Spec::Parse::RUB_START, use_fput: false)
+                                      .and_return(added + bystander_cast, added)
+    expect(script).not_to receive(:ready_orb)
+    expect(charge).to eq([:at_limit, 3, 5, orb])
+  end
+
+  it 'rearms the only visible orb when it shrinks' do
+    allow(script).to receive(:room_orbs).and_return([orb])
+    allow(script).to receive(:clear).and_return([shrink], [])
+    allow(script).to receive(:capture).and_return(added)
+    expect(script).to receive(:ready_orb).with(orb).once.and_return(:ready)
+    expect(charge).to eq([:at_limit, 3, 5, orb])
+  end
+
+  it 'rearms once when the recorded orb refuses a rub in a shared room' do
+    allow(script).to receive(:capture).and_return(["The orb isn't properly prepared for recharging."])
+    expect(script).to receive(:ready_orb).with(orb).once.and_return(:ready)
+    expect(charge).to eq([:orb_unconfirmed, 3, 3, nil])
   end
 end
