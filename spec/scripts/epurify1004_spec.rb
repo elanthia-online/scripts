@@ -91,6 +91,26 @@ RSpec.describe 'epurify1004.lic Parse' do
     end
   end
 
+  describe '.resume_stop' do
+    it 'does not sing again past a stop line an earlier run reached' do
+      expect(parse.resume_stop('somewhat', 0, 'safe')).to eq(:somewhat)
+      expect(parse.resume_stop('smoother', 2, 'safe')).to eq(:smoother)
+      expect(parse.resume_stop('crack', 0, 'bold')).to eq(:crack)
+      expect(parse.resume_stop('orb', 0, 'safe')).to eq(:orb)
+      # A record from before 'last' was kept: the smoother count alone.
+      expect(parse.resume_stop(nil, 2, 'safe')).to eq(:smoother)
+    end
+
+    it 'goes on where the rules allow, keyed on this run\'s risk' do
+      expect(parse.resume_stop('better', 0, 'safe')).to be_nil
+      expect(parse.resume_stop('smoother', 1, 'safe')).to be_nil
+      expect(parse.resume_stop('smoother', 2, 'bold')).to be_nil
+      expect(parse.resume_stop('somewhat', 0, 'bold')).to be_nil
+      expect(parse.resume_stop('hindered', 0, 'safe')).to be_nil
+      expect(parse.resume_stop('misfire', 0, 'safe')).to be_nil
+    end
+  end
+
   it 'records a state for each result' do
     expect(parse.state_for(:orb)).to eq('orb')
     expect(parse.state_for(:already_orb)).to eq('orb')
@@ -108,6 +128,25 @@ RSpec.describe 'epurify1004.lic Parse' do
     expect(parse.value(['You learn nothing new about the sapphire.'])).to be_nil
     # Low values read differently (seen in logs).
     expect(parse.value(["This is a small item, under a pound.  It's not worth much...around 24 silvers."])).to eq(24)
+  end
+
+  it 'reads the loresing purpose of an orb (gswiki Loresinging, Purified Gems)' do
+    orb = '...the glimaerstone seems to resonate with your voice, and you feel it trying to draw power from you.'
+    mage = '...the emerald seems to resonate with your voice, and you feel it trying to draw power from you.'
+    expect(parse.purpose(['You sing in Guildspeak:', orb, 'Roundtime: 7 sec.'])).to eq(:orb)
+    expect(parse.purpose([mage, 'It pulses strongly with the rhythm of your words.'])).to eq(:mage)
+    expect(parse.purpose(['Your music surrounds the emerald, but it simply resonates with what you previously learned.']))
+      .to eq(:earlier_verse)
+    expect(parse.purpose(['You learn nothing new about the emerald.'])).to be_nil
+    expect('Your music surrounds the emerald, but it simply resonates.').to match(parse::PURPOSE_START)
+    expect('As you sing, you feel a faint resonating vibration').to match(parse::PURPOSE_START)
+  end
+
+  it 'reads an appraisal (gswiki APPRAISE)' do
+    expect(parse.appraisal('You estimate that the blue diamond is a very rare gemstone of fair quality and worth approximately ' \
+                           '7,400 silvers. It would need to be supplied to be used in an alteration.')).to eq(7400)
+    expect(parse.appraisal('As best you can tell, the clear tourmaline is a common gemstone of average quality.')).to be_nil
+    expect(parse.appraisal(nil)).to be_nil
   end
 
   describe 'jar and put replies' do
@@ -176,5 +215,25 @@ RSpec.describe 'epurify1004.lic Parse' do
     expect(parse.options('jar Bold value')).to eq(['jar', { 'value' => true, 'bold' => true }])
     expect(parse.options('safe leather pouch')).to eq(['safe leather pouch', {}])
     expect(parse.options('')).to eq(['', {}])
+  end
+
+  it "reads a count of days for forget older and set expire" do
+    expect(parse.days("90")).to eq(90)
+    expect(parse.days("180 days")).to eq(180)
+    expect(parse.days("1y")).to eq(365)
+    expect(parse.days("year")).to eq(365)
+    expect(parse.days("0")).to be_nil
+    expect(parse.days("soon")).to be_nil
+  end
+
+  it 'takes an only list last, and matches names against it' do
+    expect(parse.options('pack all only sapphire, uncut diamond'))
+      .to eq(['pack', { 'only' => ['sapphire', 'uncut diamond'], 'all' => true }])
+    expect(parse.options('only ruby')).to eq(['', { 'only' => ['ruby'] }])
+    expect(parse.options('only pouch')).to eq(['', { 'only' => ['pouch'] }])
+    expect(parse.wanted?('a blue sapphire', ['sapphire'])).to be true
+    expect(parse.wanted?('blue sapphires', ['sapphire'])).to be true
+    expect(parse.wanted?('an uncut ruby', ['sapphire', 'diamond'])).to be false
+    expect(parse.wanted?('an uncut ruby', nil)).to be true
   end
 end
