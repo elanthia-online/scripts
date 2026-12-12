@@ -1,0 +1,1697 @@
+=begin
+  epurify1004.lic
+
+  For bards: sings Purification Song (1004) to gems, one held gem at a time, and
+  sorts what comes out. Point it at a container, a gem, or a jar, bottle or
+  beaker of gems (held or in a container). Loose gems are sung where they lie;
+  a jar is staged before casting and its finished non-orbs go back into that
+  jar. Orbs go to your orb container or stay loose. With value on, orbs at or
+  above the minimum go to a valued container. An orb still awaiting its value
+  stays loose so a later run can try the loresong again. The WebUI window lists
+  carried gems and jars, with pickup, purification, sorting, and settings.
+
+  Singing stops on the wiki's warning lines: the safe setting stops at "improves
+  somewhat" or the second "smoother and more pure", the bold setting at "crack
+  loudly", and both stop at "severely affecting", an orb, or "cannot be purified
+  any further". If a run stops partway through a gem, the next run keeps its
+  smoother count unless you add again. Before each song it checks health (65 HP
+  minimum), mana and wounds. Rank 3 wounds, and hand or arm wounds at the
+  handheal rank, trigger eherbs before purification resumes. Results are kept
+  per game and shared by your characters. Finished
+  loose gems and verified jars are skipped unless you ask again. Changed or
+  earlier-version jars require an explicit again. The default gem list is
+  based on PurifyL by Leafiara, with local additions.
+
+  Commands:
+    ;epurify1004                              - Show the commands.
+    ;epurify1004 <container|jar|gem>          - Same as sing.
+    ;epurify1004 all [target]                 - Sing to every eligible gem type in the target.
+    ;epurify1004 forget <gem|jar|container|#id> - Forget the records for the target and its contents.
+    ;epurify1004 help                         - Show the commands.
+    ;epurify1004 list [orbs|max|sung|shattered] - Gems and jars on record.
+    ;epurify1004 list window                  - Open the gem window.
+    ;epurify1004 move orbs|max|sung to <container> - Move recorded gems and verified jars you carry.
+    ;epurify1004 set                          - Show the settings.
+    ;epurify1004 set from <container>         - Where ;epurify1004 sing looks when no target is given.
+    ;epurify1004 set handheal 1|2|3           - Heal hand and arm wounds of this rank or worse.
+    ;epurify1004 set heal on|off              - Run eherbs for other blocking injuries.
+    ;epurify1004 set jars matching|any|off    - Use verified matching jars, also start empty jars, or keep sorted gems loose.
+    ;epurify1004 set min <silvers>            - Orbs worth this much go to the valued container.
+    ;epurify1004 set orbs <container>         - Where orbs go.
+    ;epurify1004 set risk safe|bold           - When to stop singing a gem (see above).
+    ;epurify1004 set sung <container>         - Where loose sung gems go (default: back where they were).
+    ;epurify1004 set valued <container>       - Where orbs worth the minimum go.
+    ;epurify1004 set value on|off             - Loresing every orb for its value.
+    ;epurify1004 sing [target] [all] [again] [bold|safe] [value] - Sing to the gems in a container, jar or gem.
+        all: every gem, not just the worthwhile ones. again: gems and jars sung before too.
+    ;epurify1004 ui                           - Open the gem window.
+    ;epurify1004 window                       - Open the gem window.
+
+  Author: Claude Code(Creator and Feature Additions), Codex(Bug Fixes and Review), RuseofFools (Very Little)
+  Required: Lich >= 5.25.1
+  Tags: bard, 1004, purification song, purify, gems, orbs, jars, loresing, webui
+  Version: 1.0.0
+
+  Recently changed:
+    v1.0.0  (2026-12-12)
+      - initial elanthia-online release, formerly gempurify 1.6
+=end
+
+module EPurify1004
+  %i[Snap Stop Parse SONG MANA_WAIT_SECONDS SAFE_HEALTH MAX_SINGS HINDER_TRIES MAX_SHAKES VALUE_TRIES HAND_PARTS DEFAULTS STATES GET_REPLY Window].each { |name| remove_const(name) if const_defined?(name, false) }
+  singleton_methods(false).each { |m| singleton_class.send(:remove_method, m) }
+
+  SONG              = 1004
+  MANA_WAIT_SECONDS = 300
+  SAFE_HEALTH       = 65  # gswiki: a shatter does up to about 60 damage, always to the hand
+  MAX_SINGS         = 40  # per gem; 5% of max value a step, so a gem never needs this many
+  HINDER_TRIES      = 5
+  MAX_SHAKES        = 300
+  VALUE_TRIES       = 3   # loresings per orb that may come back without a value
+  DEFAULTS = { 'risk' => 'safe', 'value' => false, 'min' => 5000, 'jars' => 'matching', 'heal' => false,
+               'handheal' => '3' }.freeze
+  STATES   = %w[orb max sung shattered].freeze
+
+  # An item and the container it sits in (nil when held or worn).
+  Snap = Struct.new(:id, :name, :noun, :container_id)
+
+  # Raised to end a run cleanly: the gem in hand is put back and the summary shown.
+  class Stop < StandardError; end
+
+  # Pure parsing of game replies: no game calls, so it can be tested offline.
+  # Messages: gswiki Purification Song (1004), Pure gem, Loresinging; jar replies
+  # from egemhoarder.lic and alchemy.lic; loresing value lines from in-game logs.
+  module Parse
+    FLAGS = %w[all again bold safe value].freeze
+
+    # sing #<gem> after PREPARE 1004 ("Your spellsong is ready."):
+    #   You weave another verse into your harmony, directing the sound of your voice at a blue sapphire.
+    #   The opening can also be "You sing a melody, directing the sound of your voice at ..."
+    #   In response to your voice, the gem glows luminously, its crystalline structure reforming as the gem becomes more perfect.
+    #   Sing Roundtime 3 Seconds.
+    SING_START = /\A(?:You weave another verse|You sing a melody, directing the sound of your voice at |Your song misfires|What were you referring|I could not find|You must be holding|Your armor prevents|You can't|You don't|You do not|\.\.\.wait|Wait \d+|But you)/
+
+    # Most decisive first: an orb line can follow a progress line in one reply.
+    OUTCOMES = [
+      [:shattered,   /shatter into thousands of fragments/],
+      [:orb,         /very essence flows into it/],
+      [:already_orb, /resonates in response to your voice, you sense that it cannot be purified any further/],
+      [:at_max,      /vibrates slightly in your hand, you sense that it cannot be purified any further/],
+      [:severe,      /severely affecting the crystalline structure/],
+      [:crack,       /crack loudly and strain under the force of the song/],
+      [:somewhat,    /crystalline structure of the gem improves somewhat/],
+      [:smoother,    /smoother and more pure in color/],
+      [:better,      /the gem becomes more perfect/],
+      [:hindered,    /Your armor prevents the (?:spell|song)/],
+      [:misfire,     /\AYour song misfires/],
+      [:no_gem,      /What were you referring to|I could not find what you were referring to|You must be holding/],
+      [:wait,        /\A\.\.\.wait|\AWait \d+ sec/]
+    ].freeze
+
+    # Each of these raised the gem's value by about 5% of its maximum.
+    PROGRESS = %i[better smoother somewhat crack severe].freeze
+    PROGRESS_LINES = OUTCOMES.filter_map { |name, pattern| pattern if PROGRESS.include?(name) }.freeze
+
+    LABELS = {
+      better: 'more perfect', smoother: 'smoother and more pure (near your limit)',
+      somewhat: 'improves somewhat (last safe step)', crack: 'cracks and strains (risky)',
+      severe: 'severely affected (would shatter)', orb: 'became an orb', already_orb: 'already an orb',
+      at_max: 'already at its best', shattered: 'SHATTERED', misfire: 'the song misfired'
+    }.freeze
+
+    def self.sing_result(lines)
+      return :no_reply if lines.nil?
+
+      text = Array(lines)
+      OUTCOMES.each { |name, re| return name if text.any? { |line| line.match?(re) } }
+      :unknown
+    end
+
+    def self.improved?(lines, outcome)
+      PROGRESS.include?(outcome) || (outcome == :orb && lines.any? { |line| PROGRESS_LINES.any? { |pattern| line.match?(pattern) } })
+    end
+
+    # :sing again, :again (same step, the song did not land) or :stop.
+    # smoother_count includes this reply. Safe stops where PurifyL does.
+    def self.next_step(outcome, smoother_count, risk)
+      case outcome
+      when :better then :sing
+      when :smoother then risk == 'bold' || smoother_count < 2 ? :sing : :stop
+      when :somewhat then risk == 'bold' ? :sing : :stop
+      when :hindered, :wait then :again
+      else :stop
+      end
+    end
+
+    def self.state_for(outcome)
+      case outcome
+      when :orb, :already_orb then 'orb'
+      when :at_max then 'max'
+      when :shattered then 'shattered'
+      when :misfire then 'no_progress'
+      when *PROGRESS then 'sung'
+      end
+    end
+
+    # loresing <noun>, please tell me and tell me true,;What might be your own value?
+    #   You sing in Guildspeak: / "..." / As you sing, you feel a faint resonating vibration ...
+    #   ... In your best estimation, it's worth about 150,000 silvers.
+    #   Roundtime: 7 sec.
+    VALUE_START = /\AYou sing|\AAs you sing|\ACan't loresing|\AYour song is weak|\AYou learn nothing new|\A\.\.\.wait/
+    VALUE = /(?:worth about|not worth much\.*\s*around) ([\d,]+) silvers/
+
+    def self.value(lines)
+      Array(lines).each do |line|
+        m = line.match(VALUE)
+        return m[1].delete(',').to_i if m
+      end
+      nil
+    end
+
+    # As in eLoot, capture custom introductions as well as stock replies.
+    # Only conventional placement replies or inventory evidence confirm a move.
+    PUT_REPLY = Regexp.union(
+      /\A(?:You\b|Spreading your wings|Draping the|Heedful of your surroundings|Reaching over your shoulder)/,
+      /\A(?:An ethereal.*?light swirls|As you move to put away|That is closed|That is not yours|Hey, that belongs to|Get what)/,
+      /filling it|is full|no room|won't fit|can't fit|There isn't any more room|does not appear to be a suitable/i,
+      /crumbles? and decays? away|crumbles? into a pile of dust|What were you referring|I could not find/i
+    ).freeze
+
+    def self.put_result(lines)
+      case Array(lines).join("\n")
+      when /is full|no room|won't fit|can't fit|There isn't any more room/i then :full
+      when /does not appear to be a suitable/i then :unsuitable
+      when /^That is closed|^You can't .*It's closed!/i then :closed
+      when /^You (?:put|place|slip|tuck) .+ (?:in|into|inside|within) .+|^You add .+ to .+/ then :ok
+      when '' then :no_reply
+      else :failed
+      end
+    end
+
+    # shake #<jar> while holding it: one gem falls into your free hand.
+    SHAKE_REPLY = /falls? into your|free hand|nothing falls out|realize that it is empty|What were you referring|I could not find|\AYou can't/
+
+    def self.shake_result(line)
+      case line.to_s
+      when /falls? into your/ then :gem
+      when /free hand/ then :hands_full
+      when /nothing falls out|realize that it is empty/ then :empty
+      when '' then :no_reply
+      else :other
+      end
+    end
+
+    # "a small glass jar containing blue sapphires" -> "blue sapphires"
+    def self.jar_contents(long)
+      long.to_s.gsub('$_', '')[/\bcontaining\s+(.+?)\s*\z/, 1]
+    end
+
+    JAR_PORTIONS = /\AInside (?:the|your) .+? you see ([\d,]+) portions? of (.+?)\.(?:\s|\z)/
+    JAR_EMPTY = /\A(?:The|Your) (?:.+? )?(?:jar|bottle|beaker) is empty\.\s*\z/i
+    JAR_LOOK_REPLY = Regexp.union(JAR_PORTIONS, JAR_EMPTY, /\AYou can't|\AWhat were you referring|\AI could not find/)
+
+    def self.jar_measurement(line)
+      if (match = line.to_s.match(JAR_PORTIONS))
+        [match[1].delete(',').to_i, match[2]]
+      elsif line.to_s.match?(JAR_EMPTY)
+        [0, nil]
+      end
+    end
+
+    def self.plain(name)
+      name.to_s.sub(/\A(?:an?|some|the)\s+/i, '').strip
+    end
+
+    # Does a jar "containing blue sapphires" take a "blue sapphire"?
+    def self.jar_holds?(contents, gem_name)
+      have = contents.to_s.downcase.strip
+      gem = plain(gem_name).downcase
+      return false if have.empty? || gem.empty?
+
+      pattern = gem.split.map { |w| Regexp.escape(w).sub(/y\z/, '(?:y|ie)') + '(?:s|es)?' }.join(' ')
+      have.match?(/\A#{pattern}\z/)
+    end
+
+    def self.name_matches?(name, pattern)
+      words = pattern.to_s.downcase.split
+      return false if words.empty?
+
+      name.to_s.downcase.match?(/\b#{words.map { |w| Regexp.escape(w) }.join('.*\b')}/)
+    end
+
+    # Accept "all pouch again" and "pouch all again". Other flags go at the end.
+    def self.options(args)
+      words = args.to_s.split
+      flags = {}
+      flags[words.pop.downcase] = true while words.any? && FLAGS.include?(words.last.downcase)
+      if words.first&.casecmp?('all')
+        words.shift
+        flags['all'] = true
+      end
+      [words.join(' '), flags]
+    end
+
+    # Based on PurifyL by Leafiara, with local additions. Nouns match the gem's
+    # noun exactly. Names match the end of its name for shared nouns like amber.
+    WORTH_NOUNS = %w[aetherstone alexandrite auboraline azel beryl blazestar bloodjewel bluerock caederine carnelian
+                     cinderstone despanal diamond doomstone duskjewel emerald eostone faenor feystone firedrop firestone
+                     galena goldstone heliotrope jacinth lichstone mekret nightstone pearl prehnite rhimar riftshard
+                     riftstone rivertear roestone rosepar sandruby saewehna shadowglass smoldereye snowstone spherine
+                     tanzanite thunderstone waterweb wraithaline wyrdshard].freeze
+
+    WORTH_NAMES = ['aster opal', 'azure salt sapphire', 'black opal', 'black-cored emerald orb', 'blackened feystone core',
+                   'blue-green glacial core', 'blue green lagoon opal', 'blue sapphire', 'blue shimmarglin sapphire',
+                   'blue sky opal', 'blue-veined volcanic obsidian', 'bluish black razern-bloom', 'brilliant lilac glimaerstone',
+                   "brilliant wyrm's-tooth amethyst", 'cabochon of striated grape jade', 'carmine cinnabar stone',
+                   'cerulean glimaerstone', 'chameleon agate', 'chunk of pale blue ice stone', 'chunk of snowy white ice stone',
+                   'cloud opal', 'cloudy alexandrite shard', 'craggy orb of coppery blue azurite', 'cushion-cut vibrant carmine ruby',
+                   'dark blue tempest stone', 'dark-forked ivory dendritic agate', 'dark ivory aranthium-bloom',
+                   "deep blue mermaid's-tear sapphire", "deep blue tide's-heart opal", "dragon's-fang quartz", "dragon's-tear ruby",
+                   'dragonfire opal', 'dragonsbreath sapphire', 'dragonseye sapphire', 'droplet of honey amber',
+                   'ebon winternight sapphire', 'ebon-washed carnelian red ammolite', 'faceted teal sapphire',
+                   "faceted wyrm's heart sapphire", 'fiery gold-flecked sunstone', 'flickering snowfire ruby',
+                   'fossilized bessho lizard spur', 'fragment of pale green-blue aquamarine', 'gilt-sprouted icy white quartz',
+                   'golden glimaerstone', 'golden moonstone', 'golden rhimar-bloom', 'gold-haloed pale dragonseye sapphire',
+                   'gold-suffused resinous honey opal', 'green alexandrite stone', 'grooved burnt orange sea star',
+                   'indigo-cored stormy violet amethyst', 'lavender shimmarglin sapphire', 'lilac-crested molten gold ametrine',
+                   'misty grey deathstone', 'misty silver crystalline spiral', 'moonglae opal', 'nearly black pomegranate red garnet',
+                   'nival everfrost shard', 'niveous snowdrop', 'opaline moonstone', 'pale green moonstone',
+                   'pastel-hued wintersbite pearl', 'peach glimaerstone', 'pear-shaped greenish yellow citrine',
+                   'pearly grey ice stone', "Phoen's eye topaz", 'piece of dusky blue sapphire', 'pink sapphire',
+                   'plum-flecked ruby zoisite', 'polished dark blue amber', 'prismatic rose gold fire agate',
+                   'purple black thunderhead opal', 'rainbow-swept royal blue moonstone', 'raw chunk of titian orange sunstone',
+                   'red-clouded black moonstone', 'red starstone', 'red sunstone', "rich cerulean mermaid's-tear sapphire",
+                   'rough-edged matte white soulstone', 'rutilated frostbite amethyst', 'sanguine pyrope teardrop',
+                   'scaled indigo ammolite', 'scintillating fiery scarlet starstone', 'shadow amethyst', 'shard of rainbow quartz',
+                   'silver-cored vortex stone', 'silvery moonstone', 'smooth dolphin stone disc', 'sparkling ice blue dreamstone',
+                   'sylvarraend ruby', 'tangerine wulfenite crystal', 'thin blade of verdant sea glass', 'tigerfang crystal',
+                   'turbid aortic amber', 'twilight blue azurite crystal', 'ultramarine glimaerstone', 'uncut ruby', 'uncut sunstone',
+                   'variegated mushroom-hued jasper', 'verdigris Kai Toka tradebar', 'versicolored sharp crimson crystal',
+                   'vinous gigasblood ruby', 'vivid cobalt blue spinel', 'volcanic blue larimar stone', 'white sunstone',
+                   'yellow sunstone'].freeze
+
+    def self.worth?(name, noun)
+      gem = plain(name).downcase
+      return false if gem.match?(/smooth stone/)
+
+      WORTH_NOUNS.include?(noun.to_s.downcase) ||
+        WORTH_NAMES.any? { |w| gem.match?(/(?:\A|\s)#{Regexp.escape(w.downcase)}\z/) }
+    end
+  end
+
+  # ---- messages and records ---------------------------------------------------
+
+  def self.say(message, type = 'info', summary: false)
+    Thread.current[:epurify1004_window_feedback]&.call(message, type, summary)
+    Lich::Messaging.msg(type, "[epurify1004] #{message}")
+  end
+
+  def self.opt(key)
+    value = CharSettings[key]
+    value.nil? ? DEFAULTS[key] : value
+  end
+
+  # Kept per game (GameSettings), keyed by item id, so every character sees what
+  # was sung: a gem keeps its id when handed over. Gems put back into a jar lose
+  # theirs, so a jar is recorded as a whole.
+  def self.records(kind)
+    stored = GameSettings[kind]
+    stored ? stored.dup : {}
+  end
+
+  def self.remember(kind, id, fields)
+    key = id.to_s
+    return GameSettings[kind]&.delete(key) unless fields
+
+    entry = fields.merge('by' => Char.name, 'at' => Time.now.to_i)
+    # Lich replays this merge against the current stored row, including when
+    # another session created this map after this session read it.
+    GameSettings.to_hash.merge!(kind => { key => entry }) { |_, current, additions| current.merge(additions) }
+  end
+
+  # ---- game I/O ---------------------------------------------------------------
+
+  # The text lines of the reply to command, or nil when it did not all arrive.
+  def self.capture(command, start_pattern, quiet: false)
+    waitrt?
+    waitcastrt?
+    yield if block_given?
+    reply = Lich::Util.capture_command(command, start_pattern, usexml: false, timeout: 8, quiet: quiet, use_fput: false)
+    return reply.lines if reply.complete?
+
+    say("Incomplete reply to #{command} (#{reply.status}).", 'warn') unless quiet
+    nil
+  end
+
+  def self.right_id
+    GameObj.right_hand&.id
+  end
+
+  def self.left_id
+    GameObj.left_hand&.id
+  end
+
+  def self.held?(id)
+    [right_id, left_id].include?(id)
+  end
+
+  GET_REPLY = /\AYou (?:remove|get|grab|pick|reach|take|retrieve|slip|pull)|\AGet what|\AYou can't|What were you referring|I could not find/
+
+  def self.take_in_hand(snap)
+    return true if held?(snap.id)
+
+    waitrt?
+    dothistimeout("get ##{snap.id}", 5, GET_REPLY)
+    held?(snap.id)
+  end
+
+  def self.to_right_hand(snap)
+    return false unless take_in_hand(snap)
+
+    # SWAP exchanges the hands, so a held container moves to the left.
+    fput('swap') if left_id == snap.id
+    right_id == snap.id
+  end
+
+  def self.container_has_item?(target_id, item_id)
+    GameObj[target_id]&.contents&.any? { |item| item.id == item_id }
+  end
+
+  def self.wait_released(id, seconds = 2)
+    deadline = Time.now + seconds
+    while held?(id)
+      return false if Time.now >= deadline
+
+      sleep 0.1
+    end
+    true
+  end
+
+  # jar_portions: the jar's count just before this put. A gem put into a jar
+  # loses its id, so only a count one higher can confirm an unclear reply.
+  def self.put_into(snap, target_id, jar_portions: nil)
+    waitrt?
+    return :missing unless held?(snap.id)
+
+    was_listed = container_has_item?(target_id, snap.id)
+    reply = Lich::Util.capture_command("_drag ##{snap.id} ##{target_id}", Parse::PUT_REPLY, usexml: false, timeout: 5)
+    result = reply.complete? ? Parse.put_result(reply.lines) : :no_reply
+    # An unrelated "You ..." line with its own prompt can end the capture
+    # before the put reply. Give the hand a moment to clear before failing.
+    released = %i[failed no_reply].include?(result) && wait_released(snap.id)
+    return result == :ok ? :failed : result if !released && held?(snap.id)
+    return :ok if result == :ok
+
+    if jar_portions
+      after = measure_jar_id(target_id)
+      return after&.first == jar_portions + 1 ? :ok : :unconfirmed
+    end
+
+    # Container updates publish at the prompt. An old entry could still be
+    # present from before the pickup, so confirm that case with a fresh feed.
+    return :ok if !was_listed && container_has_item?(target_id, snap.id)
+
+    item = Lich::Common::Inventory.refresh&.[](snap.id)
+    item&.parent_item&.id == target_id ? :ok : :unconfirmed
+  end
+
+  def self.inventory
+    Lich::Common::Inventory.refresh || raise(Stop, 'The game did not send your inventory. Try again in a moment.')
+  end
+
+  # Everything on you (held, worn, or inside those), from one inventory request.
+  def self.carried
+    inventory.all.select do |item|
+      top = item
+      depth = 0
+      while top.parent_item && depth < Lich::Common::Inventory::MAX_TREE_DEPTH
+        top = top.parent_item
+        depth += 1
+      end
+      top.held? || top.worn?
+    end
+  end
+
+  def self.snap(item)
+    Snap.new(item.id, Parse.plain(item.name), item.noun, item.parent_item&.id)
+  end
+
+  def self.tags(item)
+    item.type.to_s.split(',')
+  end
+
+  def self.gem?(item)
+    tags(item).include?('gem')
+  end
+
+  def self.jar?(item)
+    tags(item).include?('jar')
+  end
+
+  # What a jar holds ("blue sapphires"), or nil when it is empty.
+  def self.jar_holds(item)
+    Parse.jar_contents(item.long) || GameObj[item.id]&.after_name.to_s[/\Acontaining\s+(.+)/, 1]
+  end
+
+  def self.measure_jar(jar)
+    measure_jar_id(jar.id)
+  end
+
+  def self.measure_jar_id(id)
+    waitrt?
+    Parse.jar_measurement(dothistimeout("look in ##{id}", 5, Parse::JAR_LOOK_REPLY))
+  end
+
+  def self.long_name(item)
+    Parse.plain(item.long || item.name)
+  end
+
+  def self.item_id(text)
+    text.to_s.strip[/\A#?(\d+)\z/, 1]
+  end
+
+  def self.target_name(item)
+    name = long_name(item)
+    jar?(item) ? name.sub(/\s+containing\s+.+\z/, '') : name
+  end
+
+  # Exact names and ids win. A jar's contents match only an explicit description.
+  def self.find_item(items, wanted)
+    if (id = item_id(wanted))
+      return items.find { |i| i.id == id }
+    end
+
+    name = Parse.plain(wanted)
+    return if name.empty?
+
+    found = items.select { |i| [Parse.plain(i.name), target_name(i), long_name(i)].any? { |n| n.casecmp?(name) } }
+    if found.empty?
+      found = items.select do |i|
+        label = name.match?(/\bcontaining\b/i) ? long_name(i) : target_name(i)
+        Parse.name_matches?(label, name)
+      end
+    end
+    if found.size > 1
+      choices = found.first(5).map { |i| "#{long_name(i)} (##{i.id})" }
+      raise Stop, "More than one item matches \"#{wanted}\". Use a specific #id: #{choices.join(', ')}."
+    end
+
+    found.first
+  end
+
+  def self.find_container(items, wanted, allow_jar: false)
+    boxes = items.select { |i| jar?(i) ? allow_jar : i.container? }
+    find_item(boxes, wanted)
+  end
+
+  def self.container_setting(items, key)
+    find_container(items, CharSettings[key])
+  end
+
+  # The carried snapshot already contains the children of an open container.
+  def self.open_container(item)
+    return item unless item.closed?
+
+    dothistimeout("open ##{item.id}", 5, /\AYou open|\AThat is already open|\AYou can't|is locked/)
+    opened = inventory[item.id]
+    return opened if opened && !opened.closed?
+
+    raise Stop, "Could not verify that #{long_name(item)} opened."
+  end
+
+  # ---- safety -----------------------------------------------------------------
+
+  def self.wait_for(seconds = MANA_WAIT_SECONDS)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
+    wait_until { yield || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline }
+    yield
+  end
+
+  # Head and nerve wounds hinder the song; a badly hurt arm or hand cannot hold
+  # the gem (PurifyL's healing rule).
+  # The third value is true when a hand or arm wound set off healing; then
+  # eherbs must also clear the hand and arm scars that stop the song (see
+  # hands_left).
+  def self.wound_problem
+    hand = HAND_PARTS.max_by { |part| Wounds.send(part).to_i }
+    rank = Wounds.send(hand).to_i
+    if rank.positive? && rank >= opt('handheal').to_i
+      return ["a rank #{rank} wound to your #{area_name(hand)}", true, true]
+    end
+
+    severe = Wounds.all_wounds.find { |_, wound| wound.to_i >= 3 }
+    return ["a rank 3 wound to your #{area_name(severe.first)}", true] if severe
+
+    worst = ->(*parts) { parts.map(&:to_i).max }
+    return ['head or nerve wounds', false] if worst.(Wounds.head, Scars.head, Wounds.nerves, Scars.nerves) >= 2
+    if worst.(Wounds.rightHand, Wounds.rightArm, Scars.rightHand, Scars.rightArm) >= 2 &&
+       worst.(Wounds.leftHand, Wounds.leftArm, Scars.leftHand, Scars.leftArm) >= 2
+      return ['wounds on both arms', false]
+    end
+    if worst.(Scars.rightArm, Scars.leftArm, Scars.rightHand, Scars.leftHand) >= 3
+      return ['a crippled arm or hand', false]
+    end
+
+    nil
+  end
+
+  HAND_PARTS = %w[rightHand leftHand rightArm leftArm].freeze
+
+  def self.area_name(part)
+    part == 'nsys' ? 'nerves' : part.gsub(/([a-z])([A-Z])/, '\1 \2').downcase
+  end
+
+  # What eherbs left on the hands and arms. The song fails on a rank 2 or 3
+  # hand or arm scar; a rank 1 scar does not matter.
+  def self.hands_left
+    HAND_PARTS.each do |part|
+      wound = Wounds.send(part).to_i
+      return "a rank #{wound} wound to your #{area_name(part)}" if wound.positive?
+
+      scar = Scars.send(part).to_i
+      return "a rank #{scar} scar on your #{area_name(part)}" if scar >= 2
+    end
+    nil
+  end
+
+  def self.heal_wounds
+    wait_while { stunned? }
+    problem, severe, hands = wound_problem
+    return unless problem
+
+    unless severe || opt('heal')
+      raise Stop, "Stopped for #{problem}. Use ;epurify1004 set heal on to run eherbs for this injury."
+    end
+
+    waitrt?
+    waitcastrt?
+    if running?('eherbs', exact_match: true)
+      say("Waiting for eherbs to finish healing #{problem}.")
+      wait_while { running?('eherbs', exact_match: true) }
+    else
+      raise Stop, "Stopped for #{problem}. Eherbs is unavailable." unless Script.exists?('eherbs')
+
+      say("Healing #{problem} with eherbs.")
+      # Eherbs heals the whole body. For the hands and arms skip rank 1 scars,
+      # which do not stop the song; per run only, eherbs does not save it.
+      healer = hands ? Script.start_child('eherbs', '--skipscars=on') : Script.start_child('eherbs')
+      raise Stop, "Could not start eherbs for #{problem}." unless healer
+
+      healer.join
+    end
+
+    waitrt?
+    remaining, = wound_problem
+    remaining ||= hands && hands_left
+    raise Stop, "Still have #{remaining} after eherbs (out of herbs?). Purification stopped." if remaining
+
+    say('Eherbs cleared the blocking injury. Continuing purification.')
+  end
+
+  def self.guard
+    maximum = maxhealth.to_i
+    raise Stop, 'Could not verify your maximum health. Try again once your vitals arrive.' if maximum <= 0
+    raise Stop, "Your maximum health is #{maximum}. Purification requires at least #{SAFE_HEALTH} HP." if maximum < SAFE_HEALTH
+
+    heal_wounds
+    waitrt?
+    waitcastrt?
+    unless checkhealth.to_i >= SAFE_HEALTH
+      say("Waiting for #{SAFE_HEALTH} health: a shattering gem can do up to about 60 damage.")
+      raise Stop, "Health stayed below #{SAFE_HEALTH}." unless wait_for { checkhealth.to_i >= SAFE_HEALTH }
+    end
+    spell = Spell[SONG]
+    return if spell.affordable?
+
+    say("Waiting for mana for #{spell.name}.")
+    raise Stop, "Timed out waiting for mana for #{spell.name}." unless wait_for { spell.affordable? }
+    raise Stop, "Health fell below #{SAFE_HEALTH} while waiting for mana." if checkhealth.to_i < SAFE_HEALTH
+  end
+
+  def self.prepare_song
+    spell = Spell[SONG]
+    return true if checkprep == spell.name
+
+    dothistimeout('release', 5, /You feel the magic of your spell rush away|You don't have a prepared spell/) unless checkprep == 'None'
+    waitrt?
+    waitcastrt?
+    result = dothistimeout("prepare #{SONG}", 8, /\AYour spell(?:song)? is ready|\AYou already have a spell readied|\AYou do not know that spell|\ABut you don't have any mana|\AYou can't/)
+    return true if result.to_s.start_with?('Your spell')
+
+    raise Stop, "Could not prepare #{spell.name}: #{result || 'no reply'}"
+  end
+
+  # ---- singing ----------------------------------------------------------------
+
+  # Sings to the gem in your right hand until a stop line. Returns
+  # [state, steps, last outcome].
+  # smoother: the count from an earlier run that stopped partway. Progress is
+  # kept in ctx[:progress] so an interrupted gem can still be recorded.
+  def self.purify_held(gem, ctx, smoother: 0)
+    steps = 0
+    songs = 0
+    retries = 0
+    MAX_SINGS.times do
+      guard
+      raise Stop, "#{gem.name} is no longer in your hand." unless right_id == gem.id
+
+      prepare_song
+      lines = capture("sing ##{gem.id}", Parse::SING_START) do
+        raise Stop, "Health fell below #{SAFE_HEALTH} before the cast." if checkhealth.to_i < SAFE_HEALTH
+        raise Stop, "#{gem.name} is no longer in your hand." unless right_id == gem.id
+      end
+      outcome = Parse.sing_result(lines)
+      case outcome
+      when :no_reply
+        raise Stop, "#{gem.name}: no reply to the song arrived in time (lag?). Stopping so nothing is guessed."
+      when :unknown
+        say("#{gem.name}: a reply this script does not know. Stopping so nothing is guessed:", 'warn')
+        Array(lines).each { |line| say("  #{line}", 'warn') }
+        raise Stop, 'Paste those lines to have the script taught them.'
+      when :no_gem
+        raise Stop, "Could not sing to #{gem.name}: it is not in your hand."
+      end
+
+      steps += 1 if Parse.improved?(lines, outcome)
+      smoother += 1 if outcome == :smoother
+      songs += 1
+      ctx[:progress] = { 'songs' => songs, 'steps' => steps, 'smoother' => smoother }
+      if (label = Parse::LABELS[outcome])
+        bonus = steps.positive? ? " (+#{steps * 5}% of its max value so far)" : ''
+        say("#{gem.name}: #{label}#{bonus}.", outcome == :shattered ? 'warn' : 'info')
+      end
+      ctx[:stats][:songs] += 1
+
+      case Parse.next_step(outcome, smoother, ctx[:risk])
+      when :sing then retries = 0
+      when :again
+        retries += 1
+        raise Stop, "#{gem.name}: the song kept failing (#{outcome})." if retries > HINDER_TRIES
+      else
+        return [Parse.state_for(outcome), steps, outcome]
+      end
+    end
+    [Parse.state_for(:better), steps, :limit]
+  end
+
+  # Loresings the held orb for its value; nil when the song does not say.
+  def self.orb_value(gem)
+    if (other = GameObj.left_hand)&.id && other.noun.to_s.casecmp?(gem.noun)
+      say("Empty your left hand to appraise #{gem.name}.", 'warn')
+      return nil
+    end
+    return nil unless wait_for(60) { checkmana.to_i >= 5 }
+
+    lines = capture("loresing #{gem.noun}, please tell me and tell me true,;What might be your own value?", Parse::VALUE_START) do
+      raise Stop, "#{gem.name} is no longer in your hand." unless right_id == gem.id
+    end
+    waitrt?
+    Parse.value(lines)
+  end
+
+  def self.jar_matches_record?(measurement, record)
+    return false unless measurement && measurement.first == record['portions']
+
+    count, contents = measurement
+    count.zero? || Parse.jar_holds?(contents, record['gem_name'])
+  end
+
+  # A matching name is insufficient: a previously untracked jar could hold
+  # the same gem at any stage of purification.
+  def self.deposit_in_jar(gem, dest_id, state, excluded)
+    mode = opt('jars')
+    return false if mode == 'off'
+
+    known = records('jars')
+    # Without a saved jar for this gem, matching mode has nothing to look up.
+    if mode == 'matching' && known.none? { |_id, rec| rec['gem_state'] == state && rec['gem_name'].to_s.casecmp?(gem.name) }
+      return false
+    end
+
+    dest = Lich::Common::Inventory.refresh&.[](dest_id)
+    return false unless dest
+
+    jars = dest.contents.select { |item| jar?(item) && item.id != excluded }
+    matching = jars.select do |jar|
+      record = known[jar.id]
+      record && record['gem_state'] == state && record['gem_name'].to_s.casecmp?(gem.name)
+    end
+    empty = mode == 'any' ? jars.reject { |jar| matching.include?(jar) || jar_holds(jar) } : []
+
+    (matching + empty).each do |jar|
+      break unless held?(gem.id)
+
+      measurement = measure_jar(jar)
+      next unless measurement
+      count = measurement.first
+      next unless (mode == 'any' && count.zero?) || (matching.include?(jar) && jar_matches_record?(measurement, known[jar.id]))
+      next unless put_into(gem, jar.id, jar_portions: count) == :ok
+
+      remember('jars', jar.id, 'name' => target_name(jar), 'status' => 'stored', 'portions' => count + 1,
+               'gem_name' => gem.name, 'gem_state' => state)
+      return true
+    end
+
+    false
+  end
+
+  def self.deposit(gem, dest_id, state, excluded: nil, loose_only: false)
+    return unless held?(gem.id)
+    return :jar if !loose_only && deposit_in_jar(gem, dest_id, state, excluded)
+
+    :loose if put_into(gem, dest_id) == :ok
+  end
+
+  def self.place(gem, home, ctx, record, source_jar)
+    state = record['state']
+    return :shattered if state == 'shattered'
+
+    destinations = []
+    if state == 'orb' && !record['value_pending']
+      some_value = record['value']
+      destinations << ctx[:valued] if some_value && some_value >= ctx[:min]
+      destinations << ctx[:orbs]
+    elsif %w[max sung].include?(state) && !source_jar
+      destinations << ctx[:sung]
+    end
+
+    destinations.compact.uniq(&:id).each do |destination|
+      placement = deposit(gem, destination.id, state, excluded: source_jar, loose_only: !record['value'].nil?)
+      return placement if placement
+
+      say("#{long_name(destination)} could not take #{gem.name}.", 'warn')
+    end
+
+    if source_jar && %w[max sung].include?(state)
+      return :source_jar if put_into(gem, source_jar, jar_portions: ctx[:jar_portions]) == :ok
+
+      say("Could not return #{gem.name} to its jar. Trying the staging container.", 'warn')
+    end
+    return :loose if put_into(gem, home) == :ok
+
+    location = held?(gem.id) ? 'It is still in your hand.' : 'Its location is unconfirmed.'
+    raise Stop, "Could not put #{gem.name} (##{gem.id}) away. #{location}"
+  end
+
+  def self.needs_value?(record, ctx)
+    record && record['state'] == 'orb' && record['value'].nil? && record['value_tries'].to_i < VALUE_TRIES &&
+      (ctx[:value] || record['value_pending'])
+  end
+
+  def self.appraise(gem, record, ctx)
+    record['value_pending'] = true
+    value = orb_value(gem)
+    if value
+      record['value'] = value
+      record['value_pending'] = false
+      ctx[:values] << value
+      say("#{gem.name}: worth about #{value} silvers.")
+    else
+      record['value_tries'] = record['value_tries'].to_i + 1
+      if record['value_tries'] >= VALUE_TRIES
+        record['value_pending'] = false
+        say("#{gem.name}: no value after #{VALUE_TRIES} loresings. Sorting it as an orb without one.", 'warn')
+      else
+        say("#{gem.name}: value pending. Keeping it loose for the next purification run.", 'warn')
+      end
+    end
+  end
+
+  # Resolve a fresh cast or a pending valuation before choosing where to stow it.
+  def self.sing_gem(gem, home, ctx, prior: nil, source_jar: nil)
+    ctx[:progress] = nil
+    heal_wounds
+    raise Stop, "Could not get #{gem.name} into your right hand." unless to_right_hand(gem)
+
+    if needs_value?(prior, ctx)
+      record = prior.dup
+    else
+      resumed = !ctx[:again] && prior&.dig('state') == 'interrupted'
+      state, steps, last = purify_held(gem, ctx, smoother: resumed ? prior['smoother'].to_i : 0)
+      ctx[:stats][:steps] += steps
+      record = { 'name' => gem.name, 'state' => state, 'steps' => steps, 'last' => last.to_s }
+      record['value'] = prior['value'] if state == 'orb' && prior && prior['value']
+    end
+    state = record['state']
+    ctx[:stats][state.to_sym] += 1
+    appraise(gem, record, ctx) if needs_value?(record, ctx)
+    placement = place(gem, home, ctx, record, source_jar)
+    ctx[:handoff] << gem.id if placement == :loose && state == 'orb' && !record['value_pending']
+    [state, placement]
+  rescue Stop
+    if held?(gem.id) && put_into(gem, home) != :ok
+      if held?(gem.id)
+        say("#{gem.name} (##{gem.id}) is still in your hand.", 'warn')
+      else
+        say("The location of #{gem.name} (##{gem.id}) is unconfirmed.", 'warn')
+      end
+    end
+    raise
+  ensure
+    # Stopped partway through the song, by Stop, ;kill or a disconnect: keep
+    # the smoother count for next time. Built here because ;kill skips rescue.
+    if !record && ctx[:progress]
+      record = { 'name' => gem.name, 'state' => 'interrupted' }.merge(ctx[:progress])
+    end
+    remember('gems', gem.id, %i[jar source_jar].include?(placement) ? nil : record) if record
+  end
+
+  def self.done?(record, ctx)
+    !ctx[:again] && STATES.include?(record&.dig('state')) && !needs_value?(record, ctx)
+  end
+
+  def self.skip_jar?(jar, prior, ctx)
+    return false if ctx[:again] || !prior || prior['retry']
+
+    reason = if prior['status'] == 'partial'
+               "previous run was interrupted. Check #{prior['stage']} for loose gems. Add again to sing the contents of the jar"
+             elsif prior['portions'].nil?
+               'previous-version record has no confirmed count. Add again to sing its contents'
+             else
+               measurement = measure_jar(jar)
+               if !measurement
+                 'could not verify its contents. Try again after checking the jar'
+               elsif measurement.first.zero?
+                 remember('jars', jar.id, prior.merge('portions' => 0, 'gem_state' => nil))
+                 'the jar is empty'
+               elsif prior['portions'].zero?
+                 return false
+               elsif jar_matches_record?(measurement, prior)
+                 'its recorded contents are still present. Add again to resing'
+               else
+                 "contents changed (#{prior['portions']} recorded, #{measurement.first} found). Add again to sing the whole jar"
+               end
+             end
+    ctx[:stats][:skipped_jars] += 1
+    say("Skipping #{long_name(jar)}: #{reason}.", 'warn')
+    true
+  end
+
+  # Track each extracted id as soon as it appears, including a gem that could
+  # not be stowed. A confirmed empty reply is required before any singing.
+  def self.stage_jar_gems(jar, stage, staged, ctx)
+    loop do
+      waitrt?
+      result = Parse.shake_result(dothistimeout("shake ##{jar.id}", 5, Parse::SHAKE_REPLY))
+      obj = GameObj.left_hand
+      gem = obj&.id && Snap.new(obj.id, Parse.plain(obj.name), obj.noun, stage.id)
+      staged << gem if gem
+      return true if result == :empty && !gem
+      raise Stop, "Could not confirm the next shake of #{target_name(jar)} (#{result})." unless result == :gem && gem
+      raise Stop, "Too many gems to stage from #{target_name(jar)}." if staged.size > MAX_SHAKES
+      return false if staged.size == 1 && !ctx[:all] && !Parse.worth?(gem.name, gem.noun)
+
+      placement = put_into(gem, stage.id)
+      unless placement == :ok
+        raise Stop, "Could not stage #{gem.name} in #{long_name(stage)} (#{placement}). No songs were cast for this jar."
+      end
+    end
+  end
+
+  def self.report_staged_gems(staged)
+    return if staged.empty?
+
+    snapshot = Lich::Common::Inventory.refresh unless staged.all? { |gem| held?(gem.id) }
+    locations = staged.group_by do |gem|
+      next 'still in your hands' if held?(gem.id)
+
+      parent = snapshot&.[](gem.id)&.parent_item
+      parent ? "still loose in #{long_name(parent)}" : 'at an unconfirmed location'
+    end
+    locations.each do |where, gems|
+      say("#{gems.size} gem(s) from the jar #{where} (#{gems.map { |gem| "##{gem.id}" }.join(', ')}).", 'warn')
+    end
+  end
+
+  def self.restore_unstarted_jar(jar, stage, staged, held_jar)
+    before = staged.size
+    if held?(jar.id)
+      staged.reverse_each do |gem|
+        break if !held?(gem.id) && right_id && left_id
+        break unless take_in_hand(gem) && put_into(gem, jar.id) == :ok
+
+        staged.delete(gem)
+      end
+    end
+    returned = before - staged.size
+    say("Returned #{returned} gem(s) to #{jar.name} without casting.") if returned.positive?
+
+    return true if held_jar && held?(jar.id)
+    return true if !held_jar && held?(jar.id) && put_into(jar, stage.id) == :ok
+
+    where = held?(jar.id) ? 'is still in your hand' : 'could not be located'
+    say("#{jar.name} (##{jar.id}) #{where}.", 'warn')
+    false
+  end
+
+  # A partial record survives an unexpected interruption. During a controlled
+  # staging failure return uncast gems. Once casting starts, recover by id
+  # from the staging container, away from gems already returned to the jar.
+  def self.sing_jar(jar, ctx, items)
+    prior = GameSettings['jars']&.[](jar.id)&.dup
+    return if skip_jar?(jar, prior, ctx)
+    unless jar_holds(jar)
+      measurement = measure_jar(jar)
+      raise Stop, "Could not verify contents of #{target_name(jar)}." unless measurement
+      return say("#{target_name(jar)} is empty.") if measurement.first.zero?
+    end
+
+    stage = jar.parent_item || container_setting(items, 'from') || ctx[:sung]
+    raise Stop, "#{target_name(jar)} needs a staging container. Use ;epurify1004 set from <container>." unless stage
+
+    stage = open_container(stage)
+    held_jar = held?(jar.id)
+    jar_snap = Snap.new(jar.id, target_name(jar), jar.noun, jar.parent_item&.id)
+    heal_wounds
+    raise Stop, "Could not get #{jar_snap.name}." unless to_right_hand(jar_snap)
+
+    staged = []
+    record = { 'name' => jar_snap.name, 'status' => 'partial', 'stage' => long_name(stage), 'count' => 0, 'orbs' => 0 }
+    remember('jars', jar.id, record)
+    casting = false
+    recover = false
+    begin
+      raise Stop, "Empty your left hand to shake #{jar_snap.name}." if left_id
+
+      unless stage_jar_gems(jar, stage, staged, ctx)
+        ctx[:stats][:skipped_jars] += 1
+        say("Skipping #{jar_snap.name}: #{staged.first.name} is outside the worthwhile list (add all to sing it).")
+        recover = true
+        return
+      end
+      raise Stop, "Could not put #{jar_snap.name} away for casting." unless put_into(jar_snap, stage.id) == :ok
+
+      casting = true
+      say("#{jar_snap.name}: #{staged.size} gems shaken out into #{long_name(stage)}.")
+      returned = []
+      staged.dup.each do |gem|
+        # The jar was shaken empty, so it holds only the gems returned so far.
+        ctx[:jar_portions] = returned.size
+        state, placement = sing_gem(gem, stage.id, ctx, source_jar: jar.id)
+        record['count'] += 1
+        record['orbs'] += 1 if state == 'orb'
+        returned << [gem.name, state] if placement == :source_jar
+        staged.delete(gem)
+        heal_wounds if state == 'shattered'
+      end
+      record.merge!('status' => 'complete', 'portions' => returned.size, 'gem_name' => returned.first&.first)
+      record['gem_state'] = returned.first.last if returned.any? && returned.map(&:last).uniq.one?
+      remember('jars', jar.id, record)
+      recover = true
+    rescue Stop
+      recover = true
+      remember('jars', jar.id, record) if casting
+      raise
+    ensure
+      # Script termination can interrupt a command in flight. Keep the partial
+      # record and leave the hands alone in that case.
+      if recover && !Script.current&.stopping?
+        if !casting
+          jar_restored = restore_unstarted_jar(jar_snap, stage, staged, held_jar)
+          if jar_restored && staged.empty?
+            remember('jars', jar.id, prior || record.merge('retry' => true))
+          end
+        elsif held_jar && right_id.nil? && left_id.nil?
+          if wound_problem || !to_right_hand(jar_snap)
+            say("Could not retrieve #{jar_snap.name} from #{long_name(stage)}.", 'warn')
+          end
+        end
+        report_staged_gems(staged)
+      end
+    end
+  end
+
+  # All loose gems in a container (worthwhile ones unless all), then its jars.
+  def self.sing_container(box, ctx, items)
+    box = open_container(box)
+    known = records('gems')
+    gems = box.contents.select { |i| gem?(i) && !jar?(i) }
+    worth, other = gems.partition { |g| ctx[:all] || needs_value?(known[g.id], ctx) || Parse.worth?(g.name, g.noun) }
+    ctx[:stats][:not_worth] += other.size
+    fresh, old = worth.partition { |g| !done?(known[g.id], ctx) }
+    ctx[:stats][:skipped] += old.size
+    jars = box.contents.select { |i| jar?(i) && jar_holds(i) }
+    say("#{long_name(box)}: #{fresh.size} gems to sing, #{jars.size} jars." \
+        "#{old.empty? ? '' : " #{old.size} sung before (add again)."}#{other.empty? ? '' : " #{other.size} not worth it (add all)."}")
+    fresh.each do |gem|
+      state, = sing_gem(snap(gem), box.id, ctx, prior: known[gem.id])
+      heal_wounds if state == 'shattered'
+    end
+    jars.each { |j| sing_jar(j, ctx, items) }
+  end
+
+  def self.summary(ctx)
+    s = ctx[:stats]
+    secs = (Time.now - ctx[:started]).to_i
+    parts = ["#{s[:orb]} orbs", "#{s[:max]} at their best", "#{s[:sung]} sung", "#{s[:shattered]} shattered"]
+    say("Done in #{secs / 60}m #{secs % 60}s: #{parts.join(', ')}; #{s[:songs]} songs, #{s[:steps]} value steps (+5% of max each).",
+        summary: true)
+    say("#{s[:no_progress]} gem(s) made no progress and can be tried again.") if s[:no_progress].positive?
+    say("Orb values: #{ctx[:values].sort.reverse.join(', ')} silvers.") unless ctx[:values].empty?
+    say("Skipped #{s[:skipped]} recorded gems and #{s[:skipped_jars]} jars.") if (s[:skipped] + s[:skipped_jars]).positive?
+    if (id = ctx[:handoff].first)
+      say("To record a loose orb for a wizard, use its item ID: ;orbcharge mark ##{id} orb. ;epurify1004 list orbs shows the records.")
+    end
+  end
+
+  def self.sing_command(args)
+    target, flags = Parse.options(args)
+    raise Stop, 'Purification Song (1004) is a bard spell you do not know.' unless Spell[SONG].known?
+
+    items = carried
+    saved_source = target.empty?
+    target = CharSettings['from'].to_s if target.empty?
+    raise Stop, 'Sing to what? ;epurify1004 sing <container|jar|gem>, or ;epurify1004 set from <container>.' if target.empty?
+
+    found = saved_source ? find_container(items, target, allow_jar: true) : find_item(items, target)
+    raise Stop, "Nothing on you matches \"#{target}\"." unless found
+
+    risk = flags['bold'] ? 'bold' : flags['safe'] ? 'safe' : opt('risk')
+    ctx = { risk: risk, all: flags['all'], again: flags['again'], value: flags['value'] || opt('value'),
+            min: opt('min').to_i, orbs: container_setting(items, 'orbs'), sung: container_setting(items, 'sung'),
+            valued: container_setting(items, 'valued'), stats: Hash.new(0), values: [], started: Time.now, handoff: [] }
+    say('No orb container set. Orbs will stay loose in the source or staging container.', 'warn') unless ctx[:orbs]
+    say("Processing #{long_name(found)} (#{risk}#{ctx[:value] ? ', valuing orbs' : ''}).")
+
+    stowed = false
+    begin
+      unless held?(found.id) || (right_id.nil? && left_id.nil?)
+        heal_wounds
+        empty_hands
+        stowed = true
+      end
+      if jar?(found)
+        sing_jar(found, ctx, items)
+      elsif found.container?
+        sing_container(found, ctx, items)
+      elsif gem?(found)
+        gem = snap(found)
+        prior = GameSettings['gems']&.[](gem.id)&.dup
+        raise Stop, "#{gem.name} was sung before (add again)." if done?(prior, ctx)
+
+        home = found.parent_item&.id || container_setting(items, 'from')&.id || ctx[:sung]&.id
+        raise Stop, "#{gem.name} is in your hand: ;epurify1004 set from <container> so it has somewhere to go." unless home
+
+        state, = sing_gem(gem, home, ctx, prior: prior)
+        heal_wounds if state == 'shattered'
+      else
+        raise Stop, "#{long_name(found)} is not a gem, jar or container."
+      end
+    rescue Stop => e
+      say(e.message, 'warn')
+    ensure
+      summary(ctx)
+      fill_hands if stowed && !Script.current&.stopping? && right_id.nil? && left_id.nil?
+    end
+  end
+
+  # ---- other commands -----------------------------------------------------------
+
+  def self.list(filter)
+    want = filter.to_s.downcase.sub(/s\z/, '')
+    gems = records('gems').select { |_, r| want.empty? || r['state'] == want }
+    jars = records('jars').select { |_, r| want.empty? || r['gem_state'] == want }
+    return say(want.empty? ? 'Nothing on record yet.' : "No #{want} gems on record.") if gems.empty? && jars.empty?
+
+    gems.sort_by { |_, r| [STATES.index(r['state']) || 9, r['name'].to_s] }.each do |id, r|
+      bits = [r['state'], r['steps'].to_i.positive? ? "+#{r['steps'].to_i * 5}%" : nil,
+              r['value'] ? "#{r['value']} silvers" : nil, r['value_pending'] ? 'value pending' : nil,
+              r['by'], r['at'] && Time.at(r['at']).strftime('%Y-%m-%d')].compact
+      respond "  #{Lich::Messaging.xml_encode(r['name'].to_s)} (##{id}): #{bits.join(', ')}"
+    end
+
+    jars.each do |id, r|
+      description = case r['status']
+                    when 'stored', 'complete'
+                      gem_state = r['gem_state'] ? " #{r['gem_state']}" : ''
+                      "#{r['portions']}#{gem_state} gem(s) recorded in the jar"
+                    when 'partial' then "partial run, #{r['count']} processed"
+                    else "#{r['count']} processed (earlier unverified record)"
+                    end
+      respond "  jar #{Lich::Messaging.xml_encode(r['name'].to_s)} (##{id}): #{description}, " \
+              "#{r['by']}, #{r['at'] && Time.at(r['at']).strftime('%Y-%m-%d')}"
+    end
+  end
+
+  def self.move_command(args)
+    m = args.match(/\A(orbs?|max|sung)\s+(?:to|into)\s+(.+)\z/i)
+    raise Stop, 'Use: ;epurify1004 move orbs|max|sung to <container>' unless m
+
+    state = m[1].downcase.sub(/s\z/, '')
+    items = carried
+    dest = find_container(items, m[2])
+    raise Stop, "No container on you matches \"#{m[2]}\"." unless dest
+    raise Stop, 'Empty your right hand first.' if right_id
+
+    known = records('gems')
+    known_jars = records('jars')
+    outside = items.reject { |i| i.id == dest.id || i.parent_item&.id == dest.id }
+    gems = outside.select { |i| gem?(i) && known.dig(i.id, 'state') == state }
+    jars = outside.select { |i| jar?(i) && known_jars.dig(i.id, 'gem_state') == state }
+    return say("No #{state} gems on you outside #{long_name(dest)}.") if gems.empty? && jars.empty?
+
+    moved = 0
+    whole_jars = 0
+    gems.each do |g|
+      gem = snap(g)
+      raise Stop, "Could not get #{gem.name}." unless to_right_hand(gem)
+
+      record = known[gem.id]
+      placement = deposit(gem, dest.id, state, loose_only: record['value'] || record['value_pending'])
+      move_failed(gem, dest, moved) unless placement
+      remember('gems', gem.id, nil) if placement == :jar
+      moved += 1
+    end
+    jars.each do |jar|
+      record = known_jars[jar.id]
+      unless jar_matches_record?(measure_jar(jar), record)
+        say("Could not verify the recorded contents of #{target_name(jar)} (##{jar.id}). Leaving it in place.", 'warn')
+        next
+      end
+      source = snap(jar)
+      raise Stop, "Could not get #{source.name}." unless to_right_hand(source)
+
+      move_failed(source, dest, moved) unless put_into(source, dest.id) == :ok
+      whole_jars += 1
+      moved += record['portions']
+    end
+    jar_note = whole_jars.positive? ? " (#{whole_jars} intact jar(s))" : ''
+    say("Moved #{moved} #{state} gems into #{long_name(dest)}#{jar_note}.")
+  end
+
+  def self.move_failed(item, dest, moved)
+    restored = item.container_id && put_into(item, item.container_id) == :ok
+    where = if restored
+              'Returned it to its previous container.'
+            elsif held?(item.id)
+              'It is still in your hand.'
+            else
+              'Its location is unconfirmed.'
+            end
+    raise Stop, "#{long_name(dest)} could not take #{item.name} (##{item.id}). #{where} Moved #{moved} so far."
+  end
+
+  def self.forget(args)
+    items = carried
+    found = find_item(items, args)
+    id = found&.id || item_id(args)
+    raise Stop, "Nothing on you matches \"#{args}\"." unless id
+
+    ids = { id => true }
+    children = found&.contents || []
+    until children.empty?
+      item = children.pop
+      next if ids.key?(item.id)
+
+      ids[item.id] = true
+      children.concat(item.contents)
+    end
+    gems = GameSettings['gems']
+    jars = GameSettings['jars']
+    gone = ids.each_key.count do |item|
+      gem = gems.delete(item) if gems&.key?(item)
+      jar = jars.delete(item) if jars&.key?(item)
+      gem || jar
+    end
+    label = found ? long_name(found) : "##{id}"
+    say("Forgot #{gone} record(s) for #{label}.")
+  end
+
+  def self.show_settings
+    %w[from orbs sung valued].each { |k| say("#{k}: #{CharSettings[k] || '(not set)'}") }
+    %w[risk value min jars heal handheal].each { |k| say("#{k}: #{opt(k)}") }
+  end
+
+  def self.set_command(args)
+    return show_settings if args.to_s.strip.empty?
+
+    key, value = args.strip.split(/\s+/, 2)
+    key = key.downcase
+    stored, label = setting_value(key, value)
+    CharSettings[key] = stored
+    say("#{key}: #{label}")
+  end
+
+  def self.setting_value(key, value, items: nil)
+    value = value.to_s.strip
+    case key
+    when 'from', 'orbs', 'sung', 'valued'
+      return [nil, 'cleared.'] if value.empty? || value.casecmp?('none')
+
+      box = find_container(items || carried, value, allow_jar: key == 'from')
+      raise Stop, "No container on you matches \"#{value}\"." unless box
+
+      stored = item_id(value) || jar?(box) ? "##{box.id}" : long_name(box)
+      [stored, long_name(box)]
+    when 'risk'
+      value = value.downcase
+      raise Stop, 'Use: ;epurify1004 set risk safe|bold' unless %w[safe bold].include?(value)
+
+      [value, value]
+    when 'value', 'heal'
+      value = value.downcase
+      raise Stop, "Use: ;epurify1004 set #{key} on|off" unless %w[on off].include?(value)
+
+      [value == 'on', value]
+    when 'handheal'
+      raise Stop, 'Use: ;epurify1004 set handheal 1|2|3' unless %w[1 2 3].include?(value)
+
+      [value, value]
+    when 'min'
+      raise Stop, 'Use: ;epurify1004 set min <silvers>' unless value.delete(',').match?(/\A\d+\z/)
+
+      silvers = value.delete(',').to_i
+      [silvers, silvers.to_s]
+    when 'jars'
+      value = value.downcase
+      raise Stop, 'Use: ;epurify1004 set jars matching|any|off' unless %w[matching any off].include?(value)
+
+      [value, value]
+    else
+      raise Stop, "No setting called #{key}. ;epurify1004 set shows them."
+    end
+  end
+
+  # WebUI callbacks run outside the script thread. They submit jobs; only the
+  # loop on the owning thread reads settings, checks inventory, or sends commands.
+  class Window
+    COMMAND = /\A(?:ui|(?:list\s+)?window)\z/i
+    HOOK = 'epurify1004-window'
+    CONTAINERS = { 'from' => 'Default source', 'orbs' => 'Orb container',
+                   'sung' => 'Other purified gems', 'valued' => 'High-value orbs' }.freeze
+    FILTERS = { 'all' => 'All carried', 'orb' => 'Orbs', 'pending' => 'Value pending',
+                'ready' => 'Ready to purify', 'finished' => 'Other purified gems' }.freeze
+    RESULTS = { 'orb' => 'Orb', 'max' => 'At maximum', 'sung' => 'Purified',
+                'no_progress' => 'No progress', 'interrupted' => 'Interrupted' }.freeze
+    COLUMNS = [
+      { key: 'gem', label: 'Gem or jar', width: 385, expand: true, activatable: true, sortable: true, resizable: true },
+      { key: 'result', label: 'Result', width: 160, sortable: true, resizable: true },
+      { key: 'value', label: 'Value (silvers)', width: 115, align: :end, sortable: true, resizable: true },
+      { key: 'where', label: 'Where', width: 250, sortable: true, resizable: true },
+      { key: 'id', label: 'Item ID', width: 120, sortable: true, resizable: true }
+    ].freeze
+    LINK_LIGHT = { r: 4, g: 85, b: 158, a: 1 }.freeze
+    LINK_DARK = { r: 138, g: 195, b: 251, a: 1 }.freeze
+    WORK_STATUS = {
+      refresh: 'Reading your inventory...', purify: 'Purifying gems...', move: 'Moving recorded orbs...',
+      pickup: 'Retrieving the item...', settings: 'Saving settings...', command: 'Running your command...'
+    }.freeze
+
+    def initialize(owner)
+      @owner = owner
+      @jobs = Queue.new
+      @lock = Mutex.new
+      @busy = false
+      @closed = false
+      @status = 'Reading your inventory...'
+      @filter = 'all'
+      @settings_revision = 0
+    end
+
+    def run
+      require File.join(LIB_DIR, 'api', 'webui') unless defined?(Lich::API) && Lich::API.respond_to?(:webui_page)
+      # 5.25.1 does not set the policy at startup, so the window sets it, but
+      # never over a session started without windows.
+      headless = ARGV.any? { |arg| arg.to_s.match?(/\A--no-(?:gui|gtk)\z/i) } ||
+                 (Lich::WebUI.respond_to?(:presentation_disabled?) && Lich::WebUI.presentation_disabled?)
+      raise Stop, 'This Lich was started without windows (--no-gui). Use the ;epurify1004 commands instead.' if headless
+
+      Lich::WebUI.configure_presentation(enabled: true) unless Lich::WebUI.presentation_enabled?
+
+      update_view([])
+      window = self
+      @page = Lich::API.webui_page(owner: @owner, id: 'epurify1004-gems', title: 'ePurify1004',
+                                   props: { size: [1160, 760], bare: true, density: :compact },
+                                   on: { close: proc { window.close } }) { |ui| window.render(ui) }
+      Lich::API.webui_refresh(@page)
+      Lich::API.webui_start
+      raise Stop, 'Could not open the ePurify1004 window. See the Lich log for details.' unless Lich::API.webui_open(page: @page)
+
+      enqueue(:refresh)
+      install_hook
+      while (job = @jobs.pop).first != :close
+        process(*job)
+      end
+    rescue LoadError => e
+      raise Stop, "Could not load Lich WebUI: #{e.message}"
+    rescue Lich::WebUI::Error => e
+      raise Stop, "ePurify1004 window: #{e.message}"
+    ensure
+      UpstreamHook.remove(HOOK) if @hook_installed
+      Lich::WebUI.close(@page) if @page
+    end
+
+    # Admit one window action at a time. Typed commands can wait for it.
+    def enqueue(action, payload = nil)
+      @lock.synchronize do
+        return false if @closed || (@busy && action != :command)
+
+        @busy = true
+        @jobs << [action, payload]
+        true
+      end
+    end
+
+    def close
+      @lock.synchronize do
+        @closed = true
+        @jobs.clear
+        @jobs << [:close]
+      end
+    end
+
+    def render(ui)
+      view = @view
+      busy = @busy
+      status = @status
+      warning = @warning
+      gems = method(:render_gems)
+      settings = method(:render_settings)
+      ui.stack(gap: 8, margin: 12) do
+        ui.text(key: 'status', content: status, wrap: true)
+        ui.text(key: 'warning', content: warning, tone: :caution, wrap: true) if warning
+        ui.tabs(key: 'tabs', names: %w[Gems Settings], selected: 0, on: { select: proc {} }) do
+          ui.stack(slot: 'Gems', gap: 6) { gems.call(ui, view, busy) }
+          ui.stack(slot: 'Settings', gap: 8) { settings.call(ui, view, busy) }
+        end
+      end
+    end
+
+    private
+
+    def install_hook
+      UpstreamHook.add(HOOK, proc do |line|
+        match = line.to_s.match(/\A(?:<c>)?[;,]epurify1004(?:\s+(.*))?\z/i)
+        match && enqueue(:command, match[1].to_s.strip) ? nil : line
+      end, persist: false)
+      @hook_installed = true
+    end
+
+    def process(action, payload)
+      prior_feedback = Thread.current[:epurify1004_window_feedback]
+      return if @closed
+
+      if action == :filter
+        @filter = payload if FILTERS.key?(payload)
+        return
+      end
+
+      @status = WORK_STATUS.fetch(action)
+      @warning = nil
+      Lich::API.webui_refresh(@page)
+      summary = nil
+      Thread.current[:epurify1004_window_feedback] = proc do |message, type, is_summary|
+        if type == 'warn'
+          @warning = message
+        elsif is_summary
+          summary = message
+        else
+          @status = message
+        end
+      end
+      result = perform(action, payload)
+      @status = result.is_a?(String) ? result : summary || @status
+      update_view(EPurify1004.carried) unless @closed
+    rescue Stop => e
+      @status = 'Ready.'
+      EPurify1004.say(e.message, 'warn')
+      @warning = e.message
+    rescue StandardError => e
+      @status = 'Ready.'
+      @warning = "Window action failed: #{e.message}"
+      EPurify1004.say(@warning, 'warn')
+      Lich.log("epurify1004 window: #{e.class}: #{e.message}\n#{e.backtrace.join("\n")}")
+    ensure
+      Thread.current[:epurify1004_window_feedback] = prior_feedback
+      @lock.synchronize { @busy = !@jobs.empty? }
+      Lich::API.webui_refresh(@page) unless @closed
+    end
+
+    def perform(action, payload)
+      case action
+      when :refresh
+        'Inventory refreshed.'
+      when :purify
+        target, all, again = payload
+        args = [target.to_s.delete_prefix('name:'), ('all' if all), ('again' if again)].compact.join(' ').strip
+        EPurify1004.sing_command(args)
+        nil
+      when :move
+        destination = CharSettings['orbs']
+        raise Stop, 'Choose an orb container in Settings first.' if destination.to_s.empty?
+
+        EPurify1004.move_command("orbs to #{destination}")
+        nil
+      when :pickup
+        pickup(payload)
+      when :settings
+        save_settings(payload)
+      when :command
+        return 'The ePurify1004 window is already open.' if payload.match?(COMMAND)
+
+        EPurify1004.main(payload)
+        'Command output is in the game window.' if @status == WORK_STATUS[:command] && @warning.nil?
+      end
+    end
+
+    def pickup(id)
+      item = EPurify1004.carried.find { |carried| carried.id == id && (EPurify1004.gem?(carried) || EPurify1004.jar?(carried)) }
+      raise Stop, 'That gem or jar is no longer on you.' unless item
+
+      name = EPurify1004.long_name(item)
+      return "You are already holding #{name}." if EPurify1004.held?(id)
+      raise Stop, 'Free a hand before retrieving a gem or jar.' if EPurify1004.right_id && EPurify1004.left_id
+      raise Stop, "Could not retrieve #{name}." unless EPurify1004.take_in_hand(EPurify1004.snap(item))
+
+      "You take #{name}."
+    end
+
+    def save_settings(draft)
+      items = EPurify1004.carried
+      changes = draft.each_with_object({}) do |(key, value), updated|
+        current = CharSettings[key]
+        next if CONTAINERS.key?(key) && current.to_s == value
+
+        stored = EPurify1004.setting_value(key, value, items: items).first
+        updated[key] = stored unless current == stored
+      end
+      CharSettings.to_hash.merge!(changes) unless changes.empty?
+      'Settings saved.'
+    end
+
+    def update_view(items)
+      settings = CONTAINERS.keys.to_h { |key| [key, CharSettings[key].to_s] }
+      settings.merge!(DEFAULTS.keys.to_h { |key| [key, EPurify1004.opt(key)] })
+      @settings_revision += 1 if settings != @view&.dig(:settings)
+      boxes, bottles = items.partition { |item| !EPurify1004.jar?(item) }
+      boxes = boxes.select(&:container?)
+      sources = boxes + bottles
+      controls = CONTAINERS.keys.to_h do |key|
+        candidates = key == 'from' ? sources : boxes
+        [key, container_control(candidates, settings[key])]
+      end
+      @view = { settings: settings, revision: @settings_revision, controls: controls,
+                targets: container_options(sources, 'Use default source'), rows: item_rows(items) }
+    end
+
+    def container_options(items, empty_label)
+      limit = Lich::WebUI::Contract::BOUNDS[:collection] - 2
+      named = items.sort_by { |item| EPurify1004.target_name(item).downcase }.first(limit).map do |item|
+        { value: "##{item.id}", label: "#{EPurify1004.target_name(item)} (##{item.id})" }
+      end
+      [{ value: '', label: empty_label }] + named
+    end
+
+    def container_control(items, stored)
+      options = container_options(items, 'None')
+      return [options, ''] if stored.empty?
+
+      begin
+        item = EPurify1004.find_item(items, stored)
+        value = "##{item.id}" if item
+        return [options, value] if value && options.any? { |option| option[:value] == value }
+      rescue Stop
+        # The saved name can be ambiguous until the user selects an exact ID.
+      end
+      options << { value: stored, label: "#{stored} (unavailable)" }
+      [options, stored]
+    end
+
+    def item_rows(items)
+      gems = EPurify1004.records('gems')
+      jars = EPurify1004.records('jars')
+      items.filter_map do |item|
+        if EPurify1004.jar?(item)
+          contents = EPurify1004.jar_holds(item)
+          record = jars[item.id]
+          next unless contents || record
+
+          state = record && record['gem_state'] if Parse.jar_holds?(contents, record&.dig('gem_name'))
+          label = if state
+                    "#{RESULTS.fetch(state, 'Recorded')} jar (#{record['portions']} recorded)"
+                  elsif record
+                    'Jar needs review'
+                  else
+                    'Unchecked jar'
+                  end
+        elsif EPurify1004.gem?(item)
+          record = gems[item.id]
+          state = record&.dig('state')
+          label = record&.dig('value_pending') ? 'Value pending' : RESULTS.fetch(state, 'Unchecked')
+        else
+          next
+        end
+        value = record&.dig('value')
+        where = item.held? ? 'In hand' : (item.parent_item && EPurify1004.long_name(item.parent_item)).to_s
+        cells = { gem: EPurify1004.long_name(item), result: label, value: value.to_s, where: where, id: "##{item.id}" }
+        { state: state, pending: record&.dig('value_pending'),
+          row: { key: "item-#{item.id}", cells: cells, sort_cells: { value: value || 0 } } }
+      end.sort_by { |entry| entry[:row][:cells][:gem].downcase }
+    end
+
+    def render_gems(ui, view, busy)
+      target = include_all = nil
+      ui.columns(count: 2, weights: [3, 1], compact: true, row_align: :end) do
+        target = ui.select(slot: '0', key: 'target', label: 'Purify target', options: view[:targets], value: '', editable: true,
+                           free_text_prefix: 'name:', disabled: busy)
+        include_all = ui.checkbox(slot: '1', key: 'all', label: 'Include every gem type', checked: false, disabled: busy)
+      end
+      window = self
+      ui.stack(key: 'actions', orientation: :horizontal, gap: 8) do
+        [['purify', 'Purify', false], ['again', 'Purify again', true]].each do |key, label, again|
+          ui.button(key: key, label: label, disabled: busy, submit: [target, include_all],
+                    on: { activate: proc { |event| window.enqueue(:purify, [event.submission[target.cid], event.submission[include_all.cid], again]) } })
+        end
+        ui.button(key: 'move', label: 'Move orbs to saved container', disabled: busy,
+                  on: { activate: proc { window.enqueue(:move) } })
+        ui.button(key: 'refresh', label: 'Refresh inventory', disabled: busy,
+                  on: { activate: proc { window.enqueue(:refresh) } })
+      end
+      filter = @filter
+      ui.select(key: 'filter', label: 'Show', options: choices(FILTERS), value: filter, disabled: busy,
+                on: { change: proc { |event| enqueue(:filter, event.payload[:value]) } })
+      rows = view[:rows].filter_map do |entry|
+        state = entry[:state]
+        matches = case filter
+                  when 'orb' then state == 'orb'
+                  when 'pending' then entry[:pending]
+                  when 'ready' then state.nil? || %w[no_progress interrupted].include?(state)
+                  when 'finished' then %w[sung max].include?(state)
+                  else true
+                  end
+        entry[:row] if matches
+      end
+      if rows.empty?
+        ui.text(key: 'empty', content: 'No carried items match this filter.')
+        return
+      end
+
+      link = Lich::WebUI::Theme.current == :dark ? LINK_DARK : LINK_LIGHT
+      rows = rows.map { |row| row.merge(cell_foregrounds: [{ column: 'gem', color: link }]) }
+      ui.text(key: 'pickup-hint', content: 'Click a gem or jar name to retrieve it.', emphasis: :subtle)
+      ui.table(key: 'gems', columns: COLUMNS, rows: rows, sortable: true, wrap: false, selection: :single,
+               disabled: busy, activation: :single, search_column: 'gem', grid_lines: :horizontal, max_height: 480,
+               on: { row_activate: proc do |event|
+                 id = event.payload[:row].to_s[/\Aitem-(\d+)\z/, 1] if event.payload[:column] == 'gem'
+                 enqueue(:pickup, id) if id
+               end })
+    end
+
+    def render_settings(ui, view, busy)
+      fields = {}
+      revision = view[:revision]
+      settings = view[:settings]
+      risk_options = choices('safe' => 'Safe', 'bold' => 'Bold')
+      hand_options = choices('1' => 'Rank 1 or worse', '2' => 'Rank 2 or worse', '3' => 'Rank 3 only')
+      jar_options = choices('matching' => 'Verified matching jars', 'any' => 'Verified or empty jars', 'off' => 'Keep sorted gems loose')
+      ui.grid(key: 'settings-fields', cols: 2, gap: 10) do
+        CONTAINERS.each do |key, label|
+          options, value = view[:controls].fetch(key)
+          fields[key] = ui.select(key: "#{key}-#{revision}", label: label, options: options, value: value, disabled: busy)
+        end
+        fields['min'] = ui.text_input(key: "min-#{revision}", label: 'Minimum high-value orb price (silvers)',
+                                      value: settings['min'].to_s, max_length: 24, disabled: busy)
+        fields['risk'] = ui.select(key: "risk-#{revision}", label: 'Purification risk', value: settings['risk'],
+                                   options: risk_options, disabled: busy)
+        fields['jars'] = ui.select(key: "jars-#{revision}", label: 'Jar sorting', value: settings['jars'],
+                                   options: jar_options, disabled: busy)
+        fields['handheal'] = ui.select(key: "handheal-#{revision}", label: 'Heal hand and arm wounds',
+                                       value: settings['handheal'].to_s, options: hand_options, disabled: busy)
+        fields['value'] = ui.checkbox(key: "value-#{revision}", label: 'Appraise orbs', checked: settings['value'], disabled: busy)
+        fields['heal'] = ui.checkbox(key: "heal-#{revision}", label: 'Heal other blocking injuries with eherbs',
+                                     tooltip: 'Rank 3 wounds, and hand wounds at the rank set above, are healed automatically.',
+                                     checked: settings['heal'], disabled: busy)
+      end
+      ui.button(key: 'save', label: 'Save settings', disabled: busy, submit: fields.values,
+                on: { activate: proc do |event|
+                  draft = fields.to_h do |key, field|
+                    value = event.submission[field.cid]
+                    value = value ? 'on' : 'off' if %w[value heal].include?(key)
+                    [key, value.to_s]
+                  end
+                  enqueue(:settings, draft)
+                end })
+    end
+
+    def choices(labels)
+      labels.map { |value, label| { value: value, label: label } }
+    end
+  end
+
+  def self.help
+    respond <<~HELP
+      ;epurify1004 sing [target] [all] [again] [bold|safe] [value]
+          Sing Purification Song to the gems in a container, a jar (bottle,
+          beaker) or one gem. Without a target it uses ;epurify1004 set from.
+          all: every gem. again: include gems or jars recorded before.
+          bold/safe: this run's risk. value: loresing orbs. An unanswered
+          appraisal stays loose for retry. Use #id to select an exact item.
+      ;epurify1004 <target> ...
+          Same as sing.
+      ;epurify1004 all [target] ...
+          Include every gem type. For example, ;epurify1004 all pack.
+      ;epurify1004 list [orbs|max|sung|shattered]
+          Gems and jars on record.
+      ;epurify1004 move orbs|max|sung to <container>
+          Move recorded gems you carry. Verified jars of that state move intact.
+      ;epurify1004 forget <gem|jar|container|#id>
+          Forget the records for the target and its contents.
+      ;epurify1004 set
+          Show the settings. Then:
+          set orbs <container>      where orbs go (default: source or staging)
+          set sung <container>      where loose sung gems go (default: back)
+          set valued <container>    where orbs worth the minimum go
+          set min <silvers>         that minimum (default 5000)
+          set value on|off          loresing every orb for its value
+          set risk safe|bold        safe stops at "improves somewhat" or the second
+                                    "smoother"; bold at "crack loudly"
+          set jars matching|any|off use verified jars of the same gem and state,
+                                    also start empty jars, or keep gems loose.
+                                    Orbs with a value record stay loose.
+          set handheal 1|2|3        heal hand and arm wounds of this rank or worse
+                                    with eherbs (default 3), and the rank 2 and 3
+                                    hand and arm scars that stop the song.
+          set heal on|off           run eherbs for other blocking injuries
+          set from <container>      default target for ;epurify1004 sing
+      ;epurify1004 window (or ;epurify1004 ui or ;epurify1004 list window)
+          Open the carried gem and jar list, purification controls, and settings.
+    HELP
+  end
+
+  def self.main(args)
+    case args
+    when /\A(?:help|\?)?\z/i then help
+    when Window::COMMAND then Window.new(Script.current).run
+    when /\Alist\b\s*(.*)\z/i then list(Regexp.last_match(1))
+    when /\Amove\s+(.+)\z/i then move_command(Regexp.last_match(1))
+    when /\Aforget\s+(.+)\z/i then forget(Regexp.last_match(1))
+    when /\Aset\b\s*(.*)\z/i then set_command(Regexp.last_match(1))
+    when /\Asing\b\s*(.*)\z/i then sing_command(Regexp.last_match(1))
+    else sing_command(args)
+    end
+  rescue Stop => e
+    say(e.message, 'warn')
+  end
+end
+
+EPurify1004.main(Script.current.vars[0].to_s.strip)
