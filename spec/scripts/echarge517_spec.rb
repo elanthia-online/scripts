@@ -75,6 +75,21 @@ RSpec.describe 'echarge517.lic Parse' do
       expect(parse.pour_result(['You pour your potion on the ruby.', 'The potion evaporates.'])).to eq(:not_orb)
       expect(parse.pour_result(['You pour your potion on the ruby.'])).to eq(:unknown)
     end
+
+    it 'ignores a bystander pour before the caster reply' do
+      bystander = 'Someone attempts to work the liquid into the surface of the dried wiregrass ankle-cuff, but it quickly rolls off and evaporates.'
+      success = 'You carefully work the liquid in until it is all absorbed.'
+      expect(bystander).not_to match(parse::POUR_START)
+      expect(parse.pour_result([bystander])).to eq(:unknown)
+      expect(parse.pour_result([bystander, success])).to eq(:ok)
+    end
+
+    it 'recognizes an explicitly first-person evaporation without a pour preamble' do
+      # Candidate wording based on the observed third-person response.
+      failure = 'You attempt to work the liquid into the ruby, but it quickly rolls off and evaporates.'
+      expect(failure).to match(parse::POUR_START)
+      expect(parse.pour_result([failure])).to eq(:not_orb)
+    end
   end
 
   describe '.phase_result' do

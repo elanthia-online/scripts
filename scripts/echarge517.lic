@@ -1,6 +1,8 @@
 =begin
   echarge517.lic
 
+  Originally developed as orbcharge.lic.
+
   For wizards: finds the orb (pure) gems you carry, prepares one with a grot
   t'kel potion, turns it into a pulsating orb with Charge Item (517), readies
   the orb and recharges magic items from it. Gems are told apart with Phase
@@ -52,7 +54,7 @@
 
   Recently changed:
     v1.0.0  (2026-12-12)
-      - initial elanthia-online release, formerly orbcharge 1.7
+      - Identify orb gems, prepare and charge with them, and track magic items.
 =end
 
 module ECharge517
@@ -99,7 +101,8 @@ module ECharge517
     NOT_FOUND    = /I could not find what you were referring to|What were you referring to\?/
     # First line of any cast reply, or of a refusal.
     CAST_START   = /\AYou gesture|\AWait \d+ sec|\AYou don't have a spell prepared|\A\[Spell Hindrance|\AYour armor prevents|\ACast at what|\AYou can't|#{NOT_FOUND}/
-    POUR_START   = /\AYou pour|evaporat|\APour what|\AYou can't|\AYou need|#{NOT_FOUND}/
+    POUR_NOT_ORB = /\A(?:The potion evaporates\b|You attempt to work the liquid\b.+? rolls off and evaporates\b)/i
+    POUR_START   = /\AYou pour|#{POUR_NOT_ORB}|\APour what|\AYou can't|\AYou need|#{NOT_FOUND}/
 
     # Phase on a gem (in-game log, 2026-12-11):
     #   The amber becomes somewhat insubstantial and appears lighter.        (orb gem)
@@ -115,14 +118,13 @@ module ECharge517
 
     #   You pour your potion on the feystone.
     #   You carefully work the liquid in until it is all absorbed.
-    POUR_OK      = /work the liquid in until it is all absorbed/
-    POUR_NOT_ORB = /evaporat/i
+    POUR_OK      = /\AYou (?:carefully )?work the liquid in until it is all absorbed\b/
     # Elemental Detection on a gem already prepared (chargeitem.lic)
     GEM_PREPARED = /flows of essence/
 
     #   You gesture at a star ruby.
     #   The star ruby quickly expands into a blue pulsating orb!
-    MADE_ORB     = /expands into .*pulsating orb/
+    MADE_ORB     = /\A.+? expands into an? (.*?pulsating orb)!?\z/
     ORB_READY    = /humming tones of enchantment|already prepared for charging/
     ORB_GREW     = /grows in size/
     ORB_SLIPPED  = /unable to concentrate completely|pulsating orb shrinks somewhat/
@@ -400,19 +402,33 @@ module ECharge517
     stored ? stored.dup : {}
   end
 
-  def self.remember(id, name, status, how: nil)
-    gems = gems_known
-    if status
-      old = gems[id.to_s] || {}
-      name = name&.sub(/\Ashifting /, '')
-      record = { 'name' => name || old['name'], 'status' => status, 'by' => Char.name,
-                 'how' => how || old['how'], 'at' => Time.now.to_i }
-      record['by'] = old['by'] if status == 'prepared' && old['by'] # keep who identified it
-      gems[id.to_s] = record
-    else
-      gems.delete(id.to_s)
+  # The Lich settings proxy replays merge! against the latest stored game row.
+  # Keep the edit free of game I/O and side effects so it can be retried.
+  def self.update_records(key)
+    initial = {}
+    yield initial
+    GameSettings.to_hash.merge!(key => initial) do |_, current, _|
+      records = current.is_a?(Hash) ? current.dup : {}
+      yield records
+      records
     end
-    GameSettings['gems'] = gems
+  end
+
+  def self.remember(id, name, status, how: nil, previous_id: nil)
+    id = id.to_s
+    name = name&.sub(/\Ashifting /, '')
+    by = Char.name
+    at = Time.now.to_i
+    update_records('gems') do |gems|
+      if status
+        previous = gems.delete(previous_id.to_s) if previous_id && previous_id.to_s != id
+        old = gems[id] || previous || {}
+        gems[id] = { 'name' => name || old['name'], 'status' => status,
+                    'by' => (old['by'] if status == 'prepared') || by, 'how' => how || old['how'], 'at' => at }
+      else
+        gems.delete(id)
+      end
+    end
   end
 
   def self.describe(record)
@@ -429,16 +445,21 @@ module ECharge517
   # right hand already shows the gem under a new id, the pour landed; otherwise
   # the gem is flagged and prep will not pour on it until the player marks it.
   def self.note_cut_off_pour(gem, previous)
-    records = gems_known
-    old = records.delete(gem.id.to_s) || { 'name' => gem.name, 'status' => 'orb' }
     held = GameObj.right_hand
-    if held&.id && held.id != gem.id && previous && held.noun == previous.noun && held.name == previous.name
-      records[held.id.to_s] = (records[held.id.to_s] || old).merge('status' => 'prepared', 'at' => Time.now.to_i)
-      records[held.id.to_s].delete('pour')
-    else
-      records[gem.id.to_s] = old.merge('pour' => 'cut off', 'at' => Time.now.to_i)
+    new_id = held.id if held&.id && held.id != gem.id && previous && held.noun == previous.noun && held.name == previous.name
+    id = gem.id.to_s
+    at = Time.now.to_i
+    update_records('gems') do |records|
+      old = records[id] || { 'name' => gem.name, 'status' => 'orb' }
+      if new_id
+        records.delete(id)
+        record = (records[new_id.to_s] || old).merge('status' => 'prepared', 'at' => at)
+        record.delete('pour')
+        records[new_id.to_s] = record
+      else
+        records[id] = old.merge('pour' => 'cut off', 'at' => at)
+      end
     end
-    GameSettings['gems'] = records
   end
 
   # Why prep must not pour on gem, or nil. A flagged gem may already be
@@ -952,7 +973,7 @@ module ECharge517
     records = gems_known
     stale = records.select { |id, r| r['pour'] && names.include?(r['name'].to_s.downcase) && !on_you.include?(id) }
     unless stale.empty?
-      GameSettings['gems'] = records.reject { |id, _| stale.key?(id) }
+      update_records('gems') { |gems| gems.delete_if { |id, record| stale[id] == record } }
       say("Cleared #{stale.size} cut-off pour record#{stale.size == 1 ? '' : 's'} for gems no longer on you.")
     end
     say("Marked #{{ 'orb' => 'orb', 'prepared' => 'prepared' }.fetch(status, 'normal')}: #{targets.map { |g| "#{g.name} (##{g.id})" }.join(', ')}")
@@ -1008,11 +1029,16 @@ module ECharge517
             (use_prepared && gems.find { |g| known.dig(g.id, 'status') == 'prepared' }) ||
               gems.find { |g| known.dig(g.id, 'status') == 'orb' && !known.dig(g.id, 'pour') }
           else
-            pick(gems, wanted)
+            candidates = matches(gems, wanted)
+            candidates.find { |g| known.dig(g.id, 'status') == 'orb' && !known.dig(g.id, 'pour') && !g.name.start_with?('shifting ') } ||
+              candidates.first
           end
     return say(wanted.to_s.strip.empty? ? 'No unprepared orb gem on you. Run ;echarge517 scan, or mark one.' : "No gem on you matches \"#{wanted}\".", 'warn') unless gem
 
-    if known.dig(gem.id, 'status') == 'prepared'
+    status = known.dig(gem.id, 'status')
+    return say("#{gem.name} (##{gem.id}) is recorded as a non-orb gem. Use #id to pick a different gem.", 'warn') if status == 'not'
+
+    if status == 'prepared'
       return gem if use_prepared
 
       return say("#{gem.name} is already prepared.")
@@ -1046,12 +1072,7 @@ module ECharge517
       unconfirmed('the prepared gem in your right hand') unless checked
 
       gem = checked
-      if gem.id.to_s != old_id.to_s
-        records = gems_known
-        records[gem.id.to_s] = records.delete(old_id.to_s) || {}
-        GameSettings['gems'] = records
-      end
-      remember(gem.id, gem.name, 'prepared')
+      remember(gem.id, gem.name, 'prepared', previous_id: old_id)
       settled = true
       # 'how' stays as whatever identified it; the pour itself also proves it.
       say("#{gem.name} is prepared.")
@@ -1086,20 +1107,24 @@ module ECharge517
 
     existing_ids = room_orbs.map(&:id)
     lines = cast_at(517, "##{gem.id}")
-    halt('casting 517 at the gem', lines) unless Array(lines).any? { |line| line.match?(Parse::MADE_ORB) }
+    appearance = Array(lines).filter_map { |line| line[Parse::MADE_ORB, 1] }.first
+    halt('casting 517 at the gem', lines) unless appearance
 
     remember(gem.id, nil, nil)
     orb = nil
     10.times do
-      new_orbs = room_orbs.reject { |candidate| existing_ids.include?(candidate.id) }
+      new_orbs = room_orbs.select do |candidate|
+        !existing_ids.include?(candidate.id) && [appearance, 'pulsating orb'].include?(candidate.name)
+      end
       break if new_orbs.size > 1
 
-      orb = new_orbs.first
+      orb = new_orbs.first if right_id != gem.id
       break if orb
 
       sleep 0.3
     end
     unconfirmed('the new pulsating orb in the room') unless orb
+    CharSettings['orb_id'] = orb.id
     orb
   ensure
     put_back(gem) if gem
@@ -1149,10 +1174,8 @@ module ECharge517
       return [:near_limit, before, current, orb] if last_added && current + last_added > limit
 
       unless orb
-        candidates = room_orbs
-        return [:multiple_orbs, before, current, nil] if candidates.size > 1
-
-        orb = candidates.first
+        owned_id = CharSettings['orb_id']
+        orb = room_orbs.find { |candidate| candidate.id == owned_id }
         unless orb
           return [:not_stowed, before, current, nil] unless put_back(snap) # making an orb needs both hands
 
@@ -1239,7 +1262,6 @@ module ECharge517
     rub_unconfirmed: 'stopped after an unconfirmed rub reply',
     orb_unconfirmed: 'the orb could not be confirmed ready',
     orb_lost: 'the orb is gone',
-    multiple_orbs: 'more than one pulsating orb in the room',
     not_stowed: 'could not put the item away to make an orb',
     not_in_hand: 'could not get it into your right hand'
   }.freeze
@@ -1332,7 +1354,7 @@ module ECharge517
         restored = put_back(snap)
       end
       break unless restored
-      break if %i[no_orb_gems no_potion rub_unconfirmed orb_unconfirmed not_stowed not_in_hand multiple_orbs].include?(outcome)
+      break if %i[no_orb_gems no_potion rub_unconfirmed orb_unconfirmed not_stowed not_in_hand].include?(outcome)
     end
     Lich::Messaging.msg('bold', 'Charge Item results') # msg sends the markup raw; respond would show the tags
     results.each do |snap, outcome, before, after|
@@ -1377,7 +1399,7 @@ module ECharge517
     [/verlok feather\z/, 'Light (205)', nil],
     [/\A(?:red )?nettle berry\z/, 'cures poison when eaten', nil],
     [/\Agreen-banded cabochon bloodstone\z/, 'healing stone (WAVE at a patient)', nil],
-    [/gold ring\z/, 'travel between realms', nil]
+    [/\Aenruned gold ring\z/, 'travel between realms', nil]
   ].freeze
 
   KIND_LABELS = {
@@ -1413,17 +1435,17 @@ module ECharge517
   # Saves what a check found. A fresh 405 or RECALL replaces the old reading;
   # name, noun and where it was are kept unless given again.
   def self.remember_item(id, info, how, name = nil, extra = {})
-    items = items_known
-    old = items[id.to_s] || {}
-    kept = old.slice('name', 'noun', 'where')
-    kept['name'] = name if name && !name.empty? && name.length >= kept['name'].to_s.length
-    record = kept.merge(extra.compact).merge(info || {})
-    record['how'] = how
-    record['by'] = Char.name
-    record['at'] = Time.now.to_i
-    items[id.to_s] = record
-    GameSettings['items'] = items
-    record
+    id = id.to_s
+    details = extra.compact.merge(info || {}).merge('how' => how, 'by' => Char.name, 'at' => Time.now.to_i)
+    update_records('items') do |items|
+      current = items[id]
+      # A concurrent check can finish while this scan is updating its list.
+      next if current && (how.nil? || (how == 'wiki' && current.key?('how')))
+
+      kept = (current || {}).slice('name', 'noun', 'where')
+      kept['name'] = name if name && !name.empty? && name.length >= kept['name'].to_s.length
+      items[id] = kept.merge(details)
+    end
   end
 
   def self.known_treasure(name)
@@ -1541,22 +1563,31 @@ module ECharge517
       # On Test, recover a unique name when its old id is no longer carried.
       # In permanent instances a missing id can be in a locker or on another character.
       if recover_test_ids && !records.key?(id)
-        old_id, = records.find { |rid, r| !present.include?(rid) && r['name'] == name && records.count { |_, o| o['name'] == name } == 1 }
-        if old_id
-          records[id] = records.delete(old_id)
-          GameSettings['items'] = records
+        same_name = records.select { |_, r| r['name'] == name }.keys
+        old_id = same_name.first
+        if same_name.one? && !present.include?(old_id)
+          update_records('items') do |fresh|
+            if !fresh.key?(id) && fresh.dig(old_id, 'name') == name && fresh.count { |_, r| r['name'] == name } == 1
+              fresh[id] = fresh.delete(old_id)
+            end
+          end
+          records = items_known
         end
       end
       # Keep the record's description and place current without casting.
       if records[id] && (records[id]['where'] != where || name.length > records[id]['name'].to_s.length)
-        records[id] = records[id].merge('where' => where, 'name' => [name, records[id]['name'].to_s].max_by(&:length))
-        GameSettings['items'] = records
+        update_records('items') do |fresh|
+          current = fresh[id]
+          fresh[id] = current.merge('where' => where, 'name' => [name, current['name'].to_s].max_by(&:length)) if current
+        end
+        records = items_known
       end
       known = known_treasure(name) || known_treasure(plain(item.name))
       if known && !all
         unless records[id]&.key?('how')
           remember_item(id, { 'spell' => known[1], 'kind' => 'known', 'treasure_recharge' => known[2] }, 'wiki', name,
                         'noun' => item.noun, 'where' => where)
+          records = items_known
         end
         next
       end
@@ -1649,12 +1680,12 @@ module ECharge517
 
     requests = Queue.new
     status = ["Click an item's name to take it out; click its charges to check it again with 405."]
-    oc = self
+    # The WebUI host can render on a thread without Script.current.
+    rows = item_rows
     page = Lich::API.webui_page(owner: Script.current, id: 'echarge517-items', title: 'eCharge517: magic items',
                                 # bare: the page fills the window (a normal page stops at 880 px wide)
                                 props: { size: [1600, 800], bare: true, density: :compact },
                                 on: { close: proc { requests << [:close] } }) do |ui|
-      rows = oc.item_rows
       ui.stack(gap: 4) do
         ui.columns(count: 3, weights: [1, 1, 6], compact: true) do
           ui.button(slot: '0', key: 'scan', label: 'Find new magic items', on: { activate: proc { requests << [:scan, false] } })
@@ -1673,6 +1704,10 @@ module ECharge517
                  } })
       end
     end
+    refresh = lambda do
+      rows = item_rows
+      Lich::API.webui_refresh(page)
+    end
 
     # While the window is open this script is running, so Lich would refuse to
     # start ;echarge517 again. Catch the typed command instead and run it here, on
@@ -1689,7 +1724,7 @@ module ECharge517
     }, persist: false)
 
     begin
-      Lich::API.webui_refresh(page)
+      refresh.call
       Lich::API.webui_start
       return say('Could not open the window (see the Lich log).', 'warn') unless Lich::API.webui_open(page: page)
 
@@ -1706,7 +1741,7 @@ module ECharge517
           else
             say("Running ;echarge517 #{data} (the window stays open).")
             status[0] = "Running ;echarge517 #{data}..."
-            Lich::API.webui_refresh(page)
+            refresh.call
             begin
               run(data)
               status[0] = "Done: ;echarge517 #{data}"
@@ -1719,13 +1754,13 @@ module ECharge517
           end
         when :look
           status[0] = 'Looking in your containers...'
-          Lich::API.webui_refresh(page)
+          refresh.call
           items_scan(false, cast: false)
           fresh = items_known.count { |_, r| r['kind'] == 'unchecked' }
           status[0] = fresh.positive? ? "#{fresh} not checked yet: Find new magic items checks them with 405." : "Click an item's name to take it out; click its charges to check it again with 405."
         when :scan
           status[0] = data ? 'Checking every magic item again...' : 'Looking for new magic items...'
-          Lich::API.webui_refresh(page)
+          refresh.call
           items_scan(data)
           status[0] = "Done. Click an item's name to take it out; click its charges to check it again with 405."
         when :grab
@@ -1750,12 +1785,12 @@ module ECharge517
             status[0] = 'Empty your right hand to check an item.'
           else
             status[0] = "Checking #{plain(item.long || item.name)}..."
-            Lich::API.webui_refresh(page)
+            refresh.call
             check_item(Snap.new(id, plain(item.long || item.name), item.parent_item&.id), items_known.dig(id, 'where'))
             status[0] = 'Checked.'
           end
         end
-        Lich::API.webui_refresh(page)
+        refresh.call
       end
     ensure
       UpstreamHook.remove(hook)
