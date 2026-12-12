@@ -13,9 +13,11 @@
   Singing stops on the wiki's warning lines: the safe setting stops at "improves
   somewhat" or the second "smoother and more pure", the bold setting at "crack
   loudly", and both stop at "severely affecting", an orb, or "cannot be purified
-  any further". Before each song it checks health (65 HP minimum), mana and
-  wounds. Rank 3 wounds trigger eherbs before purification resumes. Results
-  are kept per game and shared by your characters. Finished
+  any further". If a run stops partway through a gem, the next run keeps its
+  smoother count unless you add again. Before each song it checks health (65 HP
+  minimum), mana and wounds. Rank 3 wounds, and hand or arm wounds at the
+  handheal rank, trigger eherbs before purification resumes. Results are kept
+  per game and shared by your characters. Finished
   loose gems and verified jars are skipped unless you ask again. Changed or
   earlier-version jars require an explicit again. The default gem list is
   based on PurifyL by Leafiara, with local additions.
@@ -31,6 +33,7 @@
     ;epurify1004 move orbs|max|sung to <container> - Move recorded gems and verified jars you carry.
     ;epurify1004 set                          - Show the settings.
     ;epurify1004 set from <container>         - Where ;epurify1004 sing looks when no target is given.
+    ;epurify1004 set handheal 1|2|3           - Heal hand and arm wounds of this rank or worse.
     ;epurify1004 set heal on|off              - Run eherbs for other blocking injuries.
     ;epurify1004 set jars matching|any|off    - Use verified matching jars, also start empty jars, or keep sorted gems loose.
     ;epurify1004 set min <silvers>            - Orbs worth this much go to the valued container.
@@ -51,11 +54,11 @@
 
   Recently changed:
     v1.0.0  (2026-12-12)
-      - initial elanthia-online release, formerly gempurify 1.5
+      - initial elanthia-online release, formerly gempurify 1.6
 =end
 
 module EPurify1004
-  %i[Snap Stop Parse SONG MANA_WAIT_SECONDS SAFE_HEALTH MAX_SINGS HINDER_TRIES MAX_SHAKES DEFAULTS STATES GET_REPLY Window].each { |name| remove_const(name) if const_defined?(name, false) }
+  %i[Snap Stop Parse SONG MANA_WAIT_SECONDS SAFE_HEALTH MAX_SINGS HINDER_TRIES MAX_SHAKES VALUE_TRIES HAND_PARTS DEFAULTS STATES GET_REPLY Window].each { |name| remove_const(name) if const_defined?(name, false) }
   singleton_methods(false).each { |m| singleton_class.send(:remove_method, m) }
 
   SONG              = 1004
@@ -64,7 +67,9 @@ module EPurify1004
   MAX_SINGS         = 40  # per gem; 5% of max value a step, so a gem never needs this many
   HINDER_TRIES      = 5
   MAX_SHAKES        = 300
-  DEFAULTS = { 'risk' => 'safe', 'value' => false, 'min' => 5000, 'jars' => 'matching', 'heal' => false }.freeze
+  VALUE_TRIES       = 3   # loresings per orb that may come back without a value
+  DEFAULTS = { 'risk' => 'safe', 'value' => false, 'min' => 5000, 'jars' => 'matching', 'heal' => false,
+               'handheal' => '3' }.freeze
   STATES   = %w[orb max sung shattered].freeze
 
   # An item and the container it sits in (nil when held or worn).
@@ -153,7 +158,7 @@ module EPurify1004
     #   ... In your best estimation, it's worth about 150,000 silvers.
     #   Roundtime: 7 sec.
     VALUE_START = /\AYou sing|\AAs you sing|\ACan't loresing|\AYour song is weak|\AYou learn nothing new|\A\.\.\.wait/
-    VALUE = /worth about ([\d,]+) silvers/
+    VALUE = /(?:worth about|not worth much\.*\s*around) ([\d,]+) silvers/
 
     def self.value(lines)
       Array(lines).each do |line|
@@ -363,7 +368,8 @@ module EPurify1004
   def self.to_right_hand(snap)
     return false unless take_in_hand(snap)
 
-    fput('swap') if left_id == snap.id && right_id.nil?
+    # SWAP exchanges the hands, so a held container moves to the left.
+    fput('swap') if left_id == snap.id
     right_id == snap.id
   end
 
@@ -381,7 +387,9 @@ module EPurify1004
     true
   end
 
-  def self.put_into(snap, target_id)
+  # jar_portions: the jar's count just before this put. A gem put into a jar
+  # loses its id, so only a count one higher can confirm an unclear reply.
+  def self.put_into(snap, target_id, jar_portions: nil)
     waitrt?
     return :missing unless held?(snap.id)
 
@@ -393,6 +401,11 @@ module EPurify1004
     released = %i[failed no_reply].include?(result) && wait_released(snap.id)
     return result == :ok ? :failed : result if !released && held?(snap.id)
     return :ok if result == :ok
+
+    if jar_portions
+      after = measure_jar_id(target_id)
+      return after&.first == jar_portions + 1 ? :ok : :unconfirmed
+    end
 
     # Container updates publish at the prompt. An old entry could still be
     # present from before the pickup, so confirm that case with a fresh feed.
@@ -441,8 +454,12 @@ module EPurify1004
   end
 
   def self.measure_jar(jar)
+    measure_jar_id(jar.id)
+  end
+
+  def self.measure_jar_id(id)
     waitrt?
-    Parse.jar_measurement(dothistimeout("look in ##{jar.id}", 5, Parse::JAR_LOOK_REPLY))
+    Parse.jar_measurement(dothistimeout("look in ##{id}", 5, Parse::JAR_LOOK_REPLY))
   end
 
   def self.long_name(item)
@@ -512,11 +529,16 @@ module EPurify1004
 
   # Head and nerve wounds hinder the song; a badly hurt arm or hand cannot hold
   # the gem (PurifyL's healing rule).
+  # The third value is the rank that set off healing, which decides how far
+  # down it goes (see healed_short); the fourth, the body parts to check.
   def self.wound_problem
     severe = Wounds.all_wounds.find { |_, rank| rank.to_i >= 3 }
-    if severe
-      area = severe.first == 'nsys' ? 'nerves' : severe.first.gsub(/([a-z])([A-Z])/, '\1 \2').downcase
-      return ["a rank 3 wound to your #{area}", true]
+    return ["a rank 3 wound to your #{area_name(severe.first)}", true, 3, [severe.first]] if severe
+
+    hand = HAND_PARTS.max_by { |part| Wounds.send(part).to_i }
+    rank = Wounds.send(hand).to_i
+    if rank.positive? && rank >= opt('handheal').to_i
+      return ["a rank #{rank} wound to your #{area_name(hand)}", true, rank, HAND_PARTS]
     end
 
     worst = ->(*parts) { parts.map(&:to_i).max }
@@ -532,9 +554,29 @@ module EPurify1004
     nil
   end
 
+  HAND_PARTS = %w[rightHand leftHand rightArm leftArm].freeze
+
+  def self.area_name(part)
+    part == 'nsys' ? 'nerves' : part.gsub(/([a-z])([A-Z])/, '\1 \2').downcase
+  end
+
+  # What eherbs left undone. From a rank 2 or 3 wound it heals the wound and
+  # every scar on those parts; from rank 1 a rank 1 scar may stay.
+  def self.healed_short(rank, parts)
+    scar_ok = rank == 1 ? 1 : 0
+    parts.each do |part|
+      wound = Wounds.send(part).to_i
+      return "a rank #{wound} wound to your #{area_name(part)}" if wound.positive?
+
+      scar = Scars.send(part).to_i
+      return "a rank #{scar} scar on your #{area_name(part)}" if scar > scar_ok
+    end
+    nil
+  end
+
   def self.heal_wounds
     wait_while { stunned? }
-    problem, severe = wound_problem
+    problem, severe, rank, parts = wound_problem
     return unless problem
 
     unless severe || opt('heal')
@@ -550,7 +592,9 @@ module EPurify1004
       raise Stop, "Stopped for #{problem}. Eherbs is unavailable." unless Script.exists?('eherbs')
 
       say("Healing #{problem} with eherbs.")
-      healer = Script.start_child('eherbs')
+      # Per run only: eherbs does not save a -- option.
+      scars = rank == 1 ? '--skipscars=on' : '--skipscars=off'
+      healer = rank ? Script.start_child('eherbs', scars) : Script.start_child('eherbs')
       raise Stop, "Could not start eherbs for #{problem}." unless healer
 
       healer.join
@@ -558,7 +602,8 @@ module EPurify1004
 
     waitrt?
     remaining, = wound_problem
-    raise Stop, "Still have #{remaining} after eherbs. Purification stopped." if remaining
+    remaining ||= rank && healed_short(rank, parts)
+    raise Stop, "Still have #{remaining} after eherbs (out of herbs?). Purification stopped." if remaining
 
     say('Eherbs cleared the blocking injury. Continuing purification.')
   end
@@ -600,9 +645,11 @@ module EPurify1004
 
   # Sings to the gem in your right hand until a stop line. Returns
   # [state, steps, last outcome].
-  def self.purify_held(gem, ctx)
+  # smoother: the count from an earlier run that stopped partway. Progress is
+  # kept in ctx[:progress] so an interrupted gem can still be recorded.
+  def self.purify_held(gem, ctx, smoother: 0)
     steps = 0
-    smoother = 0
+    songs = 0
     retries = 0
     MAX_SINGS.times do
       guard
@@ -615,7 +662,9 @@ module EPurify1004
       end
       outcome = Parse.sing_result(lines)
       case outcome
-      when :unknown, :no_reply
+      when :no_reply
+        raise Stop, "#{gem.name}: no reply to the song arrived in time (lag?). Stopping so nothing is guessed."
+      when :unknown
         say("#{gem.name}: a reply this script does not know. Stopping so nothing is guessed:", 'warn')
         Array(lines).each { |line| say("  #{line}", 'warn') }
         raise Stop, 'Paste those lines to have the script taught them.'
@@ -625,6 +674,8 @@ module EPurify1004
 
       steps += 1 if Parse.improved?(lines, outcome)
       smoother += 1 if outcome == :smoother
+      songs += 1
+      ctx[:progress] = { 'songs' => songs, 'steps' => steps, 'smoother' => smoother }
       if (label = Parse::LABELS[outcome])
         bonus = steps.positive? ? " (+#{steps * 5}% of its max value so far)" : ''
         say("#{gem.name}: #{label}#{bonus}.", outcome == :shattered ? 'warn' : 'info')
@@ -694,7 +745,7 @@ module EPurify1004
       next unless measurement
       count = measurement.first
       next unless (mode == 'any' && count.zero?) || (matching.include?(jar) && jar_matches_record?(measurement, known[jar.id]))
-      next unless put_into(gem, jar.id) == :ok
+      next unless put_into(gem, jar.id, jar_portions: count) == :ok
 
       remember('jars', jar.id, 'name' => target_name(jar), 'status' => 'stored', 'portions' => count + 1,
                'gem_name' => gem.name, 'gem_state' => state)
@@ -732,7 +783,7 @@ module EPurify1004
     end
 
     if source_jar && %w[max sung].include?(state)
-      return :source_jar if put_into(gem, source_jar) == :ok
+      return :source_jar if put_into(gem, source_jar, jar_portions: ctx[:jar_portions]) == :ok
 
       say("Could not return #{gem.name} to its jar. Trying the staging container.", 'warn')
     end
@@ -743,7 +794,8 @@ module EPurify1004
   end
 
   def self.needs_value?(record, ctx)
-    record && record['state'] == 'orb' && record['value'].nil? && (ctx[:value] || record['value_pending'])
+    record && record['state'] == 'orb' && record['value'].nil? && record['value_tries'].to_i < VALUE_TRIES &&
+      (ctx[:value] || record['value_pending'])
   end
 
   def self.appraise(gem, record, ctx)
@@ -755,19 +807,27 @@ module EPurify1004
       ctx[:values] << value
       say("#{gem.name}: worth about #{value} silvers.")
     else
-      say("#{gem.name}: value pending. Keeping it loose for the next purification run.", 'warn')
+      record['value_tries'] = record['value_tries'].to_i + 1
+      if record['value_tries'] >= VALUE_TRIES
+        record['value_pending'] = false
+        say("#{gem.name}: no value after #{VALUE_TRIES} loresings. Sorting it as an orb without one.", 'warn')
+      else
+        say("#{gem.name}: value pending. Keeping it loose for the next purification run.", 'warn')
+      end
     end
   end
 
   # Resolve a fresh cast or a pending valuation before choosing where to stow it.
   def self.sing_gem(gem, home, ctx, prior: nil, source_jar: nil)
+    ctx[:progress] = nil
     heal_wounds
     raise Stop, "Could not get #{gem.name} into your right hand." unless to_right_hand(gem)
 
     if needs_value?(prior, ctx)
       record = prior.dup
     else
-      state, steps, last = purify_held(gem, ctx)
+      resumed = !ctx[:again] && prior&.dig('state') == 'interrupted'
+      state, steps, last = purify_held(gem, ctx, smoother: resumed ? prior['smoother'].to_i : 0)
       ctx[:stats][:steps] += steps
       record = { 'name' => gem.name, 'state' => state, 'steps' => steps, 'last' => last.to_s }
       record['value'] = prior['value'] if state == 'orb' && prior && prior['value']
@@ -779,6 +839,10 @@ module EPurify1004
     ctx[:handoff] << gem.id if placement == :loose && state == 'orb' && !record['value_pending']
     [state, placement]
   rescue Stop
+    # Stopped partway through the song: keep the smoother count for next time.
+    if !record && ctx[:progress]
+      record = { 'name' => gem.name, 'state' => 'interrupted' }.merge(ctx[:progress])
+    end
     if held?(gem.id) && put_into(gem, home) != :ok
       if held?(gem.id)
         say("#{gem.name} (##{gem.id}) is still in your hand.", 'warn')
@@ -920,6 +984,8 @@ module EPurify1004
       say("#{jar_snap.name}: #{staged.size} gems shaken out into #{long_name(stage)}.")
       returned = []
       staged.dup.each do |gem|
+        # The jar was shaken empty, so it holds only the gems returned so far.
+        ctx[:jar_portions] = returned.size
         state, placement = sing_gem(gem, stage.id, ctx, source_jar: jar.id)
         record['count'] += 1
         record['orbs'] += 1 if state == 'orb'
@@ -1152,7 +1218,7 @@ module EPurify1004
 
   def self.show_settings
     %w[from orbs sung valued].each { |k| say("#{k}: #{CharSettings[k] || '(not set)'}") }
-    %w[risk value min jars heal].each { |k| say("#{k}: #{opt(k)}") }
+    %w[risk value min jars heal handheal].each { |k| say("#{k}: #{opt(k)}") }
   end
 
   def self.set_command(args)
@@ -1186,6 +1252,10 @@ module EPurify1004
       raise Stop, "Use: ;epurify1004 set #{key} on|off" unless %w[on off].include?(value)
 
       [value == 'on', value]
+    when 'handheal'
+      raise Stop, 'Use: ;epurify1004 set handheal 1|2|3' unless %w[1 2 3].include?(value)
+
+      [value, value]
     when 'min'
       raise Stop, 'Use: ;epurify1004 set min <silvers>' unless value.delete(',').match?(/\A\d+\z/)
 
@@ -1211,7 +1281,7 @@ module EPurify1004
     FILTERS = { 'all' => 'All carried', 'orb' => 'Orbs', 'pending' => 'Value pending',
                 'ready' => 'Ready to purify', 'finished' => 'Other purified gems' }.freeze
     RESULTS = { 'orb' => 'Orb', 'max' => 'At maximum', 'sung' => 'Purified',
-                'no_progress' => 'No progress' }.freeze
+                'no_progress' => 'No progress', 'interrupted' => 'Interrupted' }.freeze
     COLUMNS = [
       { key: 'gem', label: 'Gem or jar', width: 385, expand: true, activatable: true, sortable: true, resizable: true },
       { key: 'result', label: 'Result', width: 160, sortable: true, resizable: true },
@@ -1239,6 +1309,12 @@ module EPurify1004
 
     def run
       require File.join(LIB_DIR, 'api', 'webui') unless defined?(Lich::API) && Lich::API.respond_to?(:webui_page)
+      # 5.25.1 does not set the policy at startup, so the window sets it, but
+      # never over a session started without windows.
+      headless = ARGV.any? { |arg| arg.to_s.match?(/\A--no-(?:gui|gtk)\z/i) } ||
+                 (Lich::WebUI.respond_to?(:presentation_disabled?) && Lich::WebUI.presentation_disabled?)
+      raise Stop, 'This Lich was started without windows (--no-gui). Use the ;epurify1004 commands instead.' if headless
+
       Lich::WebUI.configure_presentation(enabled: true) unless Lich::WebUI.presentation_enabled?
 
       update_view([])
@@ -1525,6 +1601,7 @@ module EPurify1004
       revision = view[:revision]
       settings = view[:settings]
       risk_options = choices('safe' => 'Safe', 'bold' => 'Bold')
+      hand_options = choices('1' => 'Rank 1 or worse', '2' => 'Rank 2 or worse', '3' => 'Rank 3 only')
       jar_options = choices('matching' => 'Verified matching jars', 'any' => 'Verified or empty jars', 'off' => 'Keep sorted gems loose')
       ui.grid(key: 'settings-fields', cols: 2, gap: 10) do
         CONTAINERS.each do |key, label|
@@ -1537,9 +1614,11 @@ module EPurify1004
                                    options: risk_options, disabled: busy)
         fields['jars'] = ui.select(key: "jars-#{revision}", label: 'Jar sorting', value: settings['jars'],
                                    options: jar_options, disabled: busy)
+        fields['handheal'] = ui.select(key: "handheal-#{revision}", label: 'Heal hand and arm wounds',
+                                       value: settings['handheal'].to_s, options: hand_options, disabled: busy)
         fields['value'] = ui.checkbox(key: "value-#{revision}", label: 'Appraise orbs', checked: settings['value'], disabled: busy)
         fields['heal'] = ui.checkbox(key: "heal-#{revision}", label: 'Heal other blocking injuries with eherbs',
-                                     tooltip: 'Rank 3 wounds are healed automatically during purification.',
+                                     tooltip: 'Rank 3 wounds, and hand wounds at the rank set above, are healed automatically.',
                                      checked: settings['heal'], disabled: busy)
       end
       ui.button(key: 'save', label: 'Save settings', disabled: busy, submit: fields.values,
@@ -1588,6 +1667,10 @@ module EPurify1004
           set jars matching|any|off use verified jars of the same gem and state,
                                     also start empty jars, or keep gems loose.
                                     Orbs with a value record stay loose.
+          set handheal 1|2|3        heal hand and arm wounds of this rank or worse
+                                    with eherbs (default 3). From rank 2 or 3 it
+                                    heals every scar too; from rank 1 a rank 1
+                                    scar may stay.
           set heal on|off           run eherbs for other blocking injuries
           set from <container>      default target for ;epurify1004 sing
       ;epurify1004 window (or ;epurify1004 ui or ;epurify1004 list window)

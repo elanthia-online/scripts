@@ -106,6 +106,8 @@ RSpec.describe 'epurify1004.lic Parse' do
              "This is a small item, under a pound.  In your best estimation, it's worth about 12,500 silvers.", 'Roundtime: 7 sec.']
     expect(parse.value(lines)).to eq(12_500)
     expect(parse.value(['You learn nothing new about the sapphire.'])).to be_nil
+    # Low values read differently (seen in logs).
+    expect(parse.value(["This is a small item, under a pound.  It's not worth much...around 24 silvers."])).to eq(24)
   end
 
   describe 'jar and put replies' do
