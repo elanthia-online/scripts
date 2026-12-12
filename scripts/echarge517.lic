@@ -1,0 +1,1911 @@
+=begin
+  echarge517.lic
+
+  For wizards: finds the orb (pure) gems you carry, prepares one with a grot
+  t'kel potion, turns it into a pulsating orb with Charge Item (517), readies
+  the orb and recharges magic items from it. Gems are told apart with Phase
+  (704): only an orb gem turns insubstantial. A sorcerer casts it; anyone else
+  invokes it from a 704 scroll they carry (found by reading their scrolls).
+
+  Results are shared by all your characters in the same game, keyed by item id,
+  which stays with a gem when it is handed over: a sorcerer can scan gems and
+  pass them to a wizard who charges with them. Gems identified elsewhere (a
+  bard's song, another player) are marked by hand, one gem or a whole pouch.
+  Charging requires Elemental Detection (405) to report the current charges and a
+  wizard charging estimate. A rub can add several charges, so a numeric target
+  is approximate. The script stops on a charging failure or uncertain result.
+
+  Commands:
+    ;echarge517 charge <item>          - Charge an item to its maximum capacity.
+    ;echarge517 charge <item> <number> - Aim for that many charges.
+    ;echarge517 charge <item>, <item>  - Charge several items.
+    ;echarge517 charge <item> --here   - Charge here, not in the nearest magical workshop.
+    ;echarge517 help                   - Show the commands.
+    ;echarge517 items                  - Magic items on record: spell, charges, type.
+    ;echarge517 items check <item>     - Check one item with Elemental Detection (405).
+    ;echarge517 items scan [all]       - Find and check the magic items in your containers.
+    ;echarge517 items window           - The magic item list in a window.
+    ;echarge517 list                   - All gems on you and their status.
+    ;echarge517 list gems              - Known non-orb gems.
+    ;echarge517 list orbs              - Known orb gems.
+    ;echarge517 list unchecked         - Unidentified gems.
+    ;echarge517 mark <container> orbs  - Mark every gem in a container as an orb gem.
+    ;echarge517 mark <gem> normal      - Record a gem as a non-orb gem.
+    ;echarge517 mark <gem> orb         - Record a gem as an orb gem.
+    ;echarge517 mark <gem> prepared    - Record a gem that already has grot t'kel poured on it.
+    ;echarge517 move all to <container>            - Move every gem into a container.
+    ;echarge517 move gems to <container>           - Move known non-orb gems into a container.
+    ;echarge517 move orbs from locker to <container> - Take orb gems out of your open locker.
+    ;echarge517 move orbs to <container>           - Move known orb gems into a container.
+    ;echarge517 prepare [gem]          - Pour grot t'kel on an orb gem.
+    ;echarge517 scan                   - Identify every unchecked gem with Phase (704).
+    ;echarge517 scan [all] into <bag>   - Put identified orb gems into the named bag.
+    ;echarge517 scan all               - Check unprepared gems again.
+    ;echarge517 unmark                 - Forget the gem in your hand.
+    ;echarge517 unmark <container>     - Forget every gem in a container.
+    ;echarge517 unmark <gem>           - Forget one gem.
+
+  Author: Claude Code(Creator and Feature Additions), Codex(Bug Fixes and Review), RuseofFools (Very Little)
+  Required: Lich >= 5.25.1
+  Tags: wizard, 517, charge item, orb, gems, magic items, webui
+  Version: 1.0.0
+
+  Recently changed:
+    v1.0.0  (2026-12-12)
+      - initial elanthia-online release, formerly orbcharge 1.7
+=end
+
+module ECharge517
+  %i[Snap OUTCOMES WORKSHOP_TAGS MANA_WAIT_SECONDS KNOWN_ITEMS KIND_LABELS KIND_CODES ITEM_COLUMNS MAGIC_LINE].each { |name| remove_const(name) if const_defined?(name, false) }
+  MANA_WAIT_SECONDS = 300
+
+  # Pure parsing of game replies: no game calls, so it can be tested offline.
+  # Sources: gswiki Charge Item (517), Phase (704), Grot t'kel potion pages, and
+  # the lines ucharge.lic, chargeitem.lic and 517_smallstatue.lic act on in play.
+  module Parse
+    %i[CAST_START POUR_START PHASE_ORB PHASE_NOT PHASE_UNSHIFT POUR_OK POUR_NOT_ORB GEM_PREPARED MADE_ORB
+       ORB_READY ORB_GREW ORB_SLIPPED ORB_SHRINKS ORB_GONE RUB_RULES CHARGES MAX_CHARGES EMPOWER_MAX
+       NOT_FOUND INVOKE_START INVOKE_READY INVOKE_NO_SCROLL ERASED READ_START SPELL_LINE
+       HINDERED HINDER_TRIES MERCHANT ITEM_SPELL RECALL_SPELL RECALL_CHARGES EMPOWERABLE RECHARGEABLE
+       CAPACITY BLANK ENHANCIVE NO_DUPLICATE MANA_SIZE ACTIVATION WEAR AFTER_LAST RECALL_START
+       SELF_SPELL SELF_RECHARGE UNREADABLE].each { |name| remove_const(name) if const_defined?(name, false) }
+
+    # Invoking from a held scroll (in-game logs):
+    #     1d100: 87 + Modifiers: 380 == 467
+    #   You raise the charred scroll and gesture to invoke the Spirit Barrier spell.
+    #   Sparks begin to fly between the charred scroll and your fingers.  With a sudden burst of
+    #   enthusiasm, the sparks jump into your hand and a charged feeling surrounds you.
+    #   As your voice fades, so too does the ink on the scroll, leaving a blank space where the
+    #   Spirit Barrier spell had previously been written.          (sometimes)
+    #   You must be holding or wearing something off of which to invoke.
+    #   Invoke which spell?  That is not a valid spell.
+    INVOKE_START     = /\A\s*1d100|\AYou raise|\AYou must be holding|\AInvoke which spell|\AYou can't|\AYou don't|\AYou already/
+    INVOKE_READY     = /charged feeling surrounds you/
+    INVOKE_NO_SCROLL = /You must be holding or wearing something off of which to invoke|Invoke which spell\?/
+    ERASED           = /blank space where the (.+?) spell had previously been written/
+
+    # READ of a scroll, tags stripped:
+    #   On the aged scroll you see
+    #       (704) Phase in vibrant ink
+    READ_START   = /\AIt takes you a moment to focus|\AOn the .+ you see|\AThere (?:are|is) \d+ spells?|\AThe ancient writing|\AYou can't|#{Regexp.union('I could not find what you were referring to.', 'What were you referring to?')}/
+    SPELL_LINE   = /\A\s*\((\d+)\)\s+(.+?)(\s+in vibrant ink)?\s*\z/
+
+    # Armor spell hindrance (the spell is lost; cast it again):
+    #   [Spell Hindrance for some ensigiled cuirbouilli leathers is 6% with current Armor Use skill, d100= 5]
+    #   Your armor prevents the spell from working correctly.
+    HINDERED     = /Your armor prevents the spell from working correctly/
+    HINDER_TRIES = 5
+
+    NOT_FOUND    = /I could not find what you were referring to|What were you referring to\?/
+    # First line of any cast reply, or of a refusal.
+    CAST_START   = /\AYou gesture|\AWait \d+ sec|\AYou don't have a spell prepared|\A\[Spell Hindrance|\AYour armor prevents|\ACast at what|\AYou can't|#{NOT_FOUND}/
+    POUR_START   = /\AYou pour|evaporat|\APour what|\AYou can't|\AYou need|#{NOT_FOUND}/
+
+    # Phase on a gem (in-game log, 2026-12-11):
+    #   The amber becomes somewhat insubstantial and appears lighter.        (orb gem)
+    #   A chunk of turbid aortic amber resists the effects of your magic!     (not)
+    # The orb gem comes back as a new object with a new item id.
+    PHASE_ORB    = /insubstantial|appears lighter/i
+    PHASE_NOT    = /resist|nothing (?:else )?(?:seems to )?happen/i
+    # A second Phase on a shifting (orb) gem ends the shifting and gives the gem back
+    # its original item id (#204571483 went back to #204475777):
+    #   Your turbid aortic amber flickers in and out of existence for a moment but then
+    #   stabilizes.  It seems heavier.
+    PHASE_UNSHIFT = /flickers in and out of existence|then stabilizes|It seems heavier/
+
+    #   You pour your potion on the feystone.
+    #   You carefully work the liquid in until it is all absorbed.
+    POUR_OK      = /work the liquid in until it is all absorbed/
+    POUR_NOT_ORB = /evaporat/i
+    # Elemental Detection on a gem already prepared (chargeitem.lic)
+    GEM_PREPARED = /flows of essence/
+
+    #   You gesture at a star ruby.
+    #   The star ruby quickly expands into a blue pulsating orb!
+    MADE_ORB     = /expands into .*pulsating orb/
+    ORB_READY    = /humming tones of enchantment|already prepared for charging/
+    ORB_GREW     = /grows in size/
+    ORB_SLIPPED  = /unable to concentrate completely|pulsating orb shrinks somewhat/
+    ORB_SHRINKS  = /pulsating orb shrinks somewhat/
+    #   The pulsating orb suddenly implodes into nothing but some lingering smoke!  (wiki)
+    #   ... quickly implodes into oblivion  (ucharge.lic)
+    ORB_GONE     = /pulsating orb .*implodes|implodes into/
+
+    # Checked in this order over every line of a RUB reply: "Nothing else seems
+    # to happen." follows both "not enough mana" and "no more charges", so it
+    # decides nothing by itself.
+    RUB_RULES = [
+      [:greened,   /flares a sickening green/],
+      [:no_mana,   /You do not have enough mana|You feel terribly drained/],
+      [:full,      /unable to add any more charges/],
+      [:not_ready, /isn't properly prepared for recharging/],
+      [:flows,     /unable to properly channel the flows/],
+      [:added,     /successfully add \d+ additional charge|strand of pure essence leaps|fingers of essence caress/],
+      [:no_orb,    NOT_FOUND]
+    ].freeze
+
+    # Elemental Detection on an item:
+    #   You sense that the small statue holds the spell ... with 12 charges.
+    #   You estimate you're skilled enough to push this item to a maximum of 30 charges in a single session.
+    CHARGES      = /with (\d+) charges?\b/
+    MAX_CHARGES  = /maximum of (\d+) charges/
+    # Elemental Detection on a mage empowerable item (2026-12-11):
+    #   You sense that the bracelet is a magic item that holds the spell "Prayer of Protection" with 14 charges.
+    #   It is a mage empowerable item.
+    #   You determine the inset platinum bracelet can hold an additional 401 charges.
+    #   Given enough time, you feel as though you could push this item to 67 charges.
+    # Empowerables can pass the usual 40 (gswiki Mage empowerable); 67 is this wizard's ceiling.
+    EMPOWER_MAX  = /could push this item to (\d+) charges/
+    # Elemental Detection on an item only a merchant restores (no wizard estimate line):
+    #   You sense that the amulet is a magic item that holds the spell "Call Familiar" with 29 charges.
+    #   You detect that a blue thanot amulet can be recharged to its original capacity by a merchant.
+    MERCHANT     = /can be recharged to its original capacity by a merchant/
+
+    # The rest of what Elemental Detection (405) and a bard's RECALL say about an
+    # item, from in-game logs:
+    #   You sense that the crown is a magic item that holds the spell "Elemental Defense I" with 20 charges.
+    #   You sense that the gold crown has enhancive properties.
+    #   You sense that the X holds the spell "Spirit Barrier" with 3 charges and it is not well suited for duplicating.
+    #   You sense that this is a magical item.  There seems to be no spells or charges but the flows of essence
+    #   are strangely attracted to it.  You estimate that it can contain an exceptional amount of mana ...
+    #   It is a mage rechargeable item.
+    #   The statue can take a few more sessions, but is showing signs of wear.
+    # RECALL (only on an item a bard has unlocked):
+    #   It is currently imbedded with the Phoen's Strength spell.
+    #   It has 40 charges.  It is empowered and can be charged for an additional 40.
+    #   It has 0 charges.  It is rechargeable.
+    #   It is a magical item which could be imbedded with a spell.
+    #   It will crumble into dust after its last magical charge has been expended.
+    #   You are unable to recall the stone cube's loresong.  Perhaps a bard should work on it first?
+    ITEM_SPELL     = /holds the spell "(.+?)" with (\d+) charges?/
+    RECALL_SPELL   = /currently imbedded with the (.+?) spell\./
+    RECALL_CHARGES = /\bIt has (\d+) charges?\./
+    EMPOWERABLE    = /mage empowerable item|It is empowered and can be charged/
+    RECHARGEABLE   = /mage rechargeable item|\bIt is rechargeable\./
+    CAPACITY       = /can hold an additional (\d+) charges|can be charged for an additional (\d+)/
+    BLANK          = /There seems to be no spells or charges|could be imbedded with a spell/
+    ENHANCIVE      = /has enhancive properties|It is an enhancive item/
+    NO_DUPLICATE   = /not well suited for duplicating/
+    MANA_SIZE      = /can contain an? ([\w-]+) amount of mana/
+    ACTIVATION     = /It could be activated by (\w+) it/
+    WEAR           = /\AThe .*(?:sessions?\b|fully charged|signs of wear|deteriorat)/
+    AFTER_LAST     = /(crumble into dust|disintegrate|persist) after its last magical charge/
+    RECALL_START   = /\AAs you recall|\AYou are unable to recall|\AUsage:|\AYou can't|#{NOT_FOUND}/
+    # An item that recharges itself (ankle-kit pins, 2026-12-11):
+    #   You sense that the knight pin is a magic item that contains the Bravery spell with 4 charges out
+    #   of total of 4 when fully charged.  It recharges a single use roughly every 360 minutes.
+    SELF_SPELL     = /contains the (.+?) spell with (\d+) charges? out of (?:a )?total of (\d+)/
+    SELF_RECHARGE  = /recharges a single use roughly every (\d+) minutes/
+    # 405 that could not read the item (a crystal amulet):
+    #   The essence swirls as it flows in a fog of chaotic patterns around the amulet.  You can't make
+    #   any sense from the patterns.
+    UNREADABLE     = /can't make any sense from the patterns/
+
+    module_function
+
+    def phase_result(lines)
+      return :no_reply if lines.nil?
+      return :missing if lines.any? { |l| l.match?(NOT_FOUND) }
+      return :unshifted if lines.any? { |l| l.match?(PHASE_UNSHIFT) }
+      return :orb if lines.any? { |l| l.match?(PHASE_ORB) }
+      return :not if lines.any? { |l| l.match?(PHASE_NOT) }
+
+      :unknown
+    end
+
+    # @return [Array(Symbol, String, nil)] :ready, :no_scroll, :no_reply or :unknown, and the
+    #   name of the spell the scroll lost, when it lost one
+    def invoke_result(lines)
+      return [:no_reply, nil] if lines.nil?
+
+      erased = lines.join(' ')[ERASED, 1]
+      status = if lines.any? { |l| l.match?(INVOKE_READY) } then :ready
+               elsif lines.any? { |l| l.match?(INVOKE_NO_SCROLL) } then :no_scroll
+               else :unknown
+               end
+      [status, erased]
+    end
+
+    # The spells a READ reply lists: [[704, "Phase", vibrant?], ...]
+    def scroll_spells(lines)
+      Array(lines).filter_map do |line|
+        m = SPELL_LINE.match(line)
+        [m[1].to_i, m[2], !m[3].nil?] if m
+      end
+    end
+
+    def hindered?(lines)
+      Array(lines).any? { |l| l.match?(HINDERED) }
+    end
+
+    def pour_result(lines)
+      return :no_reply if lines.nil?
+      return :ok if lines.any? { |l| l.match?(POUR_OK) }
+      return :not_orb if lines.any? { |l| l.match?(POUR_NOT_ORB) }
+      return :missing if lines.any? { |l| l.match?(NOT_FOUND) }
+
+      :unknown
+    end
+
+    # Casting 517 at the pulsating orb.
+    def orb_result(lines)
+      return :no_reply if lines.nil?
+      return :gone if lines.any? { |l| l.match?(ORB_GONE) } || lines.any? { |l| l.match?(NOT_FOUND) }
+      return :ready if lines.any? { |l| l.match?(ORB_READY) }
+      return :grew if lines.any? { |l| l.match?(ORB_GREW) }
+      return :slipped if lines.any? { |l| l.match?(ORB_SLIPPED) }
+
+      :unknown
+    end
+
+    # @return [Array(Symbol, Integer, nil)] status and charges added, when the game said how many
+    def rub_result(lines)
+      return [:no_reply, nil] if lines.nil?
+
+      status = RUB_RULES.find { |_, rx| lines.any? { |l| l.match?(rx) } }&.first || :unknown
+      added = lines.join(' ')[/successfully add (\d+) additional charge/, 1]&.to_i
+      [status, added]
+    end
+
+    # @return [Array(Integer, Integer)] current charges and the session maximum; nil when not given
+    def charges(lines)
+      text = Array(lines).join(' ')
+      [text[CHARGES, 1]&.to_i, (text[MAX_CHARGES, 1] || text[EMPOWER_MAX, 1])&.to_i]
+    end
+
+    # True when the game names a merchant and gives no wizard charging estimate.
+    def merchant_only?(lines)
+      text = Array(lines).join(' ')
+      text.match?(MERCHANT) && !text.match?(MAX_CHARGES) && !text.match?(EMPOWER_MAX)
+    end
+
+    # What a 405 or RECALL reply says about an item, as a record (string keys):
+    # spell, charges, kind (empowerable, rechargeable, merchant, blank, standard),
+    # merchant, ceiling, capacity, enhancive, no_duplicate, mana, activate, wear,
+    # after_last. nil when there was no reply.
+    def item_info(lines)
+      return nil if lines.nil?
+
+      text = Array(lines).join(' ')
+      info = {}
+      if (m = text.match(ITEM_SPELL))
+        info['spell'] = m[1]
+        info['charges'] = m[2].to_i
+      elsif (m = text.match(SELF_SPELL))
+        info['spell'] = m[1]
+        info['charges'] = m[2].to_i
+        info['ceiling'] = m[3].to_i
+      elsif (m = text.match(RECALL_SPELL))
+        info['spell'] = m[1]
+      end
+      info['charges'] ||= text[RECALL_CHARGES, 1]&.to_i
+      info['ceiling'] ||= (text[MAX_CHARGES, 1] || text[EMPOWER_MAX, 1])&.to_i
+      info['recharge_minutes'] = text[SELF_RECHARGE, 1]&.to_i
+      cap = text.match(CAPACITY)
+      info['capacity'] = (cap[1] || cap[2]).to_i if cap
+      info['merchant'] = true if text.match?(MERCHANT)
+      info['enhancive'] = true if text.match?(ENHANCIVE)
+      info['no_duplicate'] = true if text.match?(NO_DUPLICATE)
+      info['mana'] = text[MANA_SIZE, 1]
+      info['activate'] = text[ACTIVATION, 1]
+      info['wear'] = Array(lines).find { |l| l.match?(WEAR) }&.strip
+      info['after_last'] = { 'crumble into dust' => 'crumbles', 'disintegrate' => 'crumbles', 'persist' => 'persists' }[text[AFTER_LAST, 1]]
+      info['kind'] = if text.match?(EMPOWERABLE) then 'empowerable'
+                     elsif info['recharge_minutes'] then 'self'
+                     elsif text.match?(UNREADABLE) then 'unreadable'
+                     elsif text.match?(RECHARGEABLE) then 'rechargeable'
+                     elsif text.match?(BLANK) then 'blank'
+                     elsif info['merchant'] then 'merchant'
+                     elsif info['spell'] then 'standard'
+                     end
+      info.compact
+    end
+
+    def shrank?(lines)
+      Array(lines).any? { |l| l.match?(ORB_SHRINKS) }
+    end
+
+    def gone?(lines)
+      Array(lines).any? { |l| l.match?(ORB_GONE) }
+    end
+
+    # "green sat" matches "deep green satchel": each word starts a word of the name, in order.
+    def name_matches?(name, pattern)
+      words = pattern.to_s.downcase.split
+      return false if words.empty?
+
+      name.to_s.downcase.match?(/\b#{words.map { |w| Regexp.escape(w) }.join('.*\b')}/)
+    end
+
+    # "orb ruby --max=20" -> ["orb ruby", 20]
+    def max_option(args)
+      max = args[/--max=(\d+)/, 1]&.to_i
+      [args.sub(/\s*--max=\d+/, '').strip, max]
+    end
+
+    # "statue 20, quartz orb" -> [["statue", 20], ["quartz orb", nil]]. A number
+    # after an item is its target; --max=N (older form) applies to items without one.
+    def item_specs(args)
+      rest, all_max = max_option(args)
+      rest.split(',').map(&:strip).reject(&:empty?).map do |part|
+        m = part.match(/\A(.+?)\s+(\d+)\z/)
+        m ? [m[1], m[2].to_i] : [part, all_max]
+      end
+    end
+
+    # The word a player uses for a kind of gem -> the stored status ('all' for every gem).
+    # Orb words: orb, orbs. Non-orb words: normal, not, gem, gems (as in "list gems").
+    def kind_word(word)
+      case word.to_s.downcase
+      when 'orb', 'orbs' then 'orb'
+      when 'normal', 'not', 'gem', 'gems', 'nonorb', 'non-orb' then 'not'
+      when 'unchecked' then 'unchecked'
+      when 'all' then 'all'
+      end
+    end
+  end
+
+  # One inventory item and the container it sits in (nil when held or worn).
+  Snap = Struct.new(:id, :name, :container_id)
+
+  def self.say(message, type = 'info')
+    Lich::Messaging.msg(type, "[echarge517] #{message}")
+  end
+
+  # Prints a reply nobody recognized, then stops: better than guessing what it meant.
+  def self.halt(what, lines)
+    if Array(lines).empty?
+      say("Stopped: no reply to #{what} arrived in time (lag?). Check your hands before running again.", 'warn')
+    else
+      say("Stopped: #{what} gave a reply this script does not know.", 'warn')
+      Array(lines).each { |line| say("  #{line}", 'warn') }
+      say('Paste those lines to have the script taught them.', 'warn')
+    end
+    exit
+  end
+
+  # A hand check after a cast or pour that came back wrong: the reply was fine,
+  # so there is nothing to paste.
+  def self.unconfirmed(what)
+    say("Stopped: could not confirm #{what}. Check your hands before running again.", 'warn')
+    exit
+  end
+
+  # Gem results are kept per game (GameSettings), keyed by the gem's item id: an
+  # item keeps its id when it is handed to another character, so what a sorcerer
+  # phases is known to the wizard who receives the gem. Each record says who
+  # found it and how.
+  def self.gems_known
+    stored = GameSettings['gems']
+    stored ? stored.dup : {}
+  end
+
+  def self.remember(id, name, status, how: nil)
+    gems = gems_known
+    if status
+      old = gems[id.to_s] || {}
+      name = name&.sub(/\Ashifting /, '')
+      record = { 'name' => name || old['name'], 'status' => status, 'by' => Char.name,
+                 'how' => how || old['how'], 'at' => Time.now.to_i }
+      record['by'] = old['by'] if status == 'prepared' && old['by'] # keep who identified it
+      gems[id.to_s] = record
+    else
+      gems.delete(id.to_s)
+    end
+    GameSettings['gems'] = gems
+  end
+
+  def self.describe(record)
+    return 'unchecked' unless record
+
+    when_s = record['at'] ? Time.at(record['at'].to_i).strftime('%Y-%m-%d') : nil
+    source = [record['how'], record['by'] && "by #{record['by']}", when_s].compact.join(', ')
+    text = source.empty? ? record['status'] : "#{record['status']} (#{source})"
+    record['pour'] ? "#{text}; a pour on it was cut off, mark it prepared or orb" : text
+  end
+
+  # The pour's reply was never read (;kill, a disconnect, no answer). Runs from
+  # prep's ensure, which ;kill still runs, so it sends no game commands. If the
+  # right hand already shows the gem under a new id, the pour landed; otherwise
+  # the gem is flagged and prep will not pour on it until the player marks it.
+  def self.note_cut_off_pour(gem, previous)
+    records = gems_known
+    old = records.delete(gem.id.to_s) || { 'name' => gem.name, 'status' => 'orb' }
+    held = GameObj.right_hand
+    if held&.id && held.id != gem.id && previous && held.noun == previous.noun && held.name == previous.name
+      records[held.id.to_s] = (records[held.id.to_s] || old).merge('status' => 'prepared', 'at' => Time.now.to_i)
+      records[held.id.to_s].delete('pour')
+    else
+      records[gem.id.to_s] = old.merge('pour' => 'cut off', 'at' => Time.now.to_i)
+    end
+    GameSettings['gems'] = records
+  end
+
+  # Why prep must not pour on gem, or nil. A flagged gem may already be
+  # prepared; so may an unrecorded gem with the name of a flagged one that is no
+  # longer on you, since the pour gives a gem a new id.
+  def self.cut_off_pour(gem, gems, known)
+    if known.dig(gem.id, 'pour')
+      return "A pour on #{gem.name} was cut off before its reply was read. If the potion was used up, " \
+             ";echarge517 mark ##{gem.id} prepared; if not, ;echarge517 mark ##{gem.id} orb."
+    end
+    on_you = gems.map(&:id)
+    lost = known.find { |id, r| r['pour'] && r['name'].to_s.casecmp?(gem.name.to_s) && !on_you.include?(id) }
+    return nil unless lost
+
+    "A pour on a #{gem.name} (##{lost[0]}) was cut off, and a pour gives the gem a new id, so ##{gem.id} " \
+      "may already be prepared. Mark it first: ;echarge517 mark ##{gem.id} prepared (or orb)."
+  end
+
+  # ---- game I/O ---------------------------------------------------------------
+
+  # The text lines of the reply to command, shown to the player as usual, or nil
+  # when the game did not send all of it in time.
+  def self.capture(command, start_pattern, quiet: false, use_fput: true)
+    waitrt?
+    waitcastrt?
+    reply = Lich::Util.capture_command(command, start_pattern, usexml: false, timeout: 8, quiet: quiet, use_fput: use_fput)
+    return reply.lines if reply.complete?
+
+    unless quiet
+      say("Incomplete reply to #{command} (#{reply.status}).", 'warn')
+      reply.lines.each { |line| say("  #{line}", 'warn') }
+    end
+    nil
+  end
+
+  # A scroll on you that holds Phase (704), preferring plain ink (vibrant ink is
+  # erased by every invoke). The one found is remembered, and read again only
+  # when it is gone or has lost the spell.
+  def self.phase_scroll(items)
+    scrolls = items.select { |item| item.type.to_s.split(',').include?('scroll') }.map { |item| snap(item) }
+    remembered = scrolls.find { |s| s.id == CharSettings['phase_scroll'] }
+    return remembered if remembered
+
+    found = scrolls.filter_map do |scroll|
+      lines = capture("read ##{scroll.id}", Parse::READ_START, quiet: true)
+      entry = Parse.scroll_spells(lines).find { |num, _, _| num == 704 }
+      [scroll, entry[2]] if entry
+    end
+    best = found.min_by { |_, vibrant| vibrant ? 1 : 0 }&.first
+    CharSettings['phase_scroll'] = best&.id
+    best
+  end
+
+  # Readies Phase: prepared if you know it, otherwise invoked from the scroll held
+  # in your left hand. Returns false when it could not be readied.
+  def self.ready_phase(scroll)
+    return prepare(704) if Spell[704].known?
+    return true if checkprep == Spell[704].name
+    return false unless scroll && to_left_hand(scroll)
+
+    dothistimeout('release', 5, /You feel the magic of your spell rush away|You don't have a prepared spell/) unless checkprep == 'None'
+    lines = capture('invoke 704', Parse::INVOKE_START, use_fput: false)
+    status, erased = Parse.invoke_result(lines)
+    if erased
+      say("Phase faded from #{scroll.name}.")
+      CharSettings['phase_scroll'] = nil
+    end
+    case status
+    when :ready then true
+    when :no_scroll
+      CharSettings['phase_scroll'] = nil
+      false
+    when :no_reply then halt('invoking Phase from the scroll', lines)
+    else halt('invoking Phase from the scroll', lines)
+    end
+  end
+
+  def self.prepare(num)
+    spell = Spell[num]
+    return true if checkprep == spell.name
+
+    dothistimeout('release', 5, /You feel the magic of your spell rush away|You don't have a prepared spell/) unless checkprep == 'None'
+    unless spell.affordable?
+      say("Waiting for mana for #{spell.name} (#{num}).")
+      unless wait_for_mana { spell.affordable? }
+        say("Timed out waiting for mana for #{spell.name}.", 'warn')
+        return false
+      end
+    end
+    waitrt?
+    waitcastrt?
+    result = dothistimeout("prepare #{num}", 8, /\AYour spell(?:song)? is ready|\AYou already have a spell readied|\AYou do not know that spell|\ABut you don't have any mana|\AYou can't/)
+    return true if result.to_s.start_with?('Your spell')
+
+    say("Could not prepare #{spell.name}: #{result || 'no reply'}", 'warn')
+    false
+  end
+
+  def self.wait_for_mana
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + MANA_WAIT_SECONDS
+    wait_until { yield || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline }
+    yield
+  end
+
+  # Prepares and casts; an armor hindrance loses the spell, so it is cast again.
+  def self.cast_at(num, target)
+    lines = nil
+    Parse::HINDER_TRIES.times do
+      return nil unless prepare(num)
+
+      lines = capture("cast at #{target}", Parse::CAST_START, use_fput: false)
+      break unless Parse.hindered?(lines)
+
+      say("Your armor hindered #{Spell[num].name}; casting again.")
+    end
+    lines
+  end
+
+  def self.right_id
+    GameObj.right_hand&.id
+  end
+
+  def self.left_id
+    GameObj.left_hand&.id
+  end
+
+  def self.hands_empty?
+    right_id.nil? && left_id.nil?
+  end
+
+  # Gets item into the right hand. Compares ids: GameObj hands are fresh objects each call.
+  def self.to_right_hand(snap)
+    return true if right_id == snap.id
+
+    dothistimeout("get ##{snap.id}", 5, /\AYou (?:remove|get|grab|pick|reach|take|retrieve|slip|pull)|\AGet what|#{Parse::NOT_FOUND}/)
+    fput('swap') if left_id == snap.id && right_id.nil?
+    right_id == snap.id
+  end
+
+  def self.to_left_hand(snap)
+    return true if left_id == snap.id
+
+    dothistimeout("get ##{snap.id}", 5, /\AYou (?:remove|get|grab|pick|reach|take|retrieve|slip|pull)|\AGet what|#{Parse::NOT_FOUND}/)
+    fput('swap') if right_id == snap.id && left_id.nil?
+    left_id == snap.id
+  end
+
+  def self.put_back(snap)
+    return true unless [right_id, left_id].include?(snap.id)
+
+    command = snap.container_id ? "put ##{snap.id} in ##{snap.container_id}" : "stow ##{snap.id}"
+    dothistimeout(command, 5, /\AYou (?:put|place|slip|tuck|drop|stow|add)|\AYou can't|#{Parse::NOT_FOUND}/)
+    return true unless [right_id, left_id].include?(snap.id)
+
+    say("#{snap.name || "Item ##{snap.id}"} is still in your hand. Could not put it away.", 'warn')
+    false
+  end
+
+  # A container in the room (an open locker, a table), as a put target.
+  def self.room_container(name)
+    found = room_objects.find { |obj| Parse.name_matches?(obj.name, name) }
+    found && Snap.new(found.id, found.name.to_s.sub(/\A(?:an?|some|the)\s+/i, ''), nil)
+  end
+
+  def self.room_objects
+    GameObj.loot.to_a + GameObj.room_desc.to_a
+  end
+
+  # Opening a locker brings up a magical item bin and a deep chest beside it
+  # (in-game log); gems put "in locker" may be in either.
+  def self.locker_family(source)
+    return [source] unless source.name.match?(/\blocker\z/)
+
+    extra = room_objects.select { |obj| obj.name.to_s.match?(/\A(?:(?:a|the) )?(?:magical item bin|deep chest)\z/i) }
+    [source] + extra.map { |obj| Snap.new(obj.id, obj.name.to_s.sub(/\A(?:an?|some|the)\s+/i, ''), nil) }
+  end
+
+  # The gems in a container that is not on you, read with LOOK IN.
+  def self.gems_in(source)
+    header = /\AIn (?:the|an?|your) /i
+    lines = capture("look in ##{source.id}", /#{header}|\AThere is nothing|\AThat is closed|#{Parse::NOT_FOUND}/)
+    return [] if Array(lines).any? { |line| line.start_with?('There is nothing') }
+    unless Array(lines).any? { |line| line.match?(header) }
+      say("Could not confirm what is in #{source.name}, so it was skipped.", 'warn')
+      return []
+    end
+    Array(GameObj.containers[source.id]).select { |obj| obj.type.to_s.split(',').include?('gem') }.map do |obj|
+      Snap.new(obj.id, obj.name.to_s.sub(/\A(?:an?|some|the)\s+/i, ''), source.id)
+    end
+  end
+
+  # ;echarge517 move <orbs|gems|unchecked|all> [from <container>] to <container>
+  # ("gems" are the non-orb gems; "sort ... into" is the older spelling)
+  # Moves gems by what their record says. Without "from" it moves gems on you;
+  # with it, gems in that container (a bag, or an open locker and its bin and
+  # chest). "orbs" includes prepared gems. Records go with the gems: an item keeps
+  # its id in a locker or another character's hands.
+  def self.sort(args)
+    m = args.match(/\A(\S+)(?:\s+from\s+(.+?))?\s+(?:to|into)\s+(.+)\z/i)
+    kind = m && Parse.kind_word(m[1])
+    unless kind
+      return say('Use: ;echarge517 move orbs|gems|unchecked|all [from <container>] to <container>, e.g. ;echarge517 move orbs from locker to satchel', 'warn')
+    end
+    return say('Empty your right hand first: each gem is moved through it.', 'warn') unless right_id.nil?
+
+    items = carried
+    mine = items.map { |i| snap(i) }
+    target = pick(mine, m[3]) || room_container(m[3])
+    # A locker that is not listed as an object is still a valid name to put into.
+    unless target || m[3].strip.casecmp?('locker')
+      return say("No container matches \"#{m[3]}\". Open it and try again.", 'warn')
+    end
+    target_ref = target ? "##{target.id}" : m[3].strip
+    target_name = target ? target.name : m[3].strip
+
+    if m[2]
+      source = pick(mine, m[2]) || room_container(m[2])
+      return say("No container on you or in the room matches \"#{m[2]}\" (open your locker first).", 'warn') unless source
+
+      gems = locker_family(source).flat_map { |s| gems_in(s) }
+    else
+      gems = gems_on_you(items)
+    end
+
+    known = gems_known
+    gems = gems.select do |g|
+      next false if target && g.container_id == target.id
+      kind == 'all' || kind_of(g, known) == kind
+    end
+    label = { 'all' => 'gem', 'orb' => 'orb gem', 'not' => 'non-orb gem', 'unchecked' => 'unchecked gem' }[kind]
+    return say("No #{label}s#{m[2] ? " in #{m[2].strip}" : ' on you'} to move.") if gems.empty?
+
+    moved = 0
+    gems.each do |g|
+      unless to_right_hand(g)
+        say("Could not get #{g.name} (##{g.id}); stopping.", 'warn')
+        break
+      end
+      dothistimeout("put ##{g.id} in #{target_ref}", 5, /\AYou (?:put|place|slip|tuck|drop|add)|\AYou can't|\AThat is closed|\AThere isn't any more room|#{Parse::NOT_FOUND}/)
+      if [right_id, left_id].include?(g.id)
+        say("Could not put #{g.name} into #{target_name} (is it open, or full?); stopping.", 'warn')
+        put_back(g)
+        break
+      end
+      moved += 1
+    end
+    say("Moved #{moved} #{label}(s) into #{target_name}.")
+  end
+
+  # Everything on you (held, worn, or inside those), from one inventory request.
+  def self.carried
+    snapshot = Lich::Common::Inventory.refresh
+    unless snapshot
+      say('The game did not send your inventory. Try again in a moment.', 'warn')
+      exit
+    end
+    snapshot.all.select do |item|
+      top = item
+      depth = 0
+      while top.parent_item && depth < Lich::Common::Inventory::MAX_TREE_DEPTH
+        top = top.parent_item
+        depth += 1
+      end
+      top.held? || top.worn?
+    end
+  end
+
+  def self.snap(item)
+    Snap.new(item.id, item.name.to_s.sub(/\A(?:an?|some|the)\s+/i, ''), item.parent_item&.id)
+  end
+
+  def self.gems_on_you(items = carried)
+    items.select { |item| item.type.to_s.split(',').include?('gem') }.map { |item| snap(item) }
+  end
+
+  def self.potion_on_you(items = carried)
+    found = items.find { |item| item.name.to_s.match?(/grot t'kel potion/i) }
+    found && snap(found)
+  end
+
+  # A name or #id the player typed, among the given snaps.
+  def self.matches(snaps, wanted)
+    if (m = wanted.to_s.strip.match(/\A#?(\d+)\z/))
+      snaps.select { |s| s.id == m[1] }
+    else
+      snaps.select { |s| Parse.name_matches?(s.name, wanted) }
+    end
+  end
+
+  def self.pick(snaps, wanted)
+    matches(snaps, wanted).first
+  end
+
+  def self.charge_target(items, wanted)
+    candidates = matches(items, wanted)
+    return say("Nothing on you matches \"#{wanted}\".", 'warn') if candidates.empty?
+
+    hands = [right_id, left_id]
+    held = candidates.select { |item| hands.include?(item.id) }
+    candidates = held unless held.empty?
+    exact = candidates.select { |item| item.name.casecmp?(wanted) }
+    candidates = exact unless exact.empty?
+    return candidates.first if candidates.one?
+
+    say("More than one item matches \"#{wanted}\". Use #id: #{candidates.map { |item| "#{item.name} (##{item.id})" }.join(', ')}.", 'warn')
+  end
+
+  def self.room_orbs
+    GameObj.loot.to_a.select { |obj| obj.name.to_s.match?(/\bpulsating orb\z/) }
+  end
+
+  # ---- commands ---------------------------------------------------------------
+
+  # A gem's kind for listing and moving: 'orb' (prepared ones too, and a gem
+  # still shifting from Phase, which only an orb gem does), 'not' or 'unchecked'.
+  def self.kind_of(gem, known)
+    status = known.dig(gem.id, 'status')
+    return 'orb' if status == 'prepared' || (status.nil? && gem.name.start_with?('shifting '))
+    return 'unchecked' if status.nil? || status == 'unknown'
+
+    status
+  end
+
+  # ;echarge517 list [orbs|gems|unchecked]
+  def self.list(filter = nil)
+    kind = filter && Parse.kind_word(filter)
+    return say('Use: ;echarge517 list [orbs|gems|unchecked]', 'warn') if filter && kind.nil?
+
+    gems = gems_on_you
+    known = gems_known
+    gems = gems.select { |g| kind == 'all' || kind_of(g, known) == kind } if kind
+    if gems.empty?
+      say(kind ? "You are carrying no #{filter.downcase} gems." : 'You are carrying no gems.')
+      return
+    end
+    order = %w[prepared orb unknown unchecked not]
+    status = ->(g) { known.dig(g.id, 'status') || kind_of(g, known) }
+    gems.sort_by { |g| [order.index(status.(g)) || 9, g.name] }.each do |g|
+      text = g.name.start_with?('shifting ') && !known[g.id] ? 'orb (shifting from Phase)' : describe(known[g.id])
+      respond "  #{Lich::Messaging.xml_encode(g.name)} (##{g.id}): #{Lich::Messaging.xml_encode(text)}"
+    end
+  end
+
+  # The gem in your right hand after a cast at it. Phase turns an orb gem into a
+  # new object with a new item id (logged: #204475777 became #204571483), so the
+  # gem is followed by hand, not by its old id.
+  def self.gem_in_hand(gem, previous, shifting: nil)
+    10.times do
+      break if right_id && right_id != gem.id
+
+      sleep 0.1
+    end
+    current = GameObj.right_hand
+    return unless current&.id && previous && current.noun == previous.noun
+    return unless current.name.sub(/\Ashifting /, '') == previous.name.sub(/\Ashifting /, '')
+    return if !shifting.nil? && current.name.start_with?('shifting ') != shifting
+
+    Snap.new(current.id, gem.name, gem.container_id)
+  end
+
+  # Puts a scanned gem away: orb gems into the sort bag when one was given.
+  def self.stow_gem(gem, orb, sort_bag)
+    put_back(orb && sort_bag ? Snap.new(gem.id, gem.name, sort_bag.id) : gem)
+  end
+
+  def self.scan(args)
+    options = args.match(/\A(?:(all)(?:\s+|\z))?(?:into\s+(.+))?\z/i)
+    return say('Use: ;echarge517 scan [all] [into <container>]', 'warn') unless options
+
+    all, bag_name = options.captures
+    if Spell[704].known? ? !right_id.nil? : !hands_empty?
+      say(Spell[704].known? ? 'Empty your right hand first: each gem is held there while it is phased.' : 'Empty both hands first: the gem is held in your right hand and a Phase scroll in your left.', 'warn')
+      return
+    end
+    items = carried
+    sort_bag = nil
+    if bag_name
+      sort_bag = pick(items.map { |i| snap(i) }, bag_name)
+      return say("No container on you matches \"#{bag_name}\".", 'warn') unless sort_bag
+    end
+    known = gems_known
+    gems = gems_on_you(items).reject do |gem|
+      status = known.dig(gem.id, 'status')
+      # A cut-off pour may have prepared it; Phase would clear that flag.
+      status == 'prepared' || known.dig(gem.id, 'pour') || (!all && status && status != 'unknown')
+    end
+    gems.reject! { |g| sort_bag && g.container_id == sort_bag.id && known.dig(g.id, 'status') == 'orb' }
+    if gems.empty?
+      say('No unchecked gems on you. Use ;echarge517 scan all to check them again.')
+      return
+    end
+    scroll = nil
+    unless Spell[704].known?
+      scroll = phase_scroll(items)
+      return say('You need Phase (704): carry a scroll that holds it, or a bard can purify-test your gems.', 'warn') unless scroll
+
+      say("Invoking Phase from #{scroll.name}.")
+    end
+    say("Phasing #{gems.size} gem(s)#{sort_bag ? "; orb gems go into #{sort_bag.name}" : ''}.")
+    tally = Hash.new(0)
+    held_gem = nil
+    gems.each do |gem|
+      unless right_id.nil?
+        say('Your right hand is not empty; stopping so nothing is dropped or mixed up.', 'warn')
+        break
+      end
+      held_gem = gem
+      unless to_right_hand(gem)
+        say("Could not get #{gem.name} (##{gem.id}) into your right hand; stopping.", 'warn')
+        break
+      end
+
+      # Ready Phase and cast it; an armor hindrance loses the spell, so ready it again.
+      lines = nil
+      readied = false
+      previous = nil
+      Parse::HINDER_TRIES.times do
+        readied = false
+        3.times do
+          break if (readied = ready_phase(scroll))
+          break if Spell[704].known?
+
+          put_back(scroll) if scroll
+          scroll = phase_scroll(carried)
+          break unless scroll
+        end
+        break unless readied
+
+        previous = GameObj.right_hand
+        break unless previous&.id == gem.id
+
+        lines = capture("cast at ##{gem.id}", Parse::CAST_START, use_fput: false)
+        break unless Parse.hindered?(lines)
+
+        say('Your armor hindered the spell; casting again.')
+      end
+      unless readied
+        say('Could not ready Phase (no scroll left that holds it, or no answer); stopping.', 'warn')
+        break
+      end
+      result = Parse.phase_result(lines)
+      tally[result] += 1
+      case result
+      when :orb
+        original = gem.id
+        shifted = gem_in_hand(gem, previous, shifting: true)
+        unconfirmed('the shifting gem in your right hand') unless shifted
+
+        held_gem = gem = shifted
+        # A second Phase ends the shifting and restores the original id; cheap only
+        # when you know the spell, so scroll users wait it out instead.
+        if Spell[704].known?
+          previous = GameObj.right_hand
+          again_lines = cast_at(704, "##{gem.id}")
+          again = Parse.phase_result(again_lines)
+          checked = gem_in_hand(gem, previous, shifting: again == :unshifted ? false : nil)
+          unconfirmed('the gem in your right hand after the second Phase') unless checked
+
+          held_gem = gem = checked
+          say("The second Phase did not end the shifting (#{again}).", 'warn') unless again == :unshifted
+        end
+        remember(original, gem.name, 'orb', how: 'Phase')
+        say("#{gem.name} is an orb gem.")
+      when :unshifted
+        # It was still shifting from an earlier Phase, so it is an orb gem.
+        checked = gem_in_hand(gem, previous, shifting: false)
+        unconfirmed('the stabilized gem in your right hand') unless checked
+
+        held_gem = gem = checked
+        remember(gem.id, gem.name, 'orb', how: 'Phase')
+        say("#{gem.name} is an orb gem (its shifting has ended).")
+      when :not
+        remember(gem.id, gem.name, 'not', how: 'Phase')
+        say("#{gem.name} is not an orb gem.")
+      when :missing
+        say("#{gem.name} was moved before it could be phased.", 'warn')
+      when :no_reply
+        say("Phase on #{gem.name} was unconfirmed. Check your hand before scanning again.", 'warn')
+        break
+      else
+        remember(gem.id, gem.name, 'unknown', how: 'Phase')
+        halt("Phase on #{gem.name}", lines)
+      end
+      break unless stow_gem(gem, %i[orb unshifted].include?(result), sort_bag)
+
+      held_gem = nil
+    end
+    say("Done: #{tally[:orb] + tally[:unshifted]} orb, #{tally[:not]} not#{tally[:no_reply].positive? ? ", #{tally[:no_reply]} unanswered" : ''}.")
+    list
+  ensure
+    put_back(held_gem) if held_gem
+    put_back(scroll) if scroll
+  end
+
+  # ;echarge517 mark <gem or container> orb|not [how]
+  # A container marks every gem inside it: the way to take in gems another
+  # player identified ("these are all orbs") and handed over in a pouch.
+  def self.mark(args)
+    m = args.match(/\A(.+?)\s+(orbs?|normal|not|prepared)(?:\s+(.+))?\z/i)
+    return say('Use: ;echarge517 mark <gem or container> orb|normal [how, e.g. bard song]', 'warn') unless m
+
+    status = m[2].casecmp?('prepared') ? 'prepared' : Parse.kind_word(m[2])
+    how = m[3] || 'marked by hand'
+    items = carried
+    targets = gem_targets(m[1], items)
+    return if targets.nil?
+
+    targets.each { |g| remember(g.id, g.name, status, how: how) }
+    on_you = gems_on_you(items).map(&:id)
+    names = targets.map { |g| g.name.to_s.downcase }
+    records = gems_known
+    stale = records.select { |id, r| r['pour'] && names.include?(r['name'].to_s.downcase) && !on_you.include?(id) }
+    unless stale.empty?
+      GameSettings['gems'] = records.reject { |id, _| stale.key?(id) }
+      say("Cleared #{stale.size} cut-off pour record#{stale.size == 1 ? '' : 's'} for gems no longer on you.")
+    end
+    say("Marked #{{ 'orb' => 'orb', 'prepared' => 'prepared' }.fetch(status, 'normal')}: #{targets.map { |g| "#{g.name} (##{g.id})" }.join(', ')}")
+  end
+
+  # The gems a name means: one gem, or every gem in the container it names.
+  # nil (after saying why) when it matches neither.
+  def self.gem_targets(name, items = carried)
+    gems = gems_on_you(items)
+    one = pick(gems, name)
+    return [one] if one
+
+    bag = pick(items.map { |i| snap(i) }, name)
+    unless bag
+      say("No gem or container on you matches \"#{name}\".", 'warn')
+      return nil
+    end
+    inside = gems.select { |g| g.container_id == bag.id }
+    if inside.empty?
+      say("#{bag.name} holds no gems (open it if it is closed).", 'warn')
+      return nil
+    end
+    inside
+  end
+
+  # ;echarge517 unmark [gem|container]
+  # Forgets what is known about a gem, every gem in a container, or (with no
+  # name) the gem in your hand, so it shows as unchecked and can be scanned again.
+  def self.unmark(name)
+    if name.to_s.strip.empty?
+      held = [GameObj.right_hand, GameObj.left_hand].compact.select { |o| o.id && o.type.to_s.split(',').include?('gem') }
+      return say('You are not holding a gem. Use ;echarge517 unmark <gem or container>.', 'warn') if held.empty?
+
+      targets = held.map { |o| Snap.new(o.id, o.name.to_s.sub(/\A(?:an?|some|the)\s+/i, ''), nil) }
+    else
+      targets = gem_targets(name)
+      return if targets.nil?
+    end
+    known = gems_known
+    forgotten = targets.select { |g| known.key?(g.id) }
+    return say("Nothing was recorded for #{targets.map(&:name).uniq.join(', ')}.") if forgotten.empty?
+
+    forgotten.each { |g| remember(g.id, nil, nil) }
+    say("Unmarked: #{forgotten.map { |g| "#{g.name} (##{g.id})" }.join(', ')}")
+  end
+
+  # Pours grot t'kel on one orb gem. Returns the gem's snap when it is prepared.
+  def self.prep(wanted = nil, use_prepared: false)
+    items = carried
+    known = gems_known
+    gems = gems_on_you(items)
+    gem = if wanted.to_s.strip.empty?
+            (use_prepared && gems.find { |g| known.dig(g.id, 'status') == 'prepared' }) ||
+              gems.find { |g| known.dig(g.id, 'status') == 'orb' && !known.dig(g.id, 'pour') }
+          else
+            pick(gems, wanted)
+          end
+    return say(wanted.to_s.strip.empty? ? 'No unprepared orb gem on you. Run ;echarge517 scan, or mark one.' : "No gem on you matches \"#{wanted}\".", 'warn') unless gem
+
+    if known.dig(gem.id, 'status') == 'prepared'
+      return gem if use_prepared
+
+      return say("#{gem.name} is already prepared.")
+    end
+    return say("#{gem.name} is still shifting; try again when it has stabilized.", 'warn') if gem.name.start_with?('shifting ')
+
+    cut = cut_off_pour(gem, gems, known)
+    return say(cut, 'warn') if cut
+
+    potion = potion_on_you(items)
+    unless potion
+      @orb_problem = :no_potion
+      return say("You need a grot t'kel potion. Guild shops sell only grot t'kel shards; the potion is made with General Alchemy or bought from players.", 'warn')
+    end
+    return say('Empty both hands first: the gem and the potion are both held.', 'warn') unless hands_empty?
+    handling = true
+    return say("Could not get #{gem.name}.", 'warn') unless to_right_hand(gem)
+    return say("Could not get #{potion.name}.", 'warn') unless to_left_hand(potion)
+    previous = GameObj.right_hand
+    return say('The gem or potion moved before the pour. Stopped.', 'warn') unless previous&.id == gem.id && left_id == potion.id
+
+    poured = gem
+    lines = capture("pour ##{potion.id} on ##{gem.id}", Parse::POUR_START, use_fput: false)
+    result = Parse.pour_result(lines)
+    case result
+    when :ok
+      # The pour gives the gem a new item id ("get #old" then says "Get what?"), so
+      # follow it by hand and move its record to the new id.
+      old_id = gem.id
+      checked = gem_in_hand(gem, previous)
+      unconfirmed('the prepared gem in your right hand') unless checked
+
+      gem = checked
+      if gem.id.to_s != old_id.to_s
+        records = gems_known
+        records[gem.id.to_s] = records.delete(old_id.to_s) || {}
+        GameSettings['gems'] = records
+      end
+      remember(gem.id, gem.name, 'prepared')
+      settled = true
+      # 'how' stays as whatever identified it; the pour itself also proves it.
+      say("#{gem.name} is prepared.")
+      prepared = true
+      gem
+    when :not_orb
+      remember(gem.id, gem.name, 'not', how: 'potion evaporated')
+      settled = true
+      say("The potion evaporated: #{gem.name} is not an orb gem.", 'warn')
+      nil
+    when :no_reply
+      say('No answer from the game to the pour. Check the gem: ;echarge517 list shows it as cut off until you mark it.', 'warn')
+      nil
+    else
+      halt('pouring the potion', lines)
+    end
+  ensure
+    note_cut_off_pour(poured, previous) if poured && !settled
+    if handling
+      put_back(potion)
+      put_back(gem) unless prepared
+    end
+  end
+
+  # Turns a prepared gem into a pulsating orb on the ground. Returns the orb.
+  def self.make_orb
+    say('Making a pulsating orb.')
+    @orb_problem = nil
+    gem = prep(use_prepared: true)
+    return nil unless gem
+    return say("Could not get #{gem.name}.", 'warn') unless to_right_hand(gem)
+
+    existing_ids = room_orbs.map(&:id)
+    lines = cast_at(517, "##{gem.id}")
+    halt('casting 517 at the gem', lines) unless Array(lines).any? { |line| line.match?(Parse::MADE_ORB) }
+
+    remember(gem.id, nil, nil)
+    orb = nil
+    10.times do
+      new_orbs = room_orbs.reject { |candidate| existing_ids.include?(candidate.id) }
+      break if new_orbs.size > 1
+
+      orb = new_orbs.first
+      break if orb
+
+      sleep 0.3
+    end
+    unconfirmed('the new pulsating orb in the room') unless orb
+    orb
+  ensure
+    put_back(gem) if gem
+  end
+
+  # Casts 517 at the orb until it hums or its status cannot be confirmed.
+  def self.ready_orb(orb)
+    20.times do
+      lines = cast_at(517, "##{orb.id}")
+      case Parse.orb_result(lines)
+      when :ready then return :ready
+      when :gone then return :orb_lost
+      when :grew, :slipped then next
+      when :no_reply then return :orb_unconfirmed
+      else halt('casting 517 at the orb', lines)
+      end
+    end
+    :orb_unconfirmed
+  end
+
+  # @return [Array(Integer, Integer, Boolean)] charges, session maximum, merchant-only
+  def self.detect(snap)
+    lines = cast_at(405, "##{snap.id}")
+    remember_item(snap.id, Parse.item_info(lines), '405', best_name(snap.id, snap.name, in_hand_name(snap.id))) if lines
+    Parse.charges(lines) + [Parse.merchant_only?(lines)]
+  end
+
+  # Charges one item. Returns [outcome, charges before, charges after, orb or nil].
+  def self.charge_item(snap, orb, max)
+    return [:not_in_hand, nil, nil, orb] unless to_right_hand(snap)
+
+    before, session_max, merchant = detect(snap)
+    return [:merchant, before, before, orb] if merchant
+    return [:unverified, before, before, orb] unless before && session_max
+
+    current = before
+    limit = [max, session_max].compact.min
+    stalls = 0
+    last_added = nil
+    full_mana_short = false
+    needs_cast = false
+    rearmed_after_refusal = false
+    loop do
+      return [:at_limit, before, current, orb] if current >= limit
+      # A rub can add 22 at once (the bracelet went 64 -> 81 past its 67), so don't
+      # start one that the last rub's size says would carry it past the target.
+      return [:near_limit, before, current, orb] if last_added && current + last_added > limit
+
+      unless orb
+        candidates = room_orbs
+        return [:multiple_orbs, before, current, nil] if candidates.size > 1
+
+        orb = candidates.first
+        unless orb
+          return [:not_stowed, before, current, nil] unless put_back(snap) # making an orb needs both hands
+
+          orb = make_orb
+          return [@orb_problem || :no_orb_gems, before, current, nil] unless orb
+          return [:not_in_hand, before, current, orb] unless to_right_hand(snap)
+        end
+        needs_cast = true
+      end
+      waitrt?
+      waitcastrt?
+      return [:not_in_hand, before, current, orb] unless right_id == snap.id
+      return [:orb_lost, before, current, nil] unless room_orbs.any? { |candidate| candidate.id == orb.id }
+
+      stray = clear
+      if needs_cast || Parse.shrank?(stray)
+        result = ready_orb(orb)
+        return [result, before, current, nil] unless result == :ready
+
+        needs_cast = false
+        next
+      end
+
+      lines = capture("rub ##{orb.id}", /\AYou gesture over the pulsating orb|\AYou rub|\AYou do not have enough mana|\AYou are unable|\AThe orb isn't|\AIt flares|#{Parse::NOT_FOUND}/, use_fput: false)
+      status, added = Parse.rub_result(lines)
+      case status
+      when :added
+        full_mana_short = false
+        rearmed_after_refusal = false
+        now = added ? current + added : detect(snap).first
+        return [:rub_unconfirmed, before, current, orb] unless now
+
+        if now <= current
+          stalls += 1
+          return [:no_gain, before, now, orb] if stalls >= 3
+        else
+          stalls = 0
+          last_added = now - current
+        end
+        current = now
+        return [:past_limit, before, current, orb] if current > limit
+      when :full then return [:full, before, current, orb]
+      when :greened then return [:greened, before, current, orb]
+      when :not_ready
+        return [:orb_unconfirmed, before, current, nil] if rearmed_after_refusal
+
+        rearmed_after_refusal = true
+        needs_cast = true
+      when :flows
+        # A bracelet, 2026-12-11: at 81 of a 67 ceiling the rub said "You are
+        # unable to properly channel the flows." and the very next rub greened it.
+        # Treat it as the item's warning and stop.
+        return [:flows, before, current, orb]
+      when :no_mana
+        return [:mana, before, current, orb] if full_mana_short
+
+        full_mana_short = true
+        say('Waiting for full mana.')
+        return [:mana_timeout, before, current, orb] unless wait_for_mana { checkmana >= maxmana }
+      when :no_orb then return [:orb_lost, before, current, nil]
+      when :no_reply then return [:rub_unconfirmed, before, current, orb]
+      else halt('rubbing the orb', lines)
+      end
+      return [:orb_lost, before, current, nil] if Parse.gone?(lines)
+
+      needs_cast ||= Parse.shrank?(lines)
+    end
+  end
+
+  OUTCOMES = {
+    full: 'this orb could add no more charges',
+    at_limit: 'reached the charge limit',
+    near_limit: 'stopped because another rub the size of the last would pass the charge limit',
+    past_limit: 'stopped after a rub added more charges than the target allowed',
+    greened: 'GREENED: it can no longer be recharged',
+    flows: 'stopped at "unable to properly channel the flows"',
+    mana: 'needs more mana per charge than you have',
+    mana_timeout: 'timed out waiting for full mana',
+    no_orb_gems: 'out of orb gems',
+    no_potion: "no grot t'kel potion on you to prepare an orb gem",
+    merchant: '405 gave a merchant recharge option and no wizard estimate (skipped)',
+    unverified: '405 could not verify the charge count and wizard charging estimate (skipped)',
+    no_gain: 'stopped after the orb gave up essence without adding charges',
+    rub_unconfirmed: 'stopped after an unconfirmed rub reply',
+    orb_unconfirmed: 'the orb could not be confirmed ready',
+    orb_lost: 'the orb is gone',
+    multiple_orbs: 'more than one pulsating orb in the room',
+    not_stowed: 'could not put the item away to make an orb',
+    not_in_hand: 'could not get it into your right hand'
+  }.freeze
+
+  # The map tags wizard guild workshops as "wizard workshop". The generic
+  # "workshop" tag also covers public workshops and some Sorcerer Guild rooms.
+  WORKSHOP_TAGS = ['wizard workshop', 'workshop'].freeze
+
+  # SENSE tells a wizard or sorcerer whether the room is a magical workshop:
+  #   You study your surroundings and use your keen knowledge of the arcane.  It quickly
+  #   becomes evident that this room is a magical workshop.          (gswiki)
+  #   ... It quickly becomes evident that this room is not a magical workshop.  (in-game logs)
+  # @return [Boolean, nil] nil when the reply said neither
+  def self.workshop_here?
+    lines = capture('sense', /\AYou study your surroundings|magical workshop/)
+    text = Array(lines).join(' ')
+    # Logged: "this area is not a magical workshop", "this room is a strong magical workshop".
+    return false if text.match?(/\bis not an? (?:\w+ )?magical workshop/)
+    return true if text.match?(/\bis an? (?:\w+ )?magical workshop/)
+
+    nil
+  end
+
+  # Walks to the nearest magical workshop unless this room is one. The orb is made
+  # on the floor and cannot be carried, so this happens before any orb is made.
+  def self.go_to_workshop
+    return true if workshop_here?
+
+    ids = Room.list.filter_map do |room|
+      tags = Array(room&.tags)
+      next if (tags & WORKSHOP_TAGS).empty? || tags.include?('sorcerer guild workshop')
+      # Older maps give Sorcerer Guild rooms only the generic workshop tag.
+      next if Array(room.title).any? { |title| title.to_s.start_with?('[Sorcerer Guild,') }
+
+      room.id
+    end
+    nearest = Room.current&.find_nearest(ids)
+    unless nearest
+      say('No magical workshop is reachable on the map. Use --here to charge in this room.', 'warn')
+      return false
+    end
+    say("Going to the nearest magical workshop (room #{nearest}) for its charging bonus; add --here to charge where you are.")
+    Script.run('go2', nearest.to_s)
+    return true if workshop_here?
+
+    say('SENSE could not confirm a magical workshop. Use --here to charge in this room.', 'warn')
+    false
+  end
+
+  # ;echarge517 charge <item> [number][, <item> [number]...] [--here]
+  def self.charge(args)
+    here = args.match?(/(?:\A|\s)--here\b/i)
+    specs = Parse.item_specs(args.gsub(/(?:\A|\s)--here\b/i, ' ').strip)
+    return say('Use: ;echarge517 charge <item> [number], e.g. ;echarge517 charge statue 20, quartz orb', 'warn') if specs.empty?
+    return say('You need Elemental Detection (405) to verify an item before charging it.', 'warn') unless Spell[405].known?
+    items = carried.map { |item| snap(item) }
+    targets = specs.filter_map do |name, max|
+      found = charge_target(items, name)
+      found && [found, max]
+    end
+    return if targets.empty?
+
+    # An item to charge that is already in hand is stowed (making an orb needs both
+    # hands) and fetched again when its turn comes; anything else held is in the way.
+    held = [right_id, left_id].compact
+    target_ids = targets.map { |snap, _| snap.id }
+    unless (held - target_ids).empty?
+      return say('Empty both hands first: the item is held to rub the orb, and making an orb needs both hands.', 'warn')
+    end
+    held.each { |id| put_back(Snap.new(id, nil, nil)) }
+    10.times { hands_empty? ? break : sleep(0.1) }
+    return say('Could not stow what you are holding; empty your hands and try again.', 'warn') unless hands_empty?
+
+    return unless here || go_to_workshop
+    orb = nil
+    results = []
+    targets.each do |snap, max|
+      say("Charging #{snap.name}#{max ? " toward #{max} charges" : ''}.")
+      begin
+        outcome, before, after, orb = charge_item(snap, orb, max)
+        verify = before && (before != after || %i[rub_unconfirmed greened full flows].include?(outcome))
+        if verify && right_id == snap.id
+          checked = detect(snap).first
+          say("Elemental Detection shows #{checked} charges; counted #{after}.", 'warn') if checked && checked != after
+          say('Could not verify the final charge count.', 'warn') unless checked
+          after = checked
+        end
+        results << [snap, outcome, before, after]
+      ensure
+        restored = put_back(snap)
+      end
+      break unless restored
+      break if %i[no_orb_gems no_potion rub_unconfirmed orb_unconfirmed not_stowed not_in_hand multiple_orbs].include?(outcome)
+    end
+    Lich::Messaging.msg('bold', 'Charge Item results') # msg sends the markup raw; respond would show the tags
+    results.each do |snap, outcome, before, after|
+      counts = before || after ? " #{before || '?'} -> #{after || '?'} charges" : ''
+      respond "  #{Lich::Messaging.xml_encode(snap.name)}:#{counts}, #{OUTCOMES[outcome] || outcome}"
+    end
+  end
+
+  # ---- Magic items -------------------------------------------------------
+  # A sorted LOOK IN groups a container's items; the game files anything with a
+  # spell, or that could hold one, under "Magic Items" (a travel pack):
+  #   <pushBold/>Magic Items [12]:<popBold/> a <a exist="4532147" noun="orb">topaz-inset silver orb</a>,
+  #   a <a exist="4532145" noun="statue">small statue</a> (4), ...
+  # A stack ("(4)") links only one of its items, so every item in the container
+  # with a listed name counts.
+  MAGIC_LINE = /Magic Items \[\d+\]:/
+
+  # Common treasure items whose spell is known (gswiki Category:Magic Items and
+  # each item's page); a scan records them without casting at them.
+  KNOWN_ITEMS = [
+    [/\Awhite crystal\z/, 'Strength (509)', false],
+    [/\Ablack crystal\z/, 'Floating Disk (511)', false],
+    [/\Ablue crystal\z/, 'Spirit Strike (117)', true],
+    [/\Ayellow crystal\z/, 'Comprehend Languages (1315)', false],
+    [/\Asmall statue\z/, 'Spirit Guard (1712)', true],
+    [/\Acrystalline prism\z/, 'Arcane Barrier (1720)', true],
+    [/\Acracked clay disc\z/, 'Quake (1714)', true],
+    [/\Aheavy moonstone cube\z/, 'Martial Prowess (1705)', true],
+    [/\Asolid moonstone cube\z/, 'Martial Prowess (1705)', false],
+    [/\Aheavy quartz orb\z/, 'Mystic Focus', true],
+    [/\Agranite triangle\z/, 'Flaming Aura (1706)', true],
+    [/\Abronze square\z/, "V'tull's Fury (1718)", false],
+    [/\Aruby amulet\z/, 'Wall of Force (140)', true],
+    [/\Acrystal amulet\z/, 'sends your location by THINK LOCATION', nil],
+    [/\Agold-framed clear crystal lens\z/, "Fash'lo'nae's Gift (1750)", false],
+    [/\Adeathstone granules\z/, 'Death Cloud (1713)', true],
+    [/\Apowdered iron filings\z/, 'Stun Cloud (1704)', true],
+    [/\A(?:handful of )?fine firestone dust\z/, 'Firestorm (1715)', true],
+    [/\Asmall glowing vial\z/, 'Bravery', nil],
+    [/\Asmall totem head\z/, "Niima's Mercy", nil],
+    [/\Awhite flask\z/, 'Preservation (305)', nil],
+    [/verlok feather\z/, 'Light (205)', nil],
+    [/\A(?:red )?nettle berry\z/, 'cures poison when eaten', nil],
+    [/\Agreen-banded cabochon bloodstone\z/, 'healing stone (WAVE at a patient)', nil],
+    [/gold ring\z/, 'travel between realms', nil]
+  ].freeze
+
+  KIND_LABELS = {
+    'empowerable' => 'Empowerable', 'rechargeable' => 'Rechargeable', 'merchant' => 'Merchant',
+    'blank' => 'Blank', 'standard' => 'Standard', 'known' => 'Treasure', 'self' => 'Recharges itself',
+    'unreadable' => '405 could not read it', 'unknown' => 'Reply not understood', 'unchecked' => 'Not checked yet'
+  }.freeze
+
+  def self.items_known
+    stored = GameSettings['items']
+    stored.is_a?(Hash) ? stored.dup : {}
+  end
+
+  # The item's description as the room shows it, without the article.
+  def self.plain(text)
+    text.to_s.sub(/\A(?:an?|some|the)\s+/i, '').strip
+  end
+
+  # The full description of an item in your right hand ("delicate helix-woven
+  # electrum circlet sprouting intricate branches ...").
+  def self.in_hand_name(id)
+    hand = GameObj.right_hand
+    hand && hand.id == id ? plain(hand.full_name) : nil
+  end
+
+  # The longest description known for an item: a hand shows "electrum circlet",
+  # a container listing "delicate helix-woven electrum circlet sprouting ...".
+  def self.best_name(id, *names)
+    obj = (GameObj[id] rescue nil)
+    (names + [obj&.full_name]).compact.map { |n| plain(n) }.reject(&:empty?).max_by(&:length)
+  end
+
+  # Saves what a check found. A fresh 405 or RECALL replaces the old reading;
+  # name, noun and where it was are kept unless given again.
+  def self.remember_item(id, info, how, name = nil, extra = {})
+    items = items_known
+    old = items[id.to_s] || {}
+    kept = old.slice('name', 'noun', 'where')
+    kept['name'] = name if name && !name.empty? && name.length >= kept['name'].to_s.length
+    record = kept.merge(extra.compact).merge(info || {})
+    record['how'] = how
+    record['by'] = Char.name
+    record['at'] = Time.now.to_i
+    items[id.to_s] = record
+    GameSettings['items'] = items
+    record
+  end
+
+  def self.known_treasure(name)
+    KNOWN_ITEMS.find { |rx, _, _| plain(name).downcase.match?(rx) }
+  end
+
+  # The names a container lists under Magic Items (name => full description), {} when it lists none, or nil
+  # when the reply was not a sorted view (then the script falls back to the
+  # items Lich itself types as magic).
+  def self.magic_names_in(container)
+    waitrt?
+    reply = Lich::Util.capture_command("look in ##{container.id}",
+                                       /In the |In .*? you see|There is nothing|is closed|#{Parse::NOT_FOUND}/,
+                                       usexml: true, timeout: 8, quiet: true)
+    return nil unless reply.complete?
+
+    lines = reply.lines
+    return nil unless lines.any? { |l| l.match?(%r{<pushBold/>[A-Z][\w ]* \[\d+\]:}) }
+
+    magic = lines.find { |l| l.match?(MAGIC_LINE) }
+    return {} unless magic
+
+    # name => full description: the link text plus any words after it, up to the
+    # next comma or a stack count ("... circlet</a> sprouting intricate branches ...,").
+    magic.scan(%r{<a exist="\d+" noun="[^"]*">([^<]+)</a>([^,<]*)}).to_h do |link, after|
+      [link.strip.downcase, "#{link.strip}#{after.sub(/\s*\(\d+\)\s*\z/, '').rstrip}"]
+    end
+  end
+
+  # Checks one item in hand with 405, or with RECALL when 405 is unknown.
+  def self.identify(snap)
+    if Spell[405].known?
+      lines = cast_at(405, "##{snap.id}")
+      return [lines, '405']
+    end
+    lines = capture("recall ##{snap.id}", Parse::RECALL_START)
+    [lines, 'recall']
+  end
+
+  # Gets the item, checks it, saves the result and puts it back.
+  def self.check_item(snap, where = nil)
+    held = [right_id, left_id].include?(snap.id)
+    # A worn item would come back stowed, not worn: it has to be held or in a container.
+    return say("Hold #{snap.name} or put it in a container to check it.", 'warn') unless held || snap.container_id
+    return say("Could not get #{snap.name}.", 'warn') unless to_right_hand(snap)
+
+    name = best_name(snap.id, snap.name, in_hand_name(snap.id))
+    lines, how = identify(snap)
+    info = Parse.item_info(lines)
+    if info.nil?
+      say("#{name}: no reply to #{how == 'recall' ? 'RECALL' : '405'}.", 'warn')
+    elsif info.empty?
+      # Saved anyway, with the reply, so the next scan does not take it out and cast at it again.
+      remember_item(snap.id, { 'kind' => 'unknown', 'reply' => Array(lines).join(' ')[0, 500] }, how, name, 'where' => where)
+      say(how == 'recall' ? "#{name}: RECALL told nothing (it needs a bard-unlocked loresong)." : "#{name}: a 405 reply this script does not know; saved as is.", 'warn')
+    else
+      remember_item(snap.id, info, how, name, 'where' => where)
+      say("#{name}: #{describe_item(info)}")
+    end
+    put_back(snap) unless held
+  end
+
+  def self.describe_item(record)
+    parts = []
+    parts << (record['spell'] ? "#{record['spell']}#{record['charges'] ? " (#{record['charges']} charges)" : ''}" : 'no spell')
+    parts << KIND_LABELS.fetch(record['kind'], 'type unknown')
+    parts << 'merchant can recharge' if record['merchant'] && record['kind'] != 'merchant'
+    parts << "you can push it to #{record['ceiling']}" if record['ceiling']
+    parts << "holds #{record['capacity']} more" if record['capacity']
+    parts << "recharges one every #{record['recharge_minutes']} minutes" if record['recharge_minutes']
+    parts << 'enhancive' if record['enhancive']
+    parts.join(', ')
+  end
+
+  # ;echarge517 items scan [all]: every magic item in the containers you carry.
+  # cast: false only looks: it lists new items as not checked and casts at nothing
+  # (the window does this as it opens).
+  def self.items_scan(all = false, cast: true)
+    items = carried
+    unless !cast || right_id.nil?
+      return say('Empty your right hand first: each item is held there while it is checked.', 'warn')
+    end
+    unless !cast || Spell[405].known?
+      say('You do not know Elemental Detection (405); items will be checked with RECALL, which only works on bard-unlocked items.', 'warn')
+    end
+
+    records = items_known
+    recover_test_ids = XMLData.game == 'GST'
+    present = items.map(&:id) if recover_test_ids
+    found = []
+    items.select(&:container?).reject(&:closed?).each do |bag|
+      kids = items.select { |i| i.parent_item&.id == bag.id }
+      next if kids.empty?
+
+      names = magic_names_in(bag)
+      magic = if names
+                kids.select do |i|
+                  long = plain(i.long || i.name).downcase
+                  names.keys.any? { |n| plain(i.name).downcase == n || long == n || long.start_with?("#{n} ") }
+                end
+              else
+                kids.select { |i| i.type.to_s.split(',').include?('magic') }
+              end
+      magic.each do |i|
+        full = names && names.find { |n, _| plain(i.name).downcase == n || plain(i.long || i.name).downcase.start_with?(n) }&.last
+        found << [i, plain(bag.long || bag.name), full]
+      end
+    end
+    say("Found #{found.size} magic item#{found.size == 1 ? '' : 's'} in your containers.")
+
+    checked = 0
+    found.each do |item, where, full|
+      id = item.id.to_s
+      name = best_name(id, full, item.long, item.name)
+      # On Test, recover a unique name when its old id is no longer carried.
+      # In permanent instances a missing id can be in a locker or on another character.
+      if recover_test_ids && !records.key?(id)
+        old_id, = records.find { |rid, r| !present.include?(rid) && r['name'] == name && records.count { |_, o| o['name'] == name } == 1 }
+        if old_id
+          records[id] = records.delete(old_id)
+          GameSettings['items'] = records
+        end
+      end
+      # Keep the record's description and place current without casting.
+      if records[id] && (records[id]['where'] != where || name.length > records[id]['name'].to_s.length)
+        records[id] = records[id].merge('where' => where, 'name' => [name, records[id]['name'].to_s].max_by(&:length))
+        GameSettings['items'] = records
+      end
+      known = known_treasure(name) || known_treasure(plain(item.name))
+      if known && !all
+        unless records[id]&.key?('how')
+          remember_item(id, { 'spell' => known[1], 'kind' => 'known', 'treasure_recharge' => known[2] }, 'wiki', name,
+                        'noun' => item.noun, 'where' => where)
+        end
+        next
+      end
+      next if records[id]&.dig('how').to_s.match?(/405|recall/) && !all
+
+      unless cast
+        remember_item(id, { 'kind' => 'unchecked' }, nil, name, 'noun' => item.noun, 'where' => where) unless records[id]
+        records = items_known
+        next
+      end
+      check_item(Snap.new(id, name, item.parent_item&.id), where)
+      checked += 1
+      records = items_known
+    end
+    if cast
+      say("Checked #{checked} item#{checked == 1 ? '' : 's'}. ;echarge517 items lists them, ;echarge517 items window shows them in a window.")
+    else
+      fresh = items_known.count { |_, r| r['kind'] == 'unchecked' }
+      say("#{fresh} item#{fresh == 1 ? '' : 's'} not checked yet: Find new magic items checks them with 405.") if fresh.positive?
+    end
+  end
+
+  # The letter after the charges: E empowerable, R rechargeable, M merchant only,
+  # S standard, B blank, T known treasure item.
+  KIND_CODES = {
+    'empowerable' => 'E', 'rechargeable' => 'R', 'merchant' => 'M', 'standard' => 'S', 'blank' => 'B', 'known' => 'T',
+    'self' => 'A', 'unreadable' => 'U', 'unknown' => '?', 'unchecked' => 'not checked'
+  }.freeze
+
+  # "6/48 (E 130)": charges now / the most you can push it to, then the type and,
+  # for an empowerable item, the charges it still has room for.
+  def self.charge_cell(r)
+    return "not checked" if r["kind"] == "unchecked"
+
+    count = r['charges'] ? r['charges'].to_s : (r['kind'] == 'blank' ? '0' : '?')
+    count += "/#{r['ceiling']}" if r['ceiling']
+    code = KIND_CODES[r['kind']]
+    code = "#{code} #{r['capacity']}" if code == 'E' && r['capacity']
+    code = "A #{r['recharge_minutes']}m" if code == 'A' && r['recharge_minutes']
+    code ? "#{count} (#{code})" : count
+  end
+
+  # Notes, the checker and the time stay in the record (;echarge517 items shows
+  # them); the window keeps to item, spell, charges and where.
+  def self.item_rows
+    items_known.sort_by { |_, r| [r['kind'] == 'known' ? 1 : 0, r['name'].to_s] }.map do |id, r|
+      { key: "i#{id}",
+        cells: { 'item' => r['name'].to_s, 'spell' => r['spell'].to_s, 'charges' => charge_cell(r), 'where' => r['where'].to_s },
+        sort_cells: { 'charges' => format('%06d', r['charges'].to_i) } }
+    end
+  end
+
+  ITEM_COLUMNS = [
+    { key: 'item', label: 'Item', sortable: true, resizable: true, width: 200 },
+    { key: 'spell', label: 'Spell', sortable: true, resizable: true, width: 200 },
+    { key: 'charges', label: 'Charges', sortable: true, resizable: true, align: :end, width: 100,
+      tooltip: 'now/max you can push it to. E = mage empowerable (with the charges it still has room for), ' \
+               'R = mage rechargeable, M = merchant only, S = standard (not rechargeable), B = blank (imbeddable), ' \
+               'T = known treasure item, A = recharges itself (minutes per charge), U = 405 could not read it' },
+    { key: 'where', label: 'Where', sortable: true, resizable: true, width: 200 }
+  ].freeze
+
+  def self.items_list
+    rows = items_known
+    return say('No magic items on record yet. Run ;echarge517 items scan.') if rows.empty?
+
+    Lich::Messaging.msg('bold', 'Magic items on record')
+    rows.sort_by { |_, r| [r['kind'] == 'known' ? 1 : 0, r['name'].to_s] }.each do |id, r|
+      respond "  #{Lich::Messaging.xml_encode(r['name'].to_s)} (##{id}): #{Lich::Messaging.xml_encode(describe_item(r))}"
+    end
+  end
+
+  # The item list in a WebUI window. Buttons and a double-click on a row queue
+  # work for this script thread, which does the game I/O and refreshes.
+  def self.items_window
+    unless defined?(Lich::API) && Lich::API.respond_to?(:webui_page)
+      begin
+        require File.join(LIB_DIR, 'api', 'webui')
+      rescue LoadError => e
+        return say("This Lich has no WebUI (needs 5.25.0+): #{e.message}", 'warn')
+      end
+    end
+    # 5.25.1 does not set the policy at startup, so the window sets it, but
+    # never over a session started without windows.
+    headless = ARGV.any? { |arg| arg.to_s.match?(/\A--no-(?:gui|gtk)\z/i) } ||
+               (Lich::WebUI.respond_to?(:presentation_disabled?) && Lich::WebUI.presentation_disabled?)
+    return say('This Lich was started without windows (--no-gui). Use ;echarge517 items instead.', 'warn') if headless
+
+    Lich::WebUI.configure_presentation(enabled: true) unless Lich::WebUI.presentation_enabled?
+
+    requests = Queue.new
+    status = ["Click an item's name to take it out; click its charges to check it again with 405."]
+    oc = self
+    page = Lich::API.webui_page(owner: Script.current, id: 'echarge517-items', title: 'eCharge517: magic items',
+                                # bare: the page fills the window (a normal page stops at 880 px wide)
+                                props: { size: [1600, 800], bare: true, density: :compact },
+                                on: { close: proc { requests << [:close] } }) do |ui|
+      rows = oc.item_rows
+      ui.stack(gap: 4) do
+        ui.columns(count: 3, weights: [1, 1, 6], compact: true) do
+          ui.button(slot: '0', key: 'scan', label: 'Find new magic items', on: { activate: proc { requests << [:scan, false] } })
+          ui.button(slot: '1', key: 'rescan', label: 'Check all again', on: { activate: proc { requests << [:scan, true] } })
+          ui.text(slot: '2', key: 'status', content: status[0])
+        end
+        ui.table(key: 'items', columns: ITEM_COLUMNS, rows: rows, sortable: true, wrap: false, selection: :single,
+                 grid_lines: :horizontal,
+                 search_column: 'item', activation: :single,
+                 # One click: on the name it takes the item, on the charges it checks it again.
+                 on: { row_activate: proc { |ev|
+                   case ev.payload[:column]
+                   when 'item' then requests << [:grab, ev.payload[:row]]
+                   when 'charges' then requests << [:check, ev.payload[:row]]
+                   end
+                 } })
+      end
+    end
+
+    # While the window is open this script is running, so Lich would refuse to
+    # start ;echarge517 again. Catch the typed command instead and run it here, on
+    # this script's thread, between the window's own work.
+    hook = 'echarge517-window'
+    UpstreamHook.add(hook, proc { |line|
+      m = line.to_s.match(/\A(?:<c>)?[;,](\w+)(?:\s+(.*))?\z/)
+      if m && m[1].length >= 4 && 'echarge517'.start_with?(m[1].downcase)
+        requests << [:command, m[2].to_s.strip]
+        nil
+      else
+        line
+      end
+    }, persist: false)
+
+    begin
+      Lich::API.webui_refresh(page)
+      Lich::API.webui_start
+      return say('Could not open the window (see the Lich log).', 'warn') unless Lich::API.webui_open(page: page)
+
+      requests << [:look, nil] # list what is there as it opens; casting waits for a button
+
+      loop do
+        cmd, data = requests.pop
+        break if cmd == :close
+
+        case cmd
+        when :command
+          if data.match?(/\A(?:items?\s+)?window\z/i)
+            status[0] = 'The window is already open.'
+          else
+            say("Running ;echarge517 #{data} (the window stays open).")
+            status[0] = "Running ;echarge517 #{data}..."
+            Lich::API.webui_refresh(page)
+            begin
+              run(data)
+              status[0] = "Done: ;echarge517 #{data}"
+            rescue SystemExit
+              status[0] = "Stopped: ;echarge517 #{data}"
+            rescue StandardError => e
+              say(";echarge517 #{data} failed: #{e.message}", "warn")
+              status[0] = "Failed: ;echarge517 #{data}"
+            end
+          end
+        when :look
+          status[0] = 'Looking in your containers...'
+          Lich::API.webui_refresh(page)
+          items_scan(false, cast: false)
+          fresh = items_known.count { |_, r| r['kind'] == 'unchecked' }
+          status[0] = fresh.positive? ? "#{fresh} not checked yet: Find new magic items checks them with 405." : "Click an item's name to take it out; click its charges to check it again with 405."
+        when :scan
+          status[0] = data ? 'Checking every magic item again...' : 'Looking for new magic items...'
+          Lich::API.webui_refresh(page)
+          items_scan(data)
+          status[0] = "Done. Click an item's name to take it out; click its charges to check it again with 405."
+        when :grab
+          id = data.to_s.delete_prefix('i')
+          item = carried.find { |i| i.id.to_s == id }
+          name = item && plain(item.long || item.name)
+          status[0] = if item.nil? then 'That item is not on you.'
+                      elsif [right_id, left_id].include?(id) then "You are already holding #{name}."
+                      elsif item.parent_item.nil? then "#{name} is worn, not in a container."
+                      elsif right_id && left_id then 'Your hands are full.'
+                      else
+                        waitrt?
+                        dothistimeout("get ##{id}", 5, /\AYou (?:remove|get|grab|pick|reach|take|retrieve|slip|pull)|\AGet what|\AYou can't|#{Parse::NOT_FOUND}/)
+                        [right_id, left_id].include?(id) ? "You take #{name}." : "Could not get #{name}."
+                      end
+        when :check
+          id = data.to_s.delete_prefix('i')
+          item = carried.find { |i| i.id.to_s == id }
+          if item.nil?
+            status[0] = 'That item is not on you.'
+          elsif !right_id.nil?
+            status[0] = 'Empty your right hand to check an item.'
+          else
+            status[0] = "Checking #{plain(item.long || item.name)}..."
+            Lich::API.webui_refresh(page)
+            check_item(Snap.new(id, plain(item.long || item.name), item.parent_item&.id), items_known.dig(id, 'where'))
+            status[0] = 'Checked.'
+          end
+        end
+        Lich::API.webui_refresh(page)
+      end
+    ensure
+      UpstreamHook.remove(hook)
+      Lich::WebUI.close(page) rescue nil
+    end
+  end
+
+  # ;echarge517 items [scan [all] | check <item> | window]
+  def self.items_command(args)
+    case args.to_s.strip
+    when '', /\Alist\z/i then items_list
+    when /\Ascan(?:\s+(all))?\z/i then items_scan(!Regexp.last_match(1).nil?)
+    when /\Acheck\s+(.+)\z/i
+      wanted = Regexp.last_match(1)
+      found = pick(carried.map { |i| snap(i) }, wanted)
+      return say("Nothing on you matches \"#{wanted}\".", 'warn') unless found
+      return say('Empty your right hand first.', 'warn') unless right_id.nil? || right_id == found.id
+
+      check_item(found)
+    when /\Awindow\z/i then items_window
+    else say('Use: ;echarge517 items [scan [all] | check <item> | window]', 'warn')
+    end
+  end
+
+  def self.help
+    respond <<~HELP
+      ;echarge517 help
+          Display available commands.
+
+      ;echarge517 scan
+          Identify all unchecked gems.
+
+      ;echarge517 scan all
+          Recheck gems that are still unprepared.
+
+      ;echarge517 scan [all] into <bag>
+          Move the orb gems found into the named bag.
+
+      ;echarge517 list
+          Display all gems and their status.
+
+      ;echarge517 list orbs
+          Display known orb gems.
+
+      ;echarge517 list gems
+          Display known non-orb gems.
+
+      ;echarge517 list unchecked
+          Display unidentified gems.
+
+      ;echarge517 mark <gem> orb
+          Identify a gem manually as an orb gem.
+
+      ;echarge517 mark <gem> normal
+          Identify a gem manually as a non-orb gem.
+
+      ;echarge517 mark <gem> prepared
+          Record a gem that already has grot t'kel poured on it.
+
+      ;echarge517 mark <container> orbs
+          Mark all gems in a container as orb gems.
+
+      ;echarge517 unmark
+          Forget what is known about the gem in your hand.
+
+      ;echarge517 unmark <gem>
+          Forget what is known about a gem.
+
+      ;echarge517 unmark <container>
+          Forget what is known about all gems in a container.
+
+      ;echarge517 move orbs to <container>
+          Move known orb gems into a container.
+
+      ;echarge517 move gems to <container>
+          Move known non-orb gems into a container.
+
+      ;echarge517 move all to <container>
+          Move all gems into a container.
+
+      ;echarge517 move orbs from locker to <container>
+          Retrieve orb gems from your locker.
+
+      ;echarge517 prepare [gem]
+          Prepare an orb gem with grot t'kel.
+
+      ;echarge517 charge <item>
+          Charge an item to its maximum capacity.
+
+      ;echarge517 charge <item> <number>
+          Aim for the specified charge count, within the wizard's
+          estimate from Elemental Detection (405). A rub can add
+          several charges, so the result can be below or above the target.
+
+      ;echarge517 charge <item>, <item>, <item>
+          Charge multiple items.
+
+      ;echarge517 charge <item> --here
+          Charge where you are instead of walking to the
+          nearest magical workshop (guild or public) for its bonus.
+
+      ;echarge517 items
+          List the magic items on record: spell, charges and type.
+
+      ;echarge517 items scan
+          Find the items your containers list under Magic Items and
+          check each new one with Elemental Detection (405).
+
+      ;echarge517 items scan all
+          Check every magic item again, the known treasure ones too.
+
+      ;echarge517 items check <item>
+          Check one item (worn, held or carried) with 405.
+
+      ;echarge517 items window
+          Open the magic item list in a window.
+    HELP
+  end
+
+  # Identifying gems is open to anyone (a sorcerer with 704, or anyone with a
+  # 704 scroll); preparing and charging need Charge Item (517).
+  def self.needs_517
+    return true if Spell[517].known?
+
+    say('You do not know Charge Item (517). Scan, list, mark and move still work; hand the orb gems to your wizard.', 'warn')
+    false
+  end
+
+  def self.run(args)
+    case args
+    when /\A(?:help|\?)?\z/i then help
+    when /\Alist(?:\s+(\w+))?\z/i then list(Regexp.last_match(1))
+    when /\Ascan\b\s*(.*)\z/i then scan(Regexp.last_match(1))
+    when /\Amark\s+(.+)\z/i then mark(Regexp.last_match(1))
+    when /\Aunmark(?:\s+(.+))?\z/i then unmark(Regexp.last_match(1))
+    when /\A(?:move|sort)\s+(.+)\z/i then sort(Regexp.last_match(1))
+    when /\Aprep(?:are)?(?:\s+(.+))?\z/i
+      return unless needs_517
+
+      gem = prep(Regexp.last_match(1))
+      put_back(gem) if gem
+    when /\A(items?|window)\b\s*(.*)\z/i
+      word, rest = Regexp.last_match.captures
+      items_command(word.casecmp?('window') ? 'window' : rest)
+    when /\Acharge\s+(.+)\z/i
+      charge(Regexp.last_match(1)) if needs_517
+    else
+      charge(args) if needs_517 # ;echarge517 <item> still charges it
+    end
+  end
+end
+
+ECharge517.run(Script.current.vars[0].to_s.strip)
