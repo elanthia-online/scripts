@@ -54,7 +54,7 @@
     ;epurify1004 set orbs <container>         - Where orbs go.
     ;epurify1004 set regain on|off            - Use Symbol of Mana or Sign of Wracking when mana runs short.
     ;epurify1004 set risk safe|bold           - When to stop singing a gem (see above).
-    ;epurify1004 set songs <0-40>             - Most songs per gem (0: no limit).
+    ;epurify1004 set songs <0-40>             - Most songs per gem, across runs (0: no limit).
     ;epurify1004 set sung <container>         - Where loose sung gems go (default: back where they were).
     ;epurify1004 set valued <container>       - Where orbs worth the minimum go.
     ;epurify1004 set value on|off             - Loresing every orb for its value.
@@ -750,7 +750,10 @@ module EPurify1004
     removed = ctx[:armor] = []
     worn = inventory.all.select { |item| item.worn? && item.parent_item.nil? && tags(item).include?('armor') }
     return false if worn.empty?
-    raise Stop, 'Empty your left hand so your armor can come off.' if left_id
+    if left_id
+      say('Your armor hinders the song, but your left hand is full, so it stays on. Retrying as with armor off.', 'warn')
+      return false
+    end
 
     before_dying { EPurify1004.wear_armor(removed) }
     worn.each do |piece|
@@ -799,20 +802,23 @@ module EPurify1004
   # Sings to the gem in your right hand until a stop line. Returns
   # [state, steps, last outcome].
   # resume: the record of an earlier run that stopped partway; its smoother
-  # count is passed in, and its last outcome is checked against the stop
-  # rules before any cast. Progress is kept in ctx[:progress] so an
+  # and songs counts are passed in, and its last outcome is checked against
+  # the stop rules before any cast. Progress is kept in ctx[:progress] so an
   # interrupted gem can still be recorded.
-  def self.purify_held(gem, ctx, smoother: 0, resume: nil)
+  # set songs caps the songs that landed on this gem (a reply that is not
+  # ...wait or a hindrance), across runs. A gem that reaches the cap is
+  # 'capped': it keeps its smoother count and last outcome, and is sung
+  # again only if the cap is raised or removed.
+  def self.purify_held(gem, ctx, smoother: 0, songs: 0, resume: nil)
     if resume && (last = Parse.resume_stop(resume['last'], smoother, ctx[:risk]))
       say("#{gem.name}: an earlier run already reached #{Parse::LABELS.fetch(last)}. Not singing to it again.")
       return [Parse.state_for(last), 0, last]
     end
 
     steps = 0
-    songs = 0
     retries = 0
     limit = ctx[:songs].to_i.positive? ? [ctx[:songs].to_i, MAX_SINGS].min : MAX_SINGS
-    limit.times do
+    while songs < limit
       guard
       raise Stop, "#{gem.name} is no longer in your hand." unless right_id == gem.id
 
@@ -836,7 +842,8 @@ module EPurify1004
 
       steps += 1 if Parse.improved?(lines, outcome)
       smoother += 1 if outcome == :smoother
-      songs += 1
+      step = Parse.next_step(outcome, smoother, ctx[:risk])
+      songs += 1 unless step == :again
       ctx[:progress] = { 'songs' => songs, 'steps' => steps, 'smoother' => smoother, 'last' => outcome.to_s }
       if (label = Parse::LABELS[outcome])
         bonus = steps.positive? ? " (+#{steps * 5}% of its max value so far)" : ''
@@ -849,7 +856,7 @@ module EPurify1004
         raise Stop, "#{gem.name}: the song's reply was cut off (lag?). Its progress so far is saved for the next run."
       end
 
-      case Parse.next_step(outcome, smoother, ctx[:risk])
+      case step
       when :sing then retries = 0
       when :again
         next if outcome == :hindered && shed_armor(ctx)
@@ -860,7 +867,10 @@ module EPurify1004
         return [Parse.state_for(outcome), steps, outcome]
       end
     end
-    say("#{gem.name}: stopped after #{limit} songs (set songs).") if limit < MAX_SINGS
+    if limit < MAX_SINGS
+      say("#{gem.name}: stopped after #{limit} songs (set songs). Its progress is kept.")
+      return ['capped', steps, :capped]
+    end
     [Parse.state_for(:better), steps, :limit]
   end
 
@@ -888,7 +898,7 @@ module EPurify1004
   # Loresings the held orb for its purpose: :mage, :orb, nil, or :not_sent.
   # The value verse comes first; when it is still unlearned, sing it, keep
   # the value, and ask again (puritan.lic).
-  def self.orb_purpose(gem, record)
+  def self.orb_purpose(gem, record, ctx)
     noun = gem.noun.to_s.casecmp?('lapis') ? 'lapis lazuli' : gem.noun
     2.times do
       return :not_sent unless loresing_ready?(gem)
@@ -903,7 +913,13 @@ module EPurify1004
       value = orb_value(gem)
       return :not_sent if value == :not_sent
 
-      record['value'] ||= value if value
+      if value && record['value'].nil?
+        # The appraisal's success branch: a value learned here is final.
+        record['value'] = value
+        record['value_pending'] = false
+        ctx[:values] << value
+        say("#{gem.name}: worth about #{value} silvers.")
+      end
     end
     nil
   end
@@ -912,8 +928,8 @@ module EPurify1004
     ctx[:mage] && record && record['state'] == 'orb' && record['mage'].nil? && record['purpose_tries'].to_i < VALUE_TRIES
   end
 
-  def self.sort_purpose(gem, record)
-    case orb_purpose(gem, record)
+  def self.sort_purpose(gem, record, ctx)
+    case orb_purpose(gem, record, ctx)
     when :mage
       record['mage'] = true
       say("#{gem.name}: mage rechargeable (it pulses with the loresong).")
@@ -993,7 +1009,9 @@ module EPurify1004
     return :shattered if state == 'shattered'
 
     destinations = []
-    if state == 'orb' && !record['value_pending']
+    # An orb still waiting on its value or purpose check stays loose in
+    # its source container, never in a jar, so the next run finds it.
+    if state == 'orb' && !record['value_pending'] && !needs_purpose?(record, ctx)
       some_value = record['value']
       destinations << ctx[:mage] if record['mage']
       destinations << ctx[:valued] if some_value && some_value >= ctx[:min]
@@ -1055,11 +1073,14 @@ module EPurify1004
     if needs_value?(prior, ctx) || needs_purpose?(prior, ctx)
       record = prior.dup
     else
-      resumed = !ctx[:again] && prior&.dig('state') == 'interrupted'
+      resumed = !ctx[:again] && %w[interrupted capped].include?(prior&.dig('state'))
       before = appraise_held(gem) if ctx[:earnings]
-      state, steps, last = purify_held(gem, ctx, smoother: resumed ? prior['smoother'].to_i : 0, resume: resumed && prior)
+      state, steps, last = purify_held(gem, ctx, smoother: resumed ? prior['smoother'].to_i : 0,
+                                                 songs: resumed ? prior['songs'].to_i : 0, resume: resumed && prior)
       ctx[:stats][:steps] += steps
       record = { 'name' => gem.name, 'state' => state, 'steps' => steps, 'last' => last.to_s }
+      # A capped gem keeps what the next run needs: songs, smoother, last.
+      record.merge!((ctx[:progress] || prior || {}).slice('songs', 'smoother', 'last')) if state == 'capped'
       %w[value mage].each { |key| record[key] = prior[key] if state == 'orb' && prior && !prior[key].nil? }
       after = state == 'shattered' ? 0 : appraise_held(gem) if before
       if before && after
@@ -1070,9 +1091,9 @@ module EPurify1004
     state = record['state']
     ctx[:stats][state.to_sym] += 1
     appraise(gem, record, ctx) if needs_value?(record, ctx)
-    sort_purpose(gem, record) if needs_purpose?(record, ctx)
+    sort_purpose(gem, record, ctx) if needs_purpose?(record, ctx)
     placement = place(gem, home, ctx, record, source_jar)
-    ctx[:handoff] << gem.id if placement == :loose && state == 'orb' && !record['value_pending']
+    ctx[:handoff] << gem.id if placement == :loose && state == 'orb' && !record['value_pending'] && !needs_purpose?(record, ctx)
     [state, placement]
   rescue Stop
     if held?(gem.id) && put_into(gem, home) != :ok
@@ -1093,7 +1114,11 @@ module EPurify1004
   end
 
   def self.done?(record, ctx)
-    !ctx[:again] && STATES.include?(record&.dig('state')) && !needs_value?(record, ctx) && !needs_purpose?(record, ctx)
+    return false if ctx[:again]
+    # Capped while the cap still holds; raise or remove it to sing on.
+    return ctx[:songs].to_i.positive? && record['songs'].to_i >= ctx[:songs].to_i if record&.dig('state') == 'capped'
+
+    STATES.include?(record&.dig('state')) && !needs_value?(record, ctx) && !needs_purpose?(record, ctx)
   end
 
   def self.skip_jar?(jar, prior, ctx)
@@ -1301,6 +1326,7 @@ module EPurify1004
     say("Done in #{secs / 60}m #{secs % 60}s: #{parts.join(', ')}; #{s[:songs]} songs, #{s[:steps]} value steps (+5% of max each).",
         summary: true)
     say("#{s[:no_progress]} gem(s) made no progress and can be tried again.") if s[:no_progress].positive?
+    say("#{s[:capped]} gem(s) reached the songs limit (set songs) and kept their progress.") if s[:capped].positive?
     say("Orb values: #{ctx[:values].sort.reverse.join(', ')} silvers.") unless ctx[:values].empty?
     if ctx[:earnings]&.any?
       gain = ctx[:earnings].sum
@@ -1471,12 +1497,13 @@ module EPurify1004
     cutoff = Time.now.to_i - (days * 86_400)
     carried_ids = items.to_h { |item| [item.id, true] }
     %w[gems jars].sum do |kind|
-      stored = GameSettings[kind]
-      next 0 unless stored
+      next 0 unless GameSettings[kind]
 
-      old = stored.select { |id, record| record['at'] && record['at'].to_i < cutoff && !carried_ids[id] }.keys
-      old.each { |id| stored.delete(id) }
-      old.size
+      # One block mutation: Lich replays it on the stored row under its lock,
+      # so it is one write and the age is checked against the current row.
+      before = GameSettings[kind]&.size.to_i
+      GameSettings[kind]&.delete_if { |id, record| record['at'] && record['at'].to_i < cutoff && !carried_ids[id] }
+      [before - GameSettings[kind]&.size.to_i, 0].max
     end
   end
 
@@ -1600,7 +1627,8 @@ module EPurify1004
     FILTERS = { 'all' => 'All carried', 'orb' => 'Orbs', 'pending' => 'Value pending',
                 'ready' => 'Ready to purify', 'finished' => 'Other purified gems' }.freeze
     RESULTS = { 'orb' => 'Orb', 'max' => 'At maximum', 'sung' => 'Purified',
-                'no_progress' => 'No progress', 'interrupted' => 'Interrupted' }.freeze
+                'no_progress' => 'No progress', 'interrupted' => 'Interrupted',
+                'capped' => 'Songs limit' }.freeze
     COLUMNS = [
       { key: 'gem', label: 'Gem or jar', width: 385, expand: true, activatable: true, sortable: true, resizable: true },
       { key: 'result', label: 'Result', width: 160, sortable: true, resizable: true },
@@ -2013,7 +2041,7 @@ module EPurify1004
           set from <container>      default target for ;epurify1004 sing
           set mage <container>      loresing each orb's purpose and put the mage-
                                     rechargeable ones here (before valued)
-          set songs <0-40>          most songs per gem; 0 for no limit
+          set songs <0-40>          most songs per gem, across runs; 0 for no limit
           set expire off|90|180|365 forget old records (as forget older) at
                                     the start of each sing; default off
           set armor on|off          take off armor that hinders the song; it is
