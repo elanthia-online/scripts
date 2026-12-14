@@ -4,18 +4,21 @@
   Integrates with ;bank or ;ledger script to display Silver gained during day (optional)
   Integrates with ;bank or ;hud_bounty scrip to display Bounty points gained (optional)
   Works in Wrayth (injury paper doll) and Saga (injuries and scars listed as text)
+  ;uberbar_eo webui opens it in its own WebUI window instead, on any frontend (Lich 5.25.0+)
 
           author: elanthia-online
-    contributors: Dantax, Tysong, Gibreficul, Bait, Xanlin, Khazaann, Dissonance, Pukk
+    contributors: Dantax, Tysong, Gibreficul, Bait, Xanlin, Khazaann, Dissonance, Pukk, RuseofFools
             game: gemstone
-            tags: uberbar, bar, uber, vitals, paperdoll, saga
-         version: 2.2.0
+            tags: uberbar, bar, uber, vitals, paperdoll, saga, webui
+         version: 2.3.0
         required: Lich >= 5.11.0
 
   Help Contribute: https://github.com/elanthia-online/scripts
 
   Version Control:
     Major_change.feature_addition.bugfix
+  v2.3.0 (2026-12-14)
+    - add ;uberbar_eo webui to open the bar in its own window on any frontend, with a clickable injury doll (thanks RuseofFools)
   v2.2.0 (2026-12-14)
     - add Saga frontend support, with injuries and scars shown as text instead of the paper doll (thanks Pukk)
   v2.1.0 (2026-01-13)
@@ -59,11 +62,15 @@ no_pause_all
 hide_me
 silence_me
 
-# Validate frontend compatibility
-unless ['stormfront', 'wrayth', 'saga'].include?($frontend)
+# Validate frontend compatibility (the WebUI window works with any frontend)
+unless ['stormfront', 'wrayth', 'saga'].include?($frontend) || Script.current.vars[1..].to_a.any? { |arg| arg =~ /webui/i }
   respond ""
   respond " Thank you for your interest in UberBar"
   respond " This version is specific to the Wrayth and Saga frontends"
+  respond " Or open it in its own window on any frontend (Lich 5.25.0+):"
+  respond ""
+  respond " ;uberbar_eo webui"
+  respond ""
   respond " There is a Wizard (GTK) version on the repository"
   respond ""
   respond " ;repo download uberbarwiz"
@@ -214,7 +221,9 @@ module UberBarEO
     'display-percentcap'     => true,
     'display-loudxp'         => false,
     'display-debug'          => false,
-    'silent-check-interval'  => 120
+    'silent-check-interval'  => 120,
+    'webui-scale'            => 1.0,
+    'webui-on-top'           => false
   }.freeze
 
   # Apply default settings if not already set
@@ -245,8 +254,9 @@ module UberBarEO
   end
 
   # Cleanup handler to close the dialog and save settings on script termination
+  # The WebUI window runs on any frontend, so only close a dialog that was opened
   before_dying do
-    send_xml("<closeDialog id='UberBar'/>")
+    send_xml("<closeDialog id='UberBar'/>") if @dialog_open
     CharSettings[:settings] = @settings
   end
 
@@ -446,6 +456,29 @@ module UberBarEO
 
         @settings[key_string] = new_value
 
+      when /^webui-on-top$/
+        old_value = @settings[key_string]
+        new_value = @boolean_values[value.to_s.downcase]
+
+        Lich::Messaging.mono(Lich::Messaging.xml_encode(
+                               "  #{key} changing from #{old_value} to #{new_value}"
+                             ))
+
+        @settings[key_string] = new_value
+
+      when /^webui-scale$/
+        old_value = @settings[key_string]
+        new_value = value.to_f
+        unless new_value.between?(0.5, 4)
+          raise "--webui-scale takes a number from 0.5 to 4, not #{value}"
+        end
+
+        Lich::Messaging.mono(Lich::Messaging.xml_encode(
+                               "  #{key} changing from #{old_value} to #{new_value}"
+                             ))
+
+        @settings[key_string] = new_value
+
       when /^silent-check-interval$/
         old_value = @settings[key_string]
         new_value = value.to_i
@@ -573,12 +606,18 @@ module UberBarEO
     result
   end
 
-  # Main execution loop
-  # @return [void]
-  # @since 2.0.0
-  def self.main
-    # Initialize ascension tracking variables
-    ascension_state = {
+  # Current settings (shared by the dialog and the WebUI window)
+  # @return [Hash]
+  # @since 2.3.0
+  def self.settings
+    @settings
+  end
+
+  # Fresh ascension tracking state
+  # @return [Hash]
+  # @since 2.3.0
+  def self.new_ascension_state
+    {
       total_points: 0,
       experience: 0,
       pulse: 0,
@@ -586,9 +625,13 @@ module UberBarEO
       last_check: 0,
       total_earned: 0
     }
+  end
 
-    # Initialize experience tracking variables
-    experience_state = {
+  # Fresh experience tracking state
+  # @return [Hash]
+  # @since 2.3.0
+  def self.new_experience_state
+    {
       first_time: 0,
       current_time: Time.now - 1,
       current: 0,
@@ -604,9 +647,13 @@ module UberBarEO
       old_favor: 0,
       old_shadow_essence: 0
     }
+  end
 
-    # Initialize character state tracking
-    character_state = {
+  # Fresh character state tracking
+  # @return [Hash]
+  # @since 2.3.0
+  def self.new_character_state
+    {
       room: nil,
       health: nil,
       mana: nil,
@@ -618,6 +665,32 @@ module UberBarEO
       encumbrance: nil,
       injuries: nil
     }
+  end
+
+  # Reset the Today experience counter if it's a new day (after 5 AM)
+  # @return [void]
+  # @since 2.3.0
+  def self.reset_daily_experience
+    current_time = Time.now
+    UserVars.uberbar_date = current_time - (3600 * 24) if UserVars.uberbar_date.nil?
+
+    return unless current_time.hour > 5 &&
+                  UserVars.uberbar_day != current_time.day &&
+                  UserVars.uberbar_xp_per_day != 0
+
+    UserVars.uberbar_xp_per_day = 0
+    UserVars.uberbar_day = current_time.day
+    UserVars.uberbar_date = current_time
+    UserVars.save
+  end
+
+  # Main execution loop
+  # @return [void]
+  # @since 2.0.0
+  def self.main
+    ascension_state = new_ascension_state
+    experience_state = new_experience_state
+    character_state = new_character_state
 
     old_wounds = calculate_wounds_hash
     capped = Stats.level == 100
@@ -632,19 +705,7 @@ module UberBarEO
       element_height: 15
     }
 
-    # Initialize daily experience tracking
-    current_time = Time.now
-    UserVars.uberbar_date = current_time - (3600 * 24) if UserVars.uberbar_date.nil?
-
-    # Reset daily experience if it's a new day (after 5 AM)
-    if current_time.hour > 5 &&
-       UserVars.uberbar_day != current_time.day &&
-       UserVars.uberbar_xp_per_day != 0
-      UserVars.uberbar_xp_per_day = 0
-      UserVars.uberbar_day = current_time.day
-      UserVars.uberbar_date = current_time
-      UserVars.save
-    end
+    reset_daily_experience
 
     check_grouped = @settings['display-room'] == false
 
@@ -658,6 +719,7 @@ module UberBarEO
 
     # Build and display initial UI
     initial_ui = build_initial_ui(ui_builders, old_wounds)
+    @dialog_open = true
     send_xml(initial_ui)
 
     # Main update loop
@@ -1430,6 +1492,624 @@ module UberBarEO
   end
 end
 
+# WebUI window: the UberBar drawn in a Lich WebUI window, so it works with any
+# frontend. Started with ;uberbar_eo webui (needs Lich 5.25.0 or newer).
+# Original standalone version (uberbar_webui.lic) by RuseofFools.
+# @since 2.3.0
+module UberBarEO
+  module WebUI
+    %i[
+      WIDTH BODY
+      BG TRACK CAPTION VALUE DARK FONT GRADIENTS BADGE VITALS PILL_TOP SETUP_HELP NULL_BUILDERS
+    ].each { |name| remove_const(name) if const_defined?(name, false) }
+
+    # Build an RGBA color for WebUI layers
+    # @return [Hash]
+    def self.rgb(r, g, b, a = 1.0) = { r: r, g: g, b: b, a: a }
+
+    # Window width in CSS pixels; everything below is laid out in them
+    WIDTH = 200
+
+    # Body area => [CURE name, x, y] in window pixels. The figure faces you, so
+    # its right side is on your left. Back and nerves sit beside the figure.
+    BODY = {
+      'head'      => ['head',       45, 17],
+      'neck'      => ['neck',       45, 29],
+      'rightEye'  => ['right eye',  17, 19],
+      'leftEye'   => ['left eye',   73, 19],
+      'chest'     => ['chest',      45, 42],
+      'abdomen'   => ['abdomen',    45, 60],
+      'rightArm'  => ['right arm',  27, 52],
+      'leftArm'   => ['left arm',   63, 52],
+      'rightHand' => ['right hand', 22, 84],
+      'leftHand'  => ['left hand',  68, 84],
+      'rightLeg'  => ['right leg',  37, 98],
+      'leftLeg'   => ['left leg',   53, 98],
+      'rightFoot' => ['right foot', 33, 123],
+      'leftFoot'  => ['left foot',  57, 123],
+      'back'      => ['back', 13, 108],
+      'nsys'      => ['nerves', 81, 108]
+    }.freeze
+
+    # Palette in the style of Saga's player panel
+    BG      = rgb(27, 33, 45)
+    TRACK   = rgb(41, 49, 64)
+    CAPTION = rgb(150, 158, 172)
+    VALUE   = rgb(234, 236, 242)
+    DARK    = rgb(38, 40, 50)
+    FONT    = 'Segoe UI, Tahoma, Verdana, sans-serif'
+
+    # Gradient name => [left color, right color, text color]
+    GRADIENTS = {
+      health: [[196, 72, 83], [226, 90, 58], :light],
+      mana: [[78, 73, 216], [58, 127, 217], :light],
+      stamina: [[204, 95, 26], [224, 154, 30], :light],
+      spirit: [[233, 218, 195], [214, 221, 230], :dark],
+      gold: [[191, 143, 64], [220, 202, 80], :light],
+      mind: [[46, 122, 118], [84, 168, 148], :light],
+      stance: [[66, 88, 146], [98, 126, 192], :light],
+      burden: [[160, 104, 44], [214, 150, 58], :light],
+      atp: [[120, 88, 210], [105, 150, 246], :light],
+      essence: [[112, 62, 164], [166, 94, 206], :light]
+    }.freeze
+
+    # Badge tint by injury kind; the rank is printed on the badge
+    BADGE = {
+      wound: rgb(251, 160, 96),
+      scar: rgb(160, 168, 180),
+      nerve: rgb(105, 150, 246)
+    }.freeze
+
+    VITALS = [[:health, 'HEALTH'], [:mana, 'MANA'], [:stamina, 'STAMINA'], [:spirit, 'SPIRIT']].freeze
+    PILL_TOP = 180
+
+    # Settings shown in ;uberbar_eo webui setup
+    SETUP_HELP = {
+      'display-silver'         => 'Silver today (needs ;bank or ;ledger)',
+      'display-bounty'         => 'Bounty points (needs ;bank or ;hud_bounty)',
+      'display-room'           => 'Lich room number',
+      'display-favor'          => 'Order of Voln favor',
+      'display-atp'            => 'Experience until next ATP bar',
+      'display-tp'             => 'Experience until next TP bar',
+      'display-fxp'            => 'Field experience in the mind bar',
+      'display-resources'      => 'Profession resource bars',
+      'display-shadow-essence' => 'Shadow essence bar (sorcerers)',
+      'display-percentcap'     => 'Percent capped bar',
+      'display-loudxp'         => 'Echo each experience pulse',
+      'display-debug'          => 'Debug messages'
+    }.freeze
+
+    # check_experience_changes builds dialog XML for each bar it updates; the
+    # WebUI window redraws from a snapshot instead, so every builder is a no-op
+    NULL_BUILDERS = Hash.new(-> { '' }).freeze
+
+    # Draws the figure, eyes, badge and bar pieces as PNGs, from signed
+    # distances, so it needs no image gems.
+    module Art
+      %i[VERSION SS FIG_W FIG_H RADIUS CAP_HEIGHTS TORSO].each do |name|
+        remove_const(name) if const_defined?(name, false)
+      end
+
+      VERSION = 3 # bump to redraw the cached files
+      SS = 3 # pixels per dialog pixel
+      FIG_W = 90
+      FIG_H = 126
+      RADIUS = 3
+      CAP_HEIGHTS = [13, 6].freeze
+      TORSO = [[30.5, 31], [59.5, 31], [55.5, 57], [57.5, 72], [32.5, 72], [34.5, 57]].freeze
+
+      # @return [Hash{Symbol=>String}] art key => file name
+      def self.files
+        f = { figure: "figure_v#{VERSION}.png", dot: "dot_v#{VERSION}.png", eye: "eye_v#{VERSION}.png" }
+        CAP_HEIGHTS.each do |h|
+          f[:"cap_l_#{h}"] = "cap_l_#{h}_v#{VERSION}.png"
+          f[:"cap_r_#{h}"] = "cap_r_#{h}_v#{VERSION}.png"
+        end
+        GRADIENTS.each_key { |g| f[:"grad_#{g}"] = "grad_#{g}_v#{VERSION}.png" }
+        f
+      end
+
+      # Writes any missing art into dir and returns the file names
+      # @param dir [String] the art folder
+      # @return [Hash{Symbol=>String}]
+      def self.ensure(dir)
+        require 'fileutils'
+        FileUtils.mkdir_p(dir)
+        names = files
+        names.each do |key, name|
+          path = File.join(dir, name)
+          next if File.exist?(path)
+
+          case key.to_s
+          when 'figure' then png(path, FIG_W * SS, FIG_H * SS) { |x, y| figure_px((x + 0.5) / SS, (y + 0.5) / SS) }
+          when 'dot' then png(path, 30, 30) { |x, y| dot_px(x, y) }
+          when 'eye' then png(path, 14 * SS, 8 * SS) { |x, y| eye_px((x + 0.5) / SS, (y + 0.5) / SS) }
+          when /\Acap_([lr])_(\d+)\z/
+            side = Regexp.last_match(1)
+            h = Regexp.last_match(2).to_i
+            r = [RADIUS, h / 2.0].min
+            png(path, (r * SS).ceil, h * SS) { |x, y| cap_px((x + 0.5) / SS, (y + 0.5) / SS, r, h, side) }
+          when /\Agrad_(\w+)\z/
+            from, to, = GRADIENTS.fetch(Regexp.last_match(1).to_sym)
+            png(path, 64, 2) { |x, _y| from.zip(to).map { |a, b| a + (b - a) * x / 63.0 }.map(&:round) + [255] }
+          end
+        end
+        names
+      end
+
+      # Write an RGBA PNG, one pixel at a time from the block
+      def self.png(path, w, h)
+        require 'zlib'
+        raw = String.new(capacity: (w * 4 + 1) * h, encoding: Encoding::BINARY)
+        h.times do |y|
+          raw << "\x00".b
+          w.times { |x| raw << yield(x, y).pack('C4') }
+        end
+        chunk = ->(t, d) { [d.bytesize].pack('N') + t + d + [Zlib.crc32(t + d)].pack('N') }
+        signature = [137, 80, 78, 71, 13, 10, 26, 10].pack('C*') # PNG file signature
+        data = signature + chunk.call('IHDR', [w, h, 8, 6, 0, 0, 0].pack('NNCCCCC')) +
+               chunk.call('IDAT', Zlib::Deflate.deflate(raw, 9)) + chunk.call('IEND', ''.b)
+        tmp = "#{path}.tmp"
+        File.binwrite(tmp, data)
+        File.rename(tmp, path)
+      end
+
+      def self.capsule(px, py, ax, ay, bx, by, r)
+        pax = px - ax
+        pay = py - ay
+        bax = bx - ax
+        bay = by - ay
+        t = ((pax * bax + pay * bay) / (bax * bax + bay * bay)).clamp(0.0, 1.0)
+        Math.hypot(pax - bax * t, pay - bay * t) - r
+      end
+
+      def self.ellipse(px, py, cx, cy, rx, ry)
+        (Math.hypot((px - cx) / rx, (py - cy) / ry) - 1.0) * [rx, ry].min
+      end
+
+      def self.polygon(px, py, pts)
+        d = Float::INFINITY
+        inside = false
+        pts.each_with_index do |(ax, ay), i|
+          bx, by = pts[(i + 1) % pts.size]
+          d = [d, capsule(px, py, ax, ay, bx, by, 0.0)].min
+          inside = !inside if (ay > py) != (by > py) && px < (bx - ax) * (py - ay) / (by - ay) + ax
+        end
+        inside ? -d : d
+      end
+
+      def self.smin(a, b, k)
+        h = (0.5 + 0.5 * (b - a) / k).clamp(0.0, 1.0)
+        b * (1 - h) + a * h - k * h * (1 - h)
+      end
+
+      def self.body(x, y)
+        parts = [
+          ellipse(x, y, 45, 13.5, 7, 8.6),
+          capsule(x, y, 45, 20, 45, 28, 3.7),
+          polygon(x, y, TORSO),
+          capsule(x, y, 37, 32.5, 53, 32.5, 5.2),
+          capsule(x, y, 33, 33, 28, 56, 4.9),
+          capsule(x, y, 57, 33, 62, 56, 4.9),
+          capsule(x, y, 28, 56, 25, 75, 4.0),
+          capsule(x, y, 62, 56, 65, 75, 4.0),
+          ellipse(x, y, 25, 80, 3.3, 4.8),
+          ellipse(x, y, 65, 80, 3.3, 4.8),
+          capsule(x, y, 39.5, 70, 37.5, 97, 6.6),
+          capsule(x, y, 50.5, 70, 52.5, 97, 6.6),
+          capsule(x, y, 37.5, 97, 35.5, 116, 4.9),
+          capsule(x, y, 52.5, 97, 54.5, 116, 4.9),
+          ellipse(x, y, 34, 120.5, 4.6, 2.7),
+          ellipse(x, y, 56, 120.5, 4.6, 2.7)
+        ]
+        parts.reduce { |a, b| smin(a, b, 1.6) }
+      end
+
+      # One pixel of the figure: flat sea green with a soft shaded rim
+      def self.figure_px(x, y)
+        d = body(45 + (x - 45) / 1.1, y)
+        a = (0.5 - d * SS).clamp(0.0, 1.0) # one screen pixel of antialiasing
+        shade = 1.0 - 0.16 * Math.exp(d / 1.6) # darker near the edge
+        px = [170 * shade, 205 * shade, 192 * shade, a * 255]
+        px.map { |c| c.round.clamp(0, 255) }
+      end
+
+      def self.over(dst, rgb, a)
+        return dst if a <= 0
+
+        da = dst[3] / 255.0
+        oa = a + da * (1 - a)
+        return [0, 0, 0, 0] if oa <= 0
+
+        col = (0..2).map { |i| (rgb[i] * a + dst[i] * da * (1 - a)) / oa }
+        col + [oa * 255]
+      end
+
+      # A grey line-art eye
+      def self.eye(px, x, y, cx, cy)
+        e = ellipse(x, y, cx, cy, 6.0, 3.0)
+        return px if e > 1.2
+
+        line = 0.55
+        px = over(px, [112, 116, 124], (1.0 - (e.abs - line / 2) * SS).clamp(0.0, 1.0))
+        iris = Math.hypot(x - cx, y - cy)
+        over(px, [112, 116, 124], (1.0 - (iris - 1.7) * SS).clamp(0.0, 1.0) * (e < 0 ? 1 : 0))
+      end
+
+      def self.eye_px(x, y)
+        eye([0, 0, 0, 0], x, y, 7, 4).map { |c| c.round.clamp(0, 255) }
+      end
+
+      # A white disc; the bar tints it for injury badges
+      def self.dot_px(x, y)
+        r = Math.hypot(x - 14.5, y - 14.5)
+        a = (14.5 - r).clamp(0.0, 1.0)
+        [255, 255, 255, (a * 255).round]
+      end
+
+      # The rounded end of a bar, white so a tint colors it
+      def self.cap_px(x, y, r, h, side)
+        cx = side == 'l' ? r : 0.0
+        cy = y.clamp(r, h - r)
+        dx = side == 'l' ? [cx - x, 0].max : [x - cx, 0].max
+        d = Math.hypot(dx, y - cy) - r
+        [255, 255, 255, ((0.5 - d * SS).clamp(0.0, 1.0) * 255).round]
+      end
+    end
+
+    class << self
+      attr_accessor :model, :art
+    end
+
+    # --- layout -------------------------------------------------------------
+
+    def self.commas(n)
+      digits = n.to_i.abs.to_s.reverse.scan(/\d{1,3}/).join(',').reverse
+      n.to_i.negative? ? "-#{digits}" : digits
+    end
+
+    def self.label(layers, x, y, w, h, text, color, align: :start, size: 11, strong: false)
+      layers << { kind: :label, x: x, y: y, w: w, h: h, text: text.to_s, align: align, font_unit: :px,
+                  font_size: size, font_family: FONT, foreground: color, emphasis: strong ? :strong : :normal }
+    end
+
+    def self.tinted(layers, src, x, y, w, h, color)
+      layers << { kind: :image, src: src, x: x, y: y, w: w, h: h, tint: color } if src && w.positive?
+    end
+
+    # A rounded bar: tinted end caps around a solid middle (track) or a
+    # stretched gradient strip (fill), so the corners stay round at any width
+    def self.rounded(layers, src, x, y, w, h, grad: nil, color: nil)
+      r = [Art::RADIUS, h / 2.0].min.ceil
+      left = color || rgb(*GRADIENTS[grad][0])
+      right = color || rgb(*GRADIENTS[grad][1])
+      if w < 2 * r
+        tinted(layers, src[:"cap_l_#{h}"], x, y, w, h, left)
+        return
+      end
+      tinted(layers, src[:"cap_l_#{h}"], x, y, r, h, left)
+      mid = w - 2 * r
+      if mid.positive?
+        layers << if grad && src[:"grad_#{grad}"]
+                    { kind: :image, src: src[:"grad_#{grad}"], x: x + r, y: y, w: mid, h: h }
+                  else
+                    { kind: :rectangle, mode: :fill, x: x + r, y: y, w: mid, h: h, color: left }
+                  end
+      end
+      tinted(layers, src[:"cap_r_#{h}"], x + w - r, y, r, h, right)
+    end
+
+    # A pill bar: a track, the filled part, the name on the left and the value on the right
+    def self.pill(layers, src, x, y, w, frac, grad, name, value)
+      frac = frac.to_f.clamp(0.0, 1.0)
+      rounded(layers, src, x, y, w, 13, color: TRACK)
+      fw = (w * frac).round
+      rounded(layers, src, x, y, fw, 13, grad: grad) if fw.positive?
+      # Dark text only where it sits on a light fill
+      dark = GRADIENTS[grad][2] == :dark
+      label(layers, x + 6, y, w / 2, 13, name, dark && fw >= 26 ? DARK : VALUE, size: 8.5, strong: true)
+      label(layers, x + w / 3, y, w - w / 3 - 6, 13, value, dark && frac > 0.85 ? DARK : VALUE, align: :end, size: 9.5)
+    end
+
+    # A meter: a caption line over a thin bar
+    def self.meter(layers, src, x, y, w, frac, grad, name, value)
+      frac = frac.to_f.clamp(0.0, 1.0)
+      label(layers, x, y, w / 2, 12, name, CAPTION, size: 9, strong: true)
+      label(layers, x + w / 4, y, w - w / 4, 12, value, VALUE, align: :end, size: 9.5)
+      rounded(layers, src, x, y + 14, w, 6, color: TRACK)
+      fw = (w * frac).round
+      rounded(layers, src, x, y + 14, fw, 6, grad: grad) if fw.positive?
+    end
+
+    def self.pill_rows = %i[mind stance encumbrance]
+
+    def self.meter_rows(m)
+      rows = []
+      rows << :tp if m[:show][:tp]
+      rows << :atp if m[:show][:atp]
+      rows << :percentcap if m[:show][:percentcap]
+      rows << :resources if m[:resources]
+      rows << :essence if m[:essence]
+      rows
+    end
+
+    def self.meter_top = PILL_TOP + 17 * pill_rows.size + 4
+
+    def self.height(m) = meter_top + 25 * meter_rows(m).size + 4
+
+    # Every layer of the window, from a snapshot
+    # @param m [Hash] snapshot
+    # @param src [Hash{Symbol=>String}] art URLs
+    # @return [Array<Hash>]
+    def self.layers(m, src)
+      l = [{ kind: :rectangle, mode: :fill, x: 0, y: 0, w: WIDTH, h: height(m), color: BG }]
+      l << { kind: :image, src: src[:figure], x: 0, y: 4, w: Art::FIG_W, h: Art::FIG_H } if src[:figure]
+      %w[rightEye leftEye].each do |eye|
+        _n, ex, ey = BODY[eye]
+        l << { kind: :image, src: src[:eye], x: ex - 7, y: ey - 4, w: 14, h: 8 } if src[:eye]
+      end
+      [%w[back BACK], %w[nsys NERVES]].each do |area, text|
+        _n, cx, cy = BODY[area]
+        label(l, cx - 13, cy + 6, 26, 9, text, CAPTION, align: :center, size: 6.5, strong: true)
+      end
+
+      # Badges carry the rank; wounds take the place of scars
+      (m[:wounds] || {}).each do |area, (wound, scar)|
+        _name, cx, cy = BODY[area]
+        next unless cx
+
+        rank = wound.to_i.positive? ? wound : scar
+        next unless rank.to_i.between?(1, 3)
+
+        kind = if area == 'nsys'
+                 :nerve
+               else
+                 (wound.to_i.positive? ? :wound : :scar)
+               end
+        tinted(l, src[:dot], cx - 5, cy - 5, 10, 10, BADGE[kind])
+        label(l, cx - 5, cy - 5, 10, 10, rank.to_s, DARK, align: :center, size: 7.5, strong: true)
+      end
+
+      rows = [['TODAY', commas(m[:today])], ['AVG/HR', commas(m[:per_hour])], ['PULSE', commas(m[:pulse])]]
+      rows << ['ROOM', m[:room].to_s] if m[:show][:room]
+      rows << ['SILVER', commas(m[:silver])] if m[:show][:silver]
+      rows << ['BOUNTY', commas(m[:bounty])] if m[:show][:bounty]
+      rows << ['FAVOR', commas(m[:favor])] if m[:favor]
+      rows.each_with_index do |(name, value), i|
+        y = 6 + 15 * i
+        label(l, 96, y, 50, 14, name, CAPTION, size: 9, strong: true)
+        label(l, 130, y, 64, 14, value, VALUE, align: :end, size: 11)
+      end
+
+      VITALS.each_with_index do |(key, name), i|
+        cur, max = m[key]
+        frac = max.to_i.positive? ? cur.to_f / max : 0
+        pill(l, src, 96, 118 + 16 * i, 98, frac, key, name, "#{cur}/#{max}")
+      end
+
+      pill_rows.each_with_index do |row, i|
+        y = PILL_TOP + 17 * i
+        case row
+        when :mind then pill(l, src, 6, y, 188, m[:mind_value].to_f / 100, :mind, 'MIND', m[:mind_text])
+        when :stance then pill(l, src, 6, y, 188, m[:stance_value].to_f / 100, :stance, 'STANCE', m[:stance_text])
+        when :encumbrance
+          pill(l, src, 6, y, 188, m[:enc_value].to_f / 100, :burden, 'ENCUMBRANCE', m[:enc_text])
+        end
+      end
+
+      meter_rows(m).each_with_index do |row, i|
+        y = meter_top + 25 * i
+        case row
+        when :tp then meter(l, src, 6, y, 188, m[:tp_value].to_f / 100, :gold, 'EXP', m[:tp_text])
+        when :atp
+          meter(l, src, 6, y, 188, 1.0 - m[:atp_next].to_f / 50_000, :atp, "ATP #{m[:atp_total]}",
+                "#{commas(m[:atp_next])} to next")
+        when :percentcap
+          meter(l, src, 6, y, 188, m[:percentcap].to_f / 100, :gold, 'CAPPED', format('%.2f%%', m[:percentcap].to_f))
+        when :resources
+          weekly, total = m[:resources]
+          meter(l, src, 6, y, 90, weekly.to_f / 50_000, :mana, 'WEEKLY', commas(weekly))
+          meter(l, src, 104, y, 90, total.to_f / 200_000, :mana, 'TOTAL', commas(total))
+        when :essence
+          meter(l, src, 6, y, 188, m[:essence].to_f / 5, :essence, 'ESSENCE', "#{m[:essence]}/5")
+        end
+      end
+
+      BODY.each do |area, (name, cx, cy)|
+        l << { kind: :region, key: area, x1: cx - 6, y1: cy - 6, x2: cx + 6, y2: cy + 6,
+               label: "cure #{name}", activates: true }
+      end
+      l
+    end
+
+    # One pixel taller than the bar: WebUI's hidden screen-reader line sits just
+    # below the page, and an exact fit would scroll by that pixel
+    def self.page_size(m)
+      s = m[:scale].to_f
+      [(WIDTH * s).ceil, (height(m) * s).ceil + 1]
+    end
+
+    def self.render(ui, m, src, events)
+      return ui.text(key: 'wait', content: 'Waiting for the game...') unless m
+
+      ui.presentation(always_on_top: true) if m[:on_top]
+      ui.composite(key: 'bar', width: WIDTH, height: height(m), scale: m[:scale].to_f, clip_layers: true,
+                   layers: layers(m, src), on: { region_activate: proc { |ev| events << [:cure, ev.payload[:region]] } })
+    end
+
+    # --- runtime ------------------------------------------------------------
+
+    def self.msg(text) = Lich::Messaging.mono(Lich::Messaging.xml_encode("[#{Script.current.name}] #{text}"))
+
+    def self.settings = UberBarEO.settings
+
+    def self.debug(text)
+      echo(text) if settings['display-debug']
+    end
+
+    # Load Lich's WebUI and check it can open windows here
+    # @return [Boolean]
+    def self.available?
+      unless defined?(Lich::API) && Lich::API.respond_to?(:webui_page)
+        begin
+          require File.join(LIB_DIR, 'api', 'webui')
+        rescue LoadError => e
+          msg "This Lich has no WebUI window support (needs Lich 5.25.0 or newer): #{e.message}"
+          return false
+        end
+      end
+      return true if Lich::WebUI.presentation_enabled?
+
+      msg 'WebUI windows are turned off in this Lich session.'
+      false
+    end
+
+    # Entry point for ;uberbar_eo webui [setup]
+    # @param args [Array<String>] arguments after "webui"
+    # @return [void]
+    def self.start(args)
+      return unless available?
+
+      args.first.to_s.casecmp?('setup') ? setup : run
+    end
+
+    # Change the settings in a WebUI form
+    def self.setup
+      fields = SETUP_HELP.map { |k, v| { key: k, type: :checkbox, label: v, group: 'Show' } }
+      fields << { key: 'silent-check-interval', type: :number_input, label: 'Seconds between quiet checks',
+                  min: 10, max: 3600, group: 'Window' }
+      fields << { key: 'webui-scale', type: :number_input, label: 'Size (1 = 200 pixels wide)', min: 0.5, max: 4,
+                  step: 0.05, group: 'Window' }
+      fields << { key: 'webui-on-top', type: :checkbox, label: 'Keep above other windows', group: 'Window' }
+      result = Lich::WebUI::SettingsForm.edit(owner: Script.current, id: 'uberbar_setup', title: 'UberBar settings',
+                                              values: settings.slice(*fields.map { |f| f[:key] }), fields: fields,
+                                              tabbed: true)
+      return msg('No changes.') unless result
+
+      settings.merge!(result)
+      CharSettings[:settings] = settings
+      msg "Saved. Restart #{$lich_char}#{Script.current.name} if it is running."
+    end
+
+    # Quiet EXP / RESOURCE checks, as the dialog does them
+    def self.periodic_checks
+      UberBarEO.perform_periodic_checks(@asc)
+      @resources_known = UberBarEO.profession_resource_available?
+    rescue StandardError => e
+      debug "periodic check failed: #{e.message}"
+    end
+
+    # Experience pulse bookkeeping, shared with the dialog (Today, AVG/Hr, Pulse)
+    def self.experience_tick
+      @exp[:current_time] = Time.now
+      UberBarEO.check_experience_changes(@char, @exp, @asc, @capped, @first_pulse, NULL_BUILDERS)
+      @first_pulse = false
+    end
+
+    def self.wounds
+      BODY.keys.to_h { |area| [area, [Wounds.send(area).to_i, Scars.send(area).to_i]] }
+    rescue StandardError
+      {}
+    end
+
+    def self.room_id
+      Room.current&.id
+    rescue StandardError
+      nil
+    end
+
+    # Everything the window shows; it redraws only when this changes
+    # @return [Hash]
+    def self.snapshot
+      s = settings
+      mind = XMLData.mind_text.to_s
+      mind += " (#{Experience.fxp_current}/#{Experience.fxp_max})" if s['display-fxp']
+      {
+        scale: s['webui-scale'].to_f, on_top: s['webui-on-top'] ? true : false,
+        show: { room: s['display-room'], silver: s['display-silver'], bounty: s['display-bounty'],
+                atp: s['display-atp'], tp: s['display-tp'], percentcap: s['display-percentcap'] },
+        today: UserVars.uberbar_xp_per_day.to_i, per_hour: @exp[:per_hour], pulse: @exp[:last_pulse] + @asc[:pulse],
+        room: s['display-room'] ? room_id : nil,
+        silver: s['display-silver'] ? UberBarEO.daily_silvers : 0,
+        bounty: s['display-bounty'] ? UberBarEO.bounty_points : 0,
+        favor: s['display-favor'] && Society.status.to_s =~ /Voln/ ? Resources.voln_favor.to_i : nil,
+        health: [Char.health, Char.max_health], mana: [Char.mana, Char.max_mana],
+        stamina: [Char.stamina, Char.max_stamina], spirit: [Char.spirit, Char.max_spirit],
+        atp_next: @asc[:next_atp], atp_total: @asc[:total_points], tp_value: @exp[:value], tp_text: @exp[:text],
+        mind_value: XMLData.mind_value.to_i, mind_text: mind,
+        stance_value: XMLData.stance_value.to_i, stance_text: XMLData.stance_text.to_s,
+        enc_value: XMLData.encumbrance_value.to_i, enc_text: XMLData.encumbrance_text.to_s,
+        percentcap: s['display-percentcap'] ? (Experience.txp.to_f / 7_572_500 * 100).round(2) : nil,
+        resources: s['display-resources'] && @resources_known ? [Resources.weekly.to_i, Resources.total.to_i] : nil,
+        essence: s['display-shadow-essence'] && Stats.prof == 'Sorcerer' ? Resources.shadow_essence.to_i : nil,
+        wounds: wounds
+      }
+    end
+
+    # Open the window and keep it up to date until it is closed or the script ends
+    def self.run
+      @asc = UberBarEO.new_ascension_state
+      @exp = UberBarEO.new_experience_state
+      @char = UberBarEO.new_character_state
+      @capped = Stats.level == 100
+      @first_pulse = true
+      UberBarEO.reset_daily_experience
+      @resources_known = UberBarEO.profession_resource_available?
+
+      owner = Script.current
+      dir = File.join(DATA_DIR, 'uberbar_webui')
+      names = Art.ensure(dir)
+      prefix = Lich::WebUI.service.register_files("uberbar_webui_#{Char.name.to_s.gsub(/[^A-Za-z0-9_-]/, '')}",
+                                                  dir, owner: owner)
+      self.art = names.transform_values { |n| prefix + n }
+
+      events = Queue.new
+      experience_tick
+      self.model = snapshot
+      page = Lich::API.webui_page(owner: owner, id: 'uberbar', title: Char.name.to_s,
+                                  props: { bare: true, theme: :dark, size: page_size(model) },
+                                  on: { close: proc { events << [:close] } }) do |ui|
+        UberBarEO::WebUI.render(ui, UberBarEO::WebUI.model, UberBarEO::WebUI.art, events)
+      end
+      Lich::API.webui_refresh(page)
+      Lich::API.webui_start
+      unless Lich::API.webui_open(page: page)
+        msg 'Could not open the window. The reason is in the Lich log (look for "unable to open WebUI window").'
+        return
+      end
+
+      loop do
+        ev = events.pop(timeout: 0.25)
+        if ev
+          break if ev[0] == :close
+
+          name = BODY.dig(ev[1], 0)
+          put "cure #{name}" if ev[0] == :cure && name
+          next
+        end
+        next if Script.running?('go2')
+
+        if UberBarEO.needs_periodic_update?(settings, @asc[:last_check], settings['silent-check-interval'])
+          @asc[:last_check] = Time.now.to_i
+          periodic_checks
+        end
+        experience_tick
+        fresh = snapshot
+        next if fresh == model
+
+        self.model = fresh
+        Lich::API.webui_refresh(page)
+      end
+    ensure
+      begin
+        Lich::WebUI.close(page) if page
+      rescue StandardError
+        nil
+      end
+    end
+  end
+end
+
 # Handle command-line interface
 if Script.current.vars[1] =~ /help/
   script_version = (Script.list.find { |s| s.name == Script.current.name }.inspect)[/version: (\d+\.\d+\.\d+)/i, 1]
@@ -1439,6 +2119,10 @@ if Script.current.vars[1] =~ /help/
     "",
     "  Creates a Wrayth window with injury panel, vitals, and other useful information.",
     "  In Saga, injuries and scars are listed as text in place of the injury panel.",
+    "",
+    "     #{$lich_char}#{Script.current.name} webui           - Opens the bar in its own WebUI window instead " \
+      "(any frontend, Lich 5.25.0+); click a body part to CURE it",
+    "     #{$lich_char}#{Script.current.name} webui setup     - Change these settings in a WebUI form",
     "",
     "  Configuration options are below:",
     "",
@@ -1457,6 +2141,8 @@ if Script.current.vars[1] =~ /help/
     "     --display-loudxp=<on|off>        - Turns on/off loud exp pulses",
     "     --display-debug=<on|off>         - Turns on/off debug messaging",
     "     --silent-check-interval=<NUMBER> - Delay in seconds between checking EXP and/or RESOURCE",
+    "     --webui-scale=<0.5-4>            - Size of the WebUI window (1 = 200 pixels wide)",
+    "     --webui-on-top=<on|off>          - Keep the WebUI window above other windows",
     "",
     "  Disabling atp, tp, fxp, percentcap will prevent periodic EXPERIENCE checks",
     "  Disabling favor, resources, & shadow-essence will prevent periodic RESOURCE checks",
@@ -1469,6 +2155,9 @@ if Script.current.vars[1] =~ /help/
 
 elsif Script.current.vars[1] =~ /list/
   echo JSON.pretty_generate(CharSettings[:settings])
+
+elsif Script.current.vars[1].to_s.casecmp?('webui')
+  UberBarEO::WebUI.start(Script.current.vars[2..].to_a)
 
 elsif Script.current.vars[1]
   UberBarEO.set_vars
