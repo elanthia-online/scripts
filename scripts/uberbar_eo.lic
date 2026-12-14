@@ -7,7 +7,8 @@
 
   WebUI adds a clickable doll, experience bonus indicators, and a resizable
   window with a background picker. Saga and WebUI show roundtime and cast
-  roundtime. Use scripts/customuberbarwebuidoll.png for a custom doll.
+  roundtime. Optional scripts/customuberbarwebuidoll.png must be 1060x1484
+  with the figure aligned to the built-in body-part positions.
   Silver and bounty totals can use bank, ledger, or hud_bounty.
 
   Commands:
@@ -28,18 +29,14 @@
   Game: gemstone
   Required: Lich >= 5.11.0 (WebUI requires 5.25.0 or later and enabled presentation)
   Tags: uberbar, bar, vitals, paperdoll, experience, saga, webui
-  Version: 2.5
+  Version: 2.5.0
 
   Recently changed:
-    v2.5 (2026-12-14)
-      - Click a wound or scar in the native Saga panel to send CURE for that area.
-
-    v2.4 (2026-12-14)
-      - Added separate roundtime and cast roundtime countdowns to Saga and WebUI.
-
-    v2.3 (2026-12-14)
-      - Added Saga's native vitals, injuries and scars, plus the optional UberBar WebUI.
-      - Ported custom doll art, resize and geometry preferences, backgrounds, and XP bonus indicators.
+    v2.5.0 (2026-12-14)
+      - Added native Saga vitals, clickable wounds and scars, and an optional UberBar WebUI.
+      - Added roundtime and cast roundtime countdowns to Saga and WebUI.
+      - Added WebUI doll art, resize and geometry preferences, backgrounds, and XP bonus indicators.
+      - Kept background resource and experience reports quiet while forwarding unrelated frontend updates.
 
   History:
   v2.1.0 (2026-01-13)
@@ -141,7 +138,8 @@ require 'json'
 module UberBarEO
   # Drop constants from an earlier run in this Lich session so edits take effect
   %i[VERSION DEFAULT_SETTINGS WEBUI_LEGACY_KEYS BODY_AREAS BODY_AREA_ORDER BODY_AREA_TEXT_ORDER
-     EXP_REPORT_START EXP_REPORT_LINE RESOURCE_REPORT_START RESOURCE_REPORT_LINE REPORT_PROMPT].each do |name|
+     EXP_REPORT_START EXP_REPORT_LINE RESOURCE_REPORT_START RESOURCE_REPORT_LINE RESOURCE_CAPTURE_START
+     REPORT_PROMPT REPORT_PROMPT_ELEMENT].each do |name|
     remove_const(name) if const_defined?(name, false)
   end
 
@@ -226,7 +224,7 @@ module UberBarEO
     'off' => false, 'false' => false, 'no' => false
   }.freeze
 
-  VERSION = '2.5'.freeze
+  VERSION = '2.5.0'.freeze
   WEBUI_LEGACY_KEYS = %w[scale on-top auto-resize background window].freeze
 
   # Default settings configuration
@@ -582,10 +580,22 @@ module UberBarEO
   end
 
   EXP_REPORT_START = /^\s*Level:\s*\d+\s+Fame:/i.freeze
-  EXP_REPORT_LINE = /^\s*(?:Experience:\s*[\d,]+\s+Field Exp:|Ascension Exp:|Total Exp:|Long-Term Exp:|Exp (?:to next TP|until lvl):|PTPs\/MTPs:|Your mind is\b|Your recent adventures echo powerfully in your mind\.|You currently are enlightened, earning \+50% base experience until\b|You have been experiencing the Wisdom of the Ages\b)/i.freeze
+  EXP_REPORT_LINE = %r{
+    ^\s*(?:
+      Experience:\s*[\d,]+\s+Field\ Exp:|Ascension\ Exp:|Total\ Exp:|Long-Term\ Exp:|
+      Exp\ (?:to\ next\ TP|until\ lvl):|PTPs/MTPs:|Your\ mind\ (?:is\b|can't\ take\ much\ more\ of\ this!)|
+      Your\ recent\ adventures\ echo\ powerfully\ in\ your\ mind\.|
+      You\ feel\ a\ strange\ sense\ of\ serenity\ and\ find\ that\ you\ are\ able\ to\ reflect\ on\ recent\ events\b|
+      You\ feel\ a\ heightened\ understanding\ of\ events\ around\ you\.|
+      You\ currently\ are\ enlightened,\ earning\ \+\d+%\ base\ experience\ until\b|
+      You\ have\ been\ experiencing\ the\ Wisdom\ of\ the\ Ages\b
+    )
+  }ix.freeze
   RESOURCE_REPORT_START = /^Health:\s*[\d,]+\/[\d,]+\s+Mana:\s*[\d,]+\/[\d,]+\s+Stamina:/i.freeze
   RESOURCE_REPORT_LINE = /^(?:[\w' ]+:\s*[\d,]+\/[\d,]+ \(Weekly\)\s+[\d,]+\/[\d,]+ \(Total\)|Suffused [\w' ]+:\s*[\d,]+|Voln Favor:\s*[-\d,]+|Covert Arts Charges:\s*[\d,]+\/200|Accumulated Shadow Essence:\s*\d+)\s*$/i.freeze
+  RESOURCE_CAPTURE_START = /(?:^Health:\s*[\d,]+\/.*\bMana:|<dialogData\b[^>]*\bid=['"]resources['"])/i.freeze
   REPORT_PROMPT = /<prompt\b/.freeze
+  REPORT_PROMPT_ELEMENT = %r{<prompt\b[^>]*(?:/>|>[^<]*</prompt>)}.freeze
 
   def self.report_text(line)
     line.gsub(/<(?:pushBold|popBold)\s*\/>/, '')
@@ -593,38 +603,49 @@ module UberBarEO
 
   def self.capture_report(command, start_pattern, detail_pattern)
     hook = "#{Script.current.name}_uberbar_#{command}"
+    capture_start = command == 'resource' ? RESOURCE_CAPTURE_START : start_pattern
     in_report = false
+    prompt_lock = Mutex.new
+    prompt_seen = false
+    prompt_ready = ConditionVariable.new
     # The capture observer reads the original chunk before the ordinary hooks.
-    # Preserve markup, prompts, and text outside the report.
+    # Keep unrelated game text and markup, including markup beside the prompt.
     filter = proc do |chunk|
-      visible = chunk.each_line.reject do |line|
-        if REPORT_PROMPT.match?(line)
-          in_report = false
-          next false
-        end
+      visible = chunk.each_line.filter_map do |line|
         text = report_text(line)
-        next false if text.include?('<')
-
         starts = start_pattern.match?(text)
-        in_report ||= starts
-        starts || (in_report && detail_pattern.match?(text))
+        in_report ||= starts || capture_start.match?(line)
+        if in_report && REPORT_PROMPT.match?(line)
+          in_report = false
+          prompt_lock.synchronize do
+            prompt_seen = true
+            prompt_ready.signal
+          end
+          remaining = line.sub(REPORT_PROMPT_ELEMENT, '')
+          next remaining unless remaining.strip.empty?
+          next
+        end
+        next if in_report && !text.include?('<') && (starts || text.strip.empty? || detail_pattern.match?(text))
+
+        line
       end.join
       visible unless visible.empty?
     end
 
     options = { silent: true, quiet: false, use_fput: false }
-    # Resource replies can begin with the native dialog or a vitals line
-    # containing inline bold tags.
-    capture_start = command == 'resource' ? /(?:^Health:\s*[\d,]+\/.*\bMana:|<dialogData\b[^>]*\bid=['"]resources['"])/i : start_pattern
-    if Lich::Util.respond_to?(:capture_command)
-      DownstreamHook.add(hook, filter, persist: false)
-      result = Lich::Util.capture_command(command, capture_start, REPORT_PROMPT, **options)
-      result.lines if result.complete?
-    else
-      DownstreamHook.add(hook, filter)
-      lines = Lich::Util.issue_command(command, capture_start, REPORT_PROMPT, **options)
-      lines if REPORT_PROMPT.match?(lines.last.to_s)
-    end
+    reply = if Lich::Util.respond_to?(:capture_command)
+              DownstreamHook.add(hook, filter, persist: false)
+              result = Lich::Util.capture_command(command, capture_start, REPORT_PROMPT, **options)
+              result.lines if result.complete?
+            else
+              DownstreamHook.add(hook, filter)
+              lines = Lich::Util.issue_command(command, capture_start, REPORT_PROMPT, **options)
+              lines if REPORT_PROMPT.match?(lines.last.to_s)
+            end
+    # The capture can return before the same chunk reaches the filter. Keep
+    # the hook through that prompt unless another hook dropped it first.
+    prompt_lock.synchronize { prompt_ready.wait(prompt_lock, 0.25) unless prompt_seen } if reply
+    reply
   ensure
     DownstreamHook.remove(hook) if hook
   end
@@ -643,7 +664,7 @@ module UberBarEO
     atp_total = report[/\bATPs:\s*([\d,]+)/i, 1]
     updates[:next_atp] = atp_next.delete(',').to_i if atp_next
     updates[:total_points] = atp_total.delete(',').to_i if atp_total
-    updates[:scroll_until] = WebUI.scroll_expiry(report) if bonuses
+    updates[:exp_scroll] = WebUI.parse_exp_scroll(report) if bonuses
     updates
   end
 
@@ -1282,7 +1303,7 @@ module UberBarEO
   end
 
   def self.saga_bonus_text(asc_state)
-    active = Array(WebUI.exp_bonuses(asc_state[:scroll_until])).filter_map { |_, label, lit, _| label if lit }
+    active = Array(WebUI.exp_bonuses(asc_state[:exp_scroll])).filter_map { |_, label, lit, _| label if lit }
     active.empty? ? 'XP bonuses: None detected' : "XP bonuses: #{active.join(', ')}"
   end
 
@@ -1635,7 +1656,7 @@ module UberBarEO
       'display-resources'      => 'Profession resource bars',
       'display-shadow-essence' => 'Shadow essence bar (sorcerers)',
       'display-percentcap'     => 'Percent capped bar',
-      'display-bonuses'        => 'Lumnis, Fash\'lo\'nae, RPA and 50% scroll chips',
+      'display-bonuses'        => 'Lumnis, Fash\'lo\'nae, RPA and experience scroll chips',
       'display-loudxp'         => 'Echo each experience pulse',
       'display-debug'          => 'Debug messages'
     }.freeze
@@ -1773,8 +1794,19 @@ module UberBarEO
         f
       end
 
-      # Writes any missing art into dir and returns the file names. A doll
-      # image, when given and present, is copied in beside them.
+      PNG_SIGNATURE = ([137].pack('C') + "PNG\r\n\x1a\n".b).freeze
+
+      def self.doll_dimensions(path)
+        header = File.binread(path, 24)
+        return unless header.bytesize == 24 && header.start_with?(PNG_SIGNATURE) &&
+                      header.byteslice(8, 8) == [13, 'IHDR'].pack('Na4')
+
+        header.byteslice(16, 8).unpack('N2')
+      rescue SystemCallError
+        nil
+      end
+
+      # Writes any missing art and copies optional doll art that fits the hotspots.
       def self.ensure(dir, doll: nil)
         require 'fileutils'
         FileUtils.mkdir_p(dir)
@@ -1798,10 +1830,14 @@ module UberBarEO
           end
         end
         if doll && File.file?(doll)
-          copy = File.join(dir, UberBarEO::WebUI::DOLL_FILE)
-          fresh = File.exist?(copy) && File.size(copy) == File.size(doll) && File.mtime(copy) >= File.mtime(doll)
-          FileUtils.cp(doll, copy) unless fresh
-          names[:doll] = UberBarEO::WebUI::DOLL_FILE
+          if doll_dimensions(doll) == DOLL_SIZE
+            copy = File.join(dir, DOLL_FILE)
+            fresh = File.exist?(copy) && File.size(copy) == File.size(doll) && File.mtime(copy) >= File.mtime(doll)
+            FileUtils.cp(doll, copy) unless fresh
+            names[:doll] = DOLL_FILE
+          elsif block_given?
+            yield
+          end
         end
         names
       end
@@ -1814,8 +1850,7 @@ module UberBarEO
           w.times { |x| raw << yield(x, y).pack('C4') }
         end
         chunk = ->(t, d) { [d.bytesize].pack('N') + t + d + [Zlib.crc32(t + d)].pack('N') }
-        signature = [137].pack('C') + "PNG\r\n\x1a\n".b
-        data = signature + chunk.('IHDR', [w, h, 8, 6, 0, 0, 0].pack('NNCCCCC')) +
+        data = PNG_SIGNATURE + chunk.('IHDR', [w, h, 8, 6, 0, 0, 0].pack('NNCCCCC')) +
                chunk.('IDAT', Zlib::Deflate.deflate(raw, 9)) + chunk.('IEND', ''.b)
         tmp = "#{path}.tmp"
         File.binwrite(tmp, data)
@@ -2253,6 +2288,7 @@ module UberBarEO
       respond '  --on-top=on|off                      keep the bar above other windows'
       respond '  --auto-resize=on|off                 scale the bar to fit the window as you resize it'
       respond '  --background=#rrggbb                 background color (or click BG in the corner)'
+      respond '  Optional custom doll art must be a 1060x1484 PNG aligned with the built-in body positions.'
       respond ''
       respond '  Quiet EXPERIENCE checks run when ATP, TP, field XP, percent capped, or XP bonuses are visible.'
       respond '  Turning off favor, resources and shadow-essence stops the quiet RESOURCE checks.'
@@ -2317,20 +2353,21 @@ module UberBarEO
 
     # --- game state, ported from uberbar_eo ---------------------------------
 
-    # "+50% base experience until 1/4/2027 at 11:13 elven time standard" (US Eastern).
-    EXP_SCROLL_RX = %r{You currently are enlightened, earning \+50% base experience until (\d{1,2})/(\d{1,2})/(\d{4}) at (\d{1,2}):(\d{2}) elven time standard\.}
+    # The game reports the expiration in US Eastern time.
+    EXP_SCROLL_RX = %r{You currently are enlightened, earning \+(\d+)% base experience until (\d{1,2})/(\d{1,2})/(\d{4}) at (\d{1,2}):(\d{2}) elven time standard\.}
 
-    def self.scroll_expiry(line)
+    def self.parse_exp_scroll(line)
       match = EXP_SCROLL_RX.match(line)
       return unless match
 
-      month, day, year, hour, minute = match.captures.map(&:to_i)
-      begin
+      percent, month, day, year, hour, minute = match.captures.map(&:to_i)
+      expires = begin
         require 'tzinfo'
         TZInfo::Timezone.get('America/New_York').local_time(year, month, day, hour, minute).getlocal
       rescue LoadError, StandardError
         Time.new(year, month, day, hour, minute)
       end
+      [percent, expires]
     end
 
     def self.countdown(seconds)
@@ -2341,11 +2378,11 @@ module UberBarEO
       "#{[seconds / 60, 1].max}m"
     end
 
-    # Lumnis, Fash'lo'nae, RPA and the 50% scroll. eexp_sagapanel (or
+    # Lumnis, Fash'lo'nae, RPA and the experience scroll. eexp_sagapanel (or
     # exp_sagapanel) reads them from Saga's stream; while it runs we use its
     # values. Otherwise the stage and tutelage it saved in lichwindows.yaml
     # stand in, RPA is unknown, and the scroll comes from our own EXP check.
-    def self.exp_bonuses(scroll_until)
+    def self.exp_bonuses(exp_scroll)
       d = {}
       if defined?(ExpPanel) && (Script.running?('eexp_sagapanel') || Script.running?('exp_sagapanel'))
         live = ExpPanel.instance_variable_get(:@data)
@@ -2356,22 +2393,23 @@ module UberBarEO
         d = { lumnis_stage: saved['lumnis_stage'], lumnis_stage_num: saved['lumnis_stage_num'],
               fashlonae_state: saved['fashlonae'] }
       end
-      d[:exp_scroll_expires_at] ||= scroll_until
       now = Time.now
       stage = d[:lumnis_stage]
       num = d[:lumnis_stage_num]
       reset = d[:lumnis_reset_at].is_a?(Time) ? ", resets in #{countdown((d[:lumnis_reset_at] - now).to_i)}" : ''
       lum_tip = stage ? "Gift of Lumnis: #{stage}#{" (x#{num})" if num}#{reset}" : 'Gift of Lumnis: unknown (run eexp_sagapanel)'
       fash = d[:fashlonae_state]
-      scroll = d[:exp_scroll_expires_at]
+      # Only the local EXP reply includes the percentage. The optional
+      # panel's legacy data only tracks the expiration of 50% scrolls.
+      percent, scroll = exp_scroll || [50, d[:exp_scroll_expires_at]]
       scroll = nil unless scroll.is_a?(Time) && scroll > now
       rpa = d.key?(:rpa) ? d[:rpa] : nil
       [
         [:lum, num ? "LUM x#{num}" : 'LUM', !num.nil? || stage == 'Active', lum_tip],
         [:fash, 'FASH', fash == 'active', "Fash'lo'nae's Tutelage: #{fash ? fash.capitalize : 'unknown'}"],
         [:rpa, 'RPA', rpa == true, rpa.nil? ? 'RPA: unknown (shown while eexp_sagapanel runs)' : "RPA: #{rpa ? 'active' : 'off'}"],
-        [:scroll, '50%', !scroll.nil?,
-         scroll ? "50% exp scroll: until #{scroll.strftime('%m/%d %-I:%M%P')} (#{countdown((scroll - now).to_i)} left)" : '50% exp scroll: none']
+        [:scroll, scroll ? "#{percent}%" : 'XP', !scroll.nil?,
+         scroll ? "#{percent}% exp scroll: until #{scroll.strftime('%m/%d %-I:%M%P')} (#{countdown((scroll - now).to_i)} left)" : 'Experience scroll: none']
       ]
     rescue StandardError => e
       debug "exp bonuses: #{e.message}"
@@ -2408,7 +2446,7 @@ module UberBarEO
       {
         scale: s['scale'].to_f, on_top: s['on-top'] ? true : false, window: @window,
         background: s['background'], bg_menu: @bg_menu ? true : false, roundtimes: roundtimes,
-        bonuses: s['display-bonuses'] ? exp_bonuses(@asc[:scroll_until]) : nil,
+        bonuses: s['display-bonuses'] ? exp_bonuses(@asc[:exp_scroll]) : nil,
         show: { room: s['display-room'], silver: s['display-silver'], bounty: s['display-bounty'],
                 atp: s['display-atp'], tp: s['display-tp'], percentcap: s['display-percentcap'] },
         today: UserVars.uberbar_xp_per_day.to_i, per_hour: @exp[:per_hour], pulse: @exp[:last_pulse] + @asc[:pulse],
@@ -2440,7 +2478,9 @@ module UberBarEO
 
       owner = Script.current
       dir = File.join(DATA_DIR, 'uberbar_webui')
-      names = Art.ensure(dir, doll: File.join(SCRIPT_DIR, DOLL_FILE))
+      names = Art.ensure(dir, doll: File.join(SCRIPT_DIR, DOLL_FILE)) do
+        msg "Custom doll must be a #{DOLL_SIZE.join('x')} PNG. Showing the built-in figure."
+      end
       prefix = Lich::WebUI.service.register_files("uberbar_eo_#{Char.name.to_s.gsub(/[^A-Za-z0-9_-]/, '')}",
                                                   dir, owner: owner)
       self.art = names.transform_values { |n| prefix + n }
