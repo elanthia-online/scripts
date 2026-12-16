@@ -136,10 +136,11 @@ module ::Lich
             # a curly apostrophe (UTF-8 bytes) and a stray Latin-1 byte, as Net::HTTP returns them
             apostrophe = [0x2019].pack("U")
             header = "for when you#{apostrophe}re away ".b + [0xE9].pack("C")
-            captured = GUI.capture_output { GUI.mono(header) }
-            expect(captured.map(&:encoding).uniq).to eq([Encoding::UTF_8])
-            expect(captured.all?(&:valid_encoding?)).to be(true)
-            expect(captured.first).to include("you#{apostrophe}re away ?")
+            GUI.mono(header)
+            logged = GUI.instance_variable_get(:@log)
+            expect(logged.map(&:encoding).uniq).to eq([Encoding::UTF_8])
+            expect(logged.all?(&:valid_encoding?)).to be(true)
+            expect(logged.first).to include("you#{apostrophe}re away ?")
             GUI.append_log(header)
             expect(GUI.instance_variable_get(:@log).last).to be_valid_encoding
           end
@@ -150,10 +151,9 @@ module ::Lich
             GUI.instance_variable_set(:@log, [])
             GUI.instance_variable_set(:@alive, true)
             GUI.instance_variable_set(:@script_thread, Thread.current)
-            captured = GUI.capture_output { Log.mono("<b>go2.lic</b> (repo: elanthia-online)") }
-            expect(captured).to eq(["go2.lic (repo: elanthia-online)"])
+            Log.mono("<b>go2.lic</b> (repo: elanthia-online)")
             Log.mono("installed &lt;go2&gt;")
-            expect(GUI.instance_variable_get(:@log)).to eq(["installed <go2>"])
+            expect(GUI.instance_variable_get(:@log)).to eq(["go2.lic (repo: elanthia-online)", "installed <go2>"])
             expect(game_output).not_to include("go2")
           ensure
             GUI.instance_variable_set(:@alive, false)
@@ -210,6 +210,79 @@ module ::Lich
             it "keeps the search box key when an empty search is submitted with no filter applied" do
               expect { GUI.perform(:filter, :script, "") }
                 .not_to(change { GUI.instance_variable_get(:@input_generation)[:script] })
+            end
+          end
+
+          describe "notes on select" do
+            before(:each) do
+              Details.clear_cache!
+              GUI.reset_state!
+              GUI.instance_variable_set(:@manifests, { "elanthia-online" => Repo.manifest(Repo.lookup("elanthia-online")) })
+              GUI.rebuild_assets
+            end
+
+            def key_for(file) = GUI.asset_key("elanthia-online", file)
+
+            it "starts on the Scripts tab with a hint instead of the old Info prompt" do
+              expect(GUI::TAB_NAMES.index("Scripts")).to eq(2)
+              expect(GUI.instance_variable_get(:@info)[:script]).to eq("Click a script to see its notes")
+            end
+
+            it "shows the selected script's version, author, tags and header once the queue is empty" do
+              GUI.perform(:select, :script, [key_for("noop.lic")])
+              expect(GUI.instance_variable_get(:@info)[:script]).to eq("Click a script to see its notes")
+              GUI.show_wanted_details
+              notes = GUI.instance_variable_get(:@info)[:script]
+              expect(notes).to start_with("noop.lic (repo: elanthia-online, type: script, modified:")
+              expect(notes).to include("version: 1.0\nauthor: elanthia-online\ntags: testing")
+              expect(notes).to be_valid_encoding
+            end
+
+            it "fetches notes only for the last of several quick selections" do
+              expect(Details).to receive(:text).once.and_call_original
+              GUI.perform(:select, :script, [key_for("go2.lic")])
+              GUI.perform(:select, :script, [key_for("noop.lic")])
+              GUI.show_wanted_details
+              expect(GUI.instance_variable_get(:@info)[:script]).to start_with("noop.lic")
+            end
+
+            it "says when the notes can't be loaded" do
+              GUI.perform(:select, :script, [key_for("go2.lic")])
+              GUI.show_wanted_details
+              expect(GUI.instance_variable_get(:@info)[:script]).to end_with("couldn't load the notes (404 Not Found)")
+            end
+
+            it "goes back to the hint when the selection is cleared" do
+              GUI.perform(:select, :script, [key_for("noop.lic")])
+              GUI.show_wanted_details
+              GUI.perform(:select, :script, [])
+              GUI.show_wanted_details
+              expect(GUI.instance_variable_get(:@info)[:script]).to eq("Click a script to see its notes")
+            end
+
+            it "logs search counts instead of writing them into the notes panel" do
+              GUI.perform(:select, :script, [key_for("noop.lic")])
+              GUI.show_wanted_details
+              notes = GUI.instance_variable_get(:@info)[:script]
+              GUI.perform(:filter, :script, "noop")
+              expect(GUI.instance_variable_get(:@info)[:script]).to eq(notes)
+              expect(GUI.instance_variable_get(:@log).last).to include("matching 'noop' by name or tag")
+            end
+
+            it "has Version and Author columns on Scripts only, and sorts Updated by age" do
+              expect(GUI.asset_columns(:script).map { |c| c[:key] })
+                .to eq(%w[name repo version author updated installed modified tags])
+              expect(GUI.asset_columns(:data).map { |c| c[:key] }).to eq(%w[name repo updated installed modified tags])
+              rows = GUI.asset_rows(GUI.instance_variable_get(:@assets)[:script], :script)
+              go2 = rows.find { |r| r[:cells]["name"] == "go2.lic" }
+              expect(go2[:cells]["version"]).to eq("1.26")
+              # cut to 30 characters in the cell; the notes panel shows it in full
+              expect(go2[:cells]["author"]).to eq("Tillmen (tillmen@lichprojec...")
+              expect(go2[:sort_cells]["updated"]).to be_a(Integer)
+              ages = rows.map { |r| r[:sort_cells]["updated"] }
+              expect(ages).to all(be >= 0)
+              data_rows = GUI.asset_rows(GUI.instance_variable_get(:@assets)[:data], :data)
+              expect(data_rows.first[:cells].keys).not_to include("version", "author")
             end
           end
 

@@ -23,7 +23,7 @@
     ;jinx auto-update follows the default repo too; add --all to update each asset from the repo it came from
     GUI now opens in Lich's WebUI window instead of GTK (the GTK GUI is removed)
     the GUI needs Lich 5.27.0 or later; on older Lich ;jinx gui says to update, and every command still works
-    the GUI no longer closes when showing info for a script whose description has accented or curly characters
+    the GUI no longer closes on notes that contain accented or curly characters
     ;force jinx commands run while the GUI is open print in the game window instead of the GUI log
   0.9.0 (2026-12-16)
     click a script in ;jinx gui to see its notes right away (no more Info button)
@@ -2271,10 +2271,9 @@ module ::Lich
           @asset_index = { script: {}, data: {} }
           @filter = { script: "", data: "" }
           @selected = { script: nil, data: nil }
-          @info = {
-            script: "Select a script and click Info to see details",
-            data: "Select a data file and click Info to see details"
-          }
+          # tabs whose selection changed and whose notes still need showing
+          @details_wanted = {}
+          @info = { script: notes_placeholder(:script), data: notes_placeholder(:data) }
           @view = nil
         end
 
@@ -2290,6 +2289,9 @@ module ::Lich
           while @alive
             command = @commands.pop(timeout: PUBLISH_INTERVAL)
             perform(*command) if command
+            # only once the queue is empty, so a burst of selections (arrowing
+            # down the table) fetches notes for the last row only
+            show_wanted_details if @commands.empty?
             publish!
           end
         end
@@ -2303,7 +2305,6 @@ module ::Lich
           when :clear_filter then apply_filter(args[0], "", clear: true)
           when :clear_log then @log = ["Log cleared at #{Time.now}"]
           when :select then select_asset(args[0], args[1])
-          when :info then show_info(args[0])
           when :install then install(args[0], overwrite: false, force: args[1])
           when :update then install(args[0], overwrite: true, force: args[1])
           when :repo_select then @repo_selected = Array(args[0]).first
@@ -2312,8 +2313,9 @@ module ::Lich
           when :repo_remove then repo_remove
           when :repo_default then repo_default(clear: args[0])
           end
-          # selecting a row changes nothing on screen; republishing for it would
-          # bump the page generation and make WebUI refuse a click already in flight
+          # selecting a row republishes nothing by itself (that would bump the page
+          # generation under a click already in flight); its notes are published
+          # once the queue is empty, by show_wanted_details
           @dirty = true unless QUIET_COMMANDS.include?(name)
         rescue Jinx::Error => e
           append_log("[jinx.gui] #{e.message.strip}")
@@ -2375,6 +2377,7 @@ module ::Lich
         def rebuild_assets
           @assets = { script: [], data: [] }
           @asset_index = { script: {}, data: {} }
+          now = Time.now.to_i
           @manifests.each do |repo_name, manifest|
             { script: Repo.scripts(manifest), data: Repo.data(manifest) }.each do |kind, assets|
               assets.each do |asset|
@@ -2384,9 +2387,12 @@ module ::Lich
                 row = {
                   key: asset_key(repo_name, file), file: file, repo: repo_name,
                   tags: Lookup.tags_of(asset), asset: asset,
+                  version: utf8(Details.field(asset, :version)), author: utf8(Details.field(asset, :author)),
                   installed: installed_status(kind, file),
                   modified: modified_status(kind, file, asset),
-                  updated: safe_ago(asset[:last_commit])
+                  updated: safe_ago(asset[:last_commit]),
+                  # the Updated column sorts by this, not by its "12d 03h" text
+                  age: [now - asset[:last_commit].to_i, 0].max
                 }
                 @assets[kind] << row
                 @asset_index[kind][row[:key]] = row
@@ -2411,17 +2417,19 @@ module ::Lich
           @input_generation[kind] += 1 if clear || (text.to_s.empty? && !@filter[kind].to_s.empty?)
           @filter[kind] = text.to_s
           found = visible_assets(kind).size
-          @info[kind] =
+          append_log(
             if @filter[kind].strip.empty?
-              "Showing all #{@assets[kind].size} #{kind} files"
+              "[jinx.gui] Showing all #{@assets[kind].size} #{kind} files"
             else
-              "Found #{found} #{kind} file(s) matching '#{@filter[kind].strip}' by name or tag\n\nSelect an item and click Info to see details"
+              "[jinx.gui] Found #{found} #{kind} file(s) matching '#{@filter[kind].strip}' by name or tag"
             end
+          )
         end
 
         def select_asset(kind, rows)
           key = Array(rows).first
           @selected[kind] = @asset_index[kind].key?(key) ? key : nil
+          @details_wanted[kind] = @selected[kind]
         end
 
         # the selection survives a filter (so clearing the filter restores it, in step
@@ -2436,17 +2444,38 @@ module ::Lich
         # =====================
         # Actions
         # =====================
-        def show_info(kind)
-          row = selected_row(kind) or return
-          busy("Fetching info for #{row[:file]}...")
-          lines = capture_output do
-            if kind == :script
-              CLI.script_info(row[:file], row[:repo])
-            else
-              CLI.data_info(row[:file], row[:repo])
-            end
+        def notes_placeholder(kind)
+          "Click a #{kind == :script ? 'script' : 'data file'} to see its notes"
+        end
+
+        # shows the notes for each tab whose selection changed; a header that
+        # isn't cached yet is fetched here, on the script thread
+        def show_wanted_details
+          until @details_wanted.empty?
+            kind, key = @details_wanted.first
+            @details_wanted.delete(kind)
+            text = details_text(kind, key)
+            next if text.eql?(@info[kind])
+
+            @info[kind] = text
+            @dirty = true
           end
-          @info[kind] = lines.any? ? lines.join("\n") : "No info available"
+        end
+
+        def details_text(kind, key)
+          row = @asset_index[kind][key]
+          return notes_placeholder(kind) unless row
+
+          manifest = @manifests[row[:repo]]
+          unless Details.ready?(manifest, row[:asset])
+            @info[kind] = "Loading notes for #{row[:file]}..."
+            busy("Loading notes for #{row[:file]}...")
+          end
+          utf8(Details.text(manifest, row[:asset]))
+        rescue StandardError => e
+          "couldn't show the notes (#{utf8(e.message)})"
+        ensure
+          @busy = nil
         end
 
         def install(kind, overwrite:, force:)
@@ -2553,7 +2582,7 @@ module ::Lich
           ui.stack(key: "root", gap: 6, fill: true) do
             ui.text(key: "status", content: view[:busy] || "Ready", tone: view[:busy] ? :caution : :neutral)
             # the browser keeps each viewer's own tab; binding select is what lets tabs switch
-            ui.tabs(key: "tabs", names: TAB_NAMES, selected: 0, on: { select: proc {} }) do
+            ui.tabs(key: "tabs", names: TAB_NAMES, selected: TAB_NAMES.index("Scripts"), on: { select: proc {} }) do
               GUI.render_log_tab(ui, view)
               GUI.render_repos_tab(ui, view)
               KIND_TABS.each { |kind, tab| GUI.render_assets_tab(ui, view, kind, tab) }
@@ -2591,7 +2620,7 @@ module ::Lich
             ui.text(key: "hint", emphasis: :subtle,
                     content: "The default repo is the one ;jinx commands use unless you pass --repo or --all. This window always lists every repo.")
             ui.table(
-              key: "repos", fill: true, scrollable: true, grid_lines: :both, selection: :single,
+              key: "repos", fill: true, scrollable: true, grid_lines: :both, selection: :single, sortable: true,
               columns: [
                 { key: "name", label: "Name", sortable: true, resizable: true, min_width: 150 },
                 { key: "url", label: "URL", sortable: true, resizable: true, expand: true },
@@ -2602,8 +2631,38 @@ module ::Lich
                 { key: GUI.repo_key(row[:name]),
                   cells: { "name" => row[:name], "url" => row[:url], "status" => row[:status], "default" => row[:default] ? "yes" : "" } }
               },
-              on: { selection_change: proc { |ev| GUI.enqueue(:repo_select, ev.payload[:rows]) } }
+              on: { selection_change: proc { |ev| GUI.enqueue(:repo_select, ev.payload[:rows]) }, sort_change: proc {} }
             )
+          end
+        end
+
+        def GUI.asset_columns(kind)
+          columns = [
+            { key: "name", label: "Name", sortable: true, resizable: true, min_width: 170 },
+            { key: "repo", label: "Repo", sortable: true, resizable: true, min_width: 120 }
+          ]
+          if kind == :script
+            columns << { key: "version", label: "Version", sortable: true, resizable: true, min_width: 70 }
+            columns << { key: "author", label: "Author", sortable: true, resizable: true, min_width: 120 }
+          end
+          columns + [
+            { key: "updated", label: "Updated (ago)", sortable: true, resizable: true, min_width: 110 },
+            { key: "installed", label: "Installed", sortable: true, resizable: true },
+            { key: "modified", label: "Modified", sortable: true, resizable: true },
+            { key: "tags", label: "Tags", resizable: true, expand: true }
+          ]
+        end
+
+        def GUI.asset_rows(rows, kind)
+          rows.map do |row|
+            cells = { "name" => row[:file], "repo" => row[:repo], "installed" => row[:installed],
+                      "modified" => row[:modified], "updated" => row[:updated], "tags" => row[:tags].join(", ") }
+            if kind == :script
+              # data files never carry a version or author in any repo
+              cells["version"] = Details.short(row[:version], 20)
+              cells["author"] = Details.short(row[:author])
+            end
+            { key: row[:key], cells: cells, sort_cells: { "updated" => row[:age] } }
           end
         end
 
@@ -2620,7 +2679,6 @@ module ::Lich
                 GUI.enqueue(:filter, kind, ev.submission[search.cid])
               } })
               ui.button(key: "clear", label: "Clear", on: { activate: proc { GUI.enqueue(:clear_filter, kind) } })
-              ui.button(key: "info", label: "Info", on: { activate: proc { GUI.enqueue(:info, kind) } })
               force = ui.checkbox(key: "force", label: "Force overwrite", checked: false)
               ui.button(key: "install", label: "Install", variant: :primary, submit: [force], on: { activate: proc { |ev|
                 GUI.enqueue(:install, kind, ev.submission[force.cid])
@@ -2632,22 +2690,13 @@ module ::Lich
             ui.split(key: "body", orientation: :horizontal, position: 65, fill: true) do
               ui.table(
                 slot: "first", key: "assets", fill: true, scrollable: true, grid_lines: :both, selection: :single,
-                columns: [
-                  { key: "name", label: "Name", sortable: true, resizable: true, min_width: 170 },
-                  { key: "repo", label: "Repo", sortable: true, resizable: true, min_width: 120 },
-                  { key: "installed", label: "Installed", sortable: true, resizable: true },
-                  { key: "modified", label: "Modified", sortable: true, resizable: true },
-                  { key: "updated", label: "Updated (ago)", sortable: true, resizable: true, min_width: 110 },
-                  { key: "tags", label: "Tags", resizable: true, expand: true }
-                ],
-                rows: view[:assets][kind].map { |row|
-                  { key: row[:key],
-                    cells: { "name" => row[:file], "repo" => row[:repo], "installed" => row[:installed],
-                             "modified" => row[:modified], "updated" => row[:updated], "tags" => row[:tags].join(", ") } }
-                },
+                sortable: true, columns: GUI.asset_columns(kind), rows: GUI.asset_rows(view[:assets][kind], kind),
+                # binding sort_change is what makes WebUI keep each viewer's sort when
+                # the page republishes (notes, installs, searches); like tabs' select
                 on: { selection_change: proc { |ev| GUI.enqueue(:select, kind, ev.payload[:rows]) },
                       cursor_change: proc { |ev| GUI.enqueue(:select, kind, [ev.payload[:row]]) },
-                      row_activate: proc { |ev| GUI.enqueue(:select, kind, [ev.payload[:row]]); GUI.enqueue(:info, kind) } }
+                      row_activate: proc { |ev| GUI.enqueue(:select, kind, [ev.payload[:row]]) },
+                      sort_change: proc {} }
               )
               ui.group(slot: "second", key: "info", label: "Information", fill: true) do
                 ui.scroll(key: "info_scroll", fill: true) do
@@ -2681,23 +2730,10 @@ module ::Lich
           publish!
         end
 
-        # collects what Jinx::Log.mono prints while the block runs (used for Info)
-        def capture_output
-          Thread.current[:jinx_gui_capture] = []
-          yield
-          Thread.current[:jinx_gui_capture]
-        ensure
-          Thread.current[:jinx_gui_capture] = nil
-        end
-
         # receives Log.mono output while the window is open (see Log.gui)
         def mono(text)
           clean = CGI.unescapeHTML(utf8(text).gsub(/<[^>]+>/, ""))
-          if (buffer = Thread.current[:jinx_gui_capture])
-            buffer << clean
-          else
-            clean.each_line { |l| append_log(l.chomp) }
-          end
+          clean.each_line { |l| append_log(l.chomp) }
           nil
         end
 
