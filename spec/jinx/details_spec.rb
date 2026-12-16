@@ -1,4 +1,6 @@
 require 'tmpdir'
+require 'socket'
+require 'timeout'
 require "rack"
 require 'webmock'
 
@@ -183,6 +185,65 @@ module ::Lich
 
           it "keeps Repo.header returning a string when the fetch fails" do
             expect(Repo.header(minimal_repo, minimal_asset("missing.lic"))).to eq("404 Not Found")
+          end
+        end
+
+        describe "the header deadline" do
+          let(:asset) { { file: "/assets/slow.lic", md5: "slow", header: "/headers/slow.header" } }
+
+          before(:each) { stub_const("Lich::Common::Jinx::Details::TIMEOUT", 1.0) }
+
+          def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+          # Serves one response from a real local socket, since WebMock can't send a
+          # body slowly. With answer: false it accepts the connection and says nothing.
+          # WebMock is switched off meanwhile (its stubs stay registered): its
+          # Net::HTTP patch buffers real responses, which would hide the trickle.
+          def with_local_server(body: "", byte_delay: 0, answer: true)
+            server = TCPServer.new("127.0.0.1", 0)
+            thread = Thread.new do
+              client = server.accept
+              client.gets("\r\n\r\n")
+              if answer
+                client.write("HTTP/1.1 200 OK\r\nContent-Length: #{body.bytesize}\r\n\r\n")
+                body.each_char { |char| client.write(char); client.flush; sleep(byte_delay) }
+              else
+                sleep(5)
+              end
+            rescue IOError, SystemCallError
+              nil
+            ensure
+              client&.close
+            end
+            WebMock.disable!
+            yield({ name: :local, url: "http://127.0.0.1:#{server.addr[1]}" })
+          ensure
+            WebMock.enable!
+            thread&.kill
+            server&.close
+          end
+
+          # Timeout.timeout turns a regression into a failure instead of a hung suite
+          it "covers the whole body, so a host that trickles bytes can't hold the fetch" do
+            with_local_server(body: "x" * 50, byte_delay: 0.2) do |repo|
+              started = now
+              expect { Timeout.timeout(5) { Details.header(repo, asset) } }.to raise_error(Jinx::Error, "timed out")
+              expect(now - started).to be < 2.0
+            end
+          end
+
+          it "gives up on a host that accepts the connection and never answers" do
+            with_local_server(answer: false) do |repo|
+              started = now
+              expect { Timeout.timeout(5) { Details.header(repo, asset) } }.to raise_error(Jinx::Error, "timed out")
+              expect(now - started).to be < 2.0
+            end
+          end
+
+          it "still reads a slow body that finishes before the deadline" do
+            with_local_server(body: "slow notes", byte_delay: 0.03) do |repo|
+              expect(Timeout.timeout(5) { Details.header(repo, asset) }).to eq("slow notes")
+            end
           end
         end
 

@@ -546,7 +546,7 @@ module ::Lich
       # =begin notes) fetched from the repo. Every repo, old or new, may leave
       # any of those out, so each one is shown only when present.
       module Details
-        TIMEOUT = 8.0 unless defined?(TIMEOUT) # seconds for one header, redirects included
+        TIMEOUT = 8.0 unless defined?(TIMEOUT) # seconds for one whole header, redirects included
         MAX_REDIRECTS = 3 unless defined?(MAX_REDIRECTS)
         CACHE_LIMIT = 500 unless defined?(CACHE_LIMIT)
         LOCK = Mutex.new unless defined?(LOCK)
@@ -663,16 +663,15 @@ module ::Lich
           private
 
           def fetch(uri)
-            deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + TIMEOUT
+            deadline = now + TIMEOUT
             (MAX_REDIRECTS + 1).times do
-              remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
-              raise Jinx::Error, "timed out" if remaining <= 0
+              raise Jinx::Error, "timed out" if deadline - now <= 0
               raise Jinx::Error, "bad address" unless uri.is_a?(URI::HTTP) && uri.host
 
-              response = get(uri, remaining)
+              response, body = get(uri, deadline)
               case response
               when Net::HTTPSuccess
-                return response.body.to_s
+                return body
               when Net::HTTPRedirection
                 uri = URI.join(uri.to_s, response["location"].to_s)
               else
@@ -682,14 +681,32 @@ module ::Lich
             raise Jinx::Error, "too many redirects"
           end
 
-          # connecting and reading each get half of what is left of the deadline
-          def get(uri, remaining)
-            wait = remaining / 2.0
-            Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme.eql?("https"),
-                                                open_timeout: wait, read_timeout: wait) do |http|
-              http.request(Net::HTTP::Get.new(uri))
+          def now
+            Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          end
+
+          # Net::HTTP's read_timeout covers one socket read, not the whole body, so
+          # a host that trickles bytes could hold the notes worker forever. Each
+          # read may wait only for what is left of the deadline, and reading stops
+          # once it has passed. Returns the response and its body.
+          def get(uri, deadline)
+            left = -> { (deadline - now).tap { |seconds| raise Jinx::Error, "timed out" if seconds <= 0 } }
+            body = String.new
+            response = Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme.eql?("https"), open_timeout: left.call) do |http|
+              # Net::HTTP retries a GET once after a read timeout, which would wait
+              # on a silent host twice
+              http.max_retries = 0
+              http.read_timeout = left.call
+              http.write_timeout = left.call
+              http.request(Net::HTTP::Get.new(uri)) do |res|
+                res.read_body do |chunk|
+                  body << chunk
+                  http.read_timeout = left.call
+                end
+              end
             end
-          rescue Net::OpenTimeout, Net::ReadTimeout
+            [response, body]
+          rescue Net::OpenTimeout, Net::ReadTimeout, Net::WriteTimeout
             raise Jinx::Error, "timed out"
           rescue Jinx::Error
             raise
