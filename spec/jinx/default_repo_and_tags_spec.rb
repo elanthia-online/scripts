@@ -111,13 +111,13 @@ module ::Lich
             expect(defined?(::Lich::API)).to be_nil
             expect { Service.run("gui") }.not_to raise_error
             output = game_output
-            expect(output).to include("jinx gui needs Lich 5.26.0 or later")
+            expect(output).to include("jinx gui needs Lich 5.27.0 or later")
             expect(output).to include("Please update Lich")
           end
 
-          it "marks the gui command in help as needing Lich 5.26.0 on an older Lich" do
+          it "marks the gui command in help as needing Lich 5.27.0 on an older Lich" do
             Service.run("help")
-            expect(game_output).to include("launch graphical interface (needs Lich 5.26.0+)")
+            expect(game_output).to include("launch graphical interface (needs Lich 5.27.0+)")
           end
 
           it "says --no-gui, not update, when the WebUI is loaded but has no window" do
