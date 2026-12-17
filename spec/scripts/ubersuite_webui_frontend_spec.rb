@@ -287,6 +287,75 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
     end
   end
 
+  describe 'the ROUNDTIME part' do
+    let(:end_ms) { 1_900_000_000_000 }
+
+    def clock(total, ends) = { clock: true, total: total, start_ms: ends - (total * 1000), end_ms: ends }
+
+    def rt_layers(rt, width = 170, height = 84)
+      suite.l6_part_layers('rt', { rt: { layout: 'auto', cast_on: true }.merge(rt) }, spec.art, width, height)
+    end
+
+    # The part alone in a composite, validated as a refresh validates it.
+    def validate(layers)
+      tb = Lich::WebUI::TreeBuilder.new(owner: Object.new, page_id: 'rt', title: 'RT', root_props: { bare: true })
+      tb.composite(key: 'rt', width: 170, height: 84, layers: layers)
+      tb.build
+    end
+
+    after { suite.instance_variable_set(:@rt_clock, nil) }
+
+    it 'steps its rings and seconds where the WebUI has no time-driven layers' do
+      suite.instance_variable_set(:@rt_clock, false)
+      gauge = { secs: 3, total: 5, step: (3 / 5.0 * suite::RtArt::DIAL_STEPS).ceil }
+      layers = rt_layers(style: 'dial', hard: gauge, cast: { secs: 0, step: 0, total: 0 })
+      expect(layers.select { |l| l[:kind] == :label }.map { |l| l[:text] }).to include('3')
+      expect(layers.none? { |l| l.key?(:sweep) || l.key?(:countdown) || l.key?(:shown_until) }).to be(true)
+      expect { validate(layers) }.not_to raise_error
+    end
+
+    it 'hands the countdown to the browser clock in every look' do
+      rt = { hard: clock(5, end_ms), cast: clock(10, end_ms + 3000) }
+      suite::RT_STYLES.each do |style|
+        layers = rt_layers(rt.merge(style: style))
+        counts = layers.select { |l| l[:countdown] }
+        expect(counts.map { |l| l[:countdown] }).to eq([{ end: end_ms }, { end: end_ms + 3000 }]), style
+        # Each drawn layer has its time: the running look until the end, the
+        # idle look from it, and a block or sand frame inside that window.
+        drawn = layers.select { |l| %i[image label bar].include?(l[:kind]) }
+        expect(drawn.all? { |l| l[:shown_until] || l[:shown_from] }).to be(true), style
+        expect(drawn.all? { |l| !(l[:shown_until] && l[:shown_from]) || l[:shown_from] < l[:shown_until] }).to be(true), style
+        expect(drawn.select { |l| l[:shown_from] && !l[:shown_until] }.map { |l| l[:shown_from] }.uniq).to eq([end_ms, end_ms + 3000]), style
+      end
+      ring = rt_layers(rt.merge(style: 'dial')).select { |l| l[:sweep] }
+      expect(ring.map { |l| l[:sweep] }).to eq([{ start: end_ms - 5000, end: end_ms }, { start: end_ms - 7000, end: end_ms + 3000 }])
+    end
+
+    it 'holds the gauge still for the whole roundtime, so the page is not redrawn as it counts' do
+      allow(suite).to receive(:rt_clock?).and_return(true)
+      offset = 0.0
+      stub_const("XMLData", Module.new)
+      XMLData.define_singleton_method(:server_time_offset) { offset }
+      suite.instance_variable_set(:@rt_seen, nil)
+      ends = Time.now.to_f + 4.6
+      first = suite.rt_gauge(:hard, ends)
+      expect(first).to include(clock: true, total: 5)
+      offset = 0.3
+      expect(suite.rt_gauge(:hard, ends)).to eq(first)
+      offset = -5.0
+      expect(suite.rt_gauge(:hard, ends)).to eq(secs: 0, step: 0, total: 5)
+    end
+
+    it 'validates its time-driven layers where the WebUI has them' do
+      skip 'this lich-5 checkout has no time-driven composite layers' unless suite.rt_clock?
+
+      rt = { hard: clock(5, end_ms), cast: clock(10, end_ms + 3000) }
+      suite::RT_STYLES.each do |style|
+        expect { validate(rt_layers(rt.merge(style: style))) }.not_to raise_error, style
+      end
+    end
+  end
+
   describe 'paper dolls' do
     it 'centres each figure in its part' do
       %w[male female outline robed custom].each do |kind|
