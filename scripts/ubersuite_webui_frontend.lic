@@ -17517,15 +17517,21 @@ module UberSuiteWebUI
       # - UberSuite closes its window: it logs out, the game ends, Lich closes this
       #   connection and the connector exits.
       # - UberSuite exits or is killed: the connector waits GRACE seconds for it to
-      #   start again (;jinx update, ;ubersuite_webui_frontend), then types QUIT,
-      #   the same as quitting from any frontend.
+      #   start again (;jinx update, ;ubersuite_webui_frontend), asks Lich whether
+      #   it runs, and types QUIT if not, the same as quitting from any frontend.
       # - UberSuite never starts: the player has no window, so the connector says
       #   why and types QUIT.
       # - The connector itself ends: Lich sees the client go away, as when Wrayth
       #   is closed.
       #
+      # This connection carries the whole game, other players' words included, so no
+      # text on it decides anything. Lich's "has exited" line only prompts a
+      # question; the answer comes from Lich itself, in a tag (players cannot send
+      # one: their < arrives as &lt;) with a random code made for that question.
+      #
       # The key is never logged or printed.
 
+      require 'securerandom'
       require 'socket'
 
       module UberSuiteConnector
@@ -17536,27 +17542,41 @@ module UberSuiteWebUI
         TIMES = {
           login: 180,   # connect -> first prompt
           autostart: 3, # first prompt -> start it ourselves if no autostart did
-          start: 45,    # start command -> "active."
+          start: 45,    # start command -> it must be running
           grace: 20,    # exit -> give up waiting for a restart
+          answer: 5,    # a question to Lich -> ask again
           quit: 15      # QUIT -> wait for Lich to close the connection
         }.freeze
+        ASKS = 3 # questions left unanswered before it counts as not running
+
+        # What Lich prints when the script ends, alone at the start of a line but
+        # for Lich's own tags.
+        ENDED = %r{\A(?:<[^>]*>)*--- Lich: (?:custom/)?#{SCRIPT} (?:has exited\.|was killed\.)}
+
+        # Runs quietly in Lich and writes its answer to this connection alone, as a
+        # tag frontends ignore.
+        QUESTION = ';eq $_CLIENT_.puts_main_stream(%[<output class="" ubersuite="CODE ' \
+                   "\#{Script.running?('#{SCRIPT}') ? :yes : :no}\"/>])".freeze
 
         class Session
           attr_reader :events
 
-          def initialize(host, port, key, script: SCRIPT, times: TIMES, notify: nil)
+          def initialize(host, port, key, times: TIMES, notify: nil)
             @host = host
             @port = port.to_i
             @key = key.to_s
-            @script = script
             @times = TIMES.merge(times)
             @notify = notify || method(:notify)
             @events = []
             @lock = Mutex.new
             @prompted_at = nil
+            @state = :login # then :starting (we started it) and :up
             @start_sent_at = nil
-            @active = false
-            @exited_at = nil
+            @exited_at = nil # the first exit line of this wait
+            @last_exit = nil
+            @asked_at = nil
+            @code = nil
+            @asks = 0
             @quit_at = nil
             @started_at = nil
           end
@@ -17590,17 +17610,15 @@ module UberSuiteWebUI
           end
 
           def see(line)
+            line = line.b
             @lock.synchronize do
               @prompted_at ||= now if line.include?('<prompt')
-              name = Regexp.escape(@script)
-              if line =~ %r{--- Lich: (?:custom/)?#{name} active\.}
-                @active = true
-                @exited_at = nil
-                event(:active)
-              elsif line =~ %r{--- Lich: (?:custom/)?#{name} (?:has exited|was killed)}
-                @active = false
-                @exited_at = now
-                event(:exited)
+              if @code && (answer = line[/<output class="" ubersuite="#{@code} (yes|no)"/, 1])
+                answered(answer == 'yes')
+              elsif @state != :login && line.match?(ENDED)
+                @last_exit = now
+                @exited_at ||= @last_exit
+                event(:exit_line)
               end
             end
           end
@@ -17610,26 +17628,59 @@ module UberSuiteWebUI
               return if @quit_at
 
               t = now
-              if !@prompted_at
+              if @asked_at
+                return if t - @asked_at <= @times[:answer]
+
+                @asks < ASKS ? ask : answered(false)
+              elsif !@prompted_at
                 give_up('the game did not finish logging in') if t - @started_at > @times[:login]
-              elsif !@start_sent_at && !@active
-                start_script if t - @prompted_at > @times[:autostart]
-              elsif @start_sent_at && !@active && !@exited_at
-                give_up("#{@script} did not start") if t - @start_sent_at > @times[:start]
-              elsif @exited_at && t - @exited_at > @times[:grace]
-                quit("#{@script} closed")
+              elsif @state == :login
+                ask if t - @prompted_at > @times[:autostart]
+              elsif @exited_at
+                ask if t - @exited_at > @times[:grace]
+              elsif @state == :starting
+                ask if t - @start_sent_at > @times[:start]
               end
             end
           end
 
+          # Asks Lich whether the script is running.
+          def ask
+            @asks += 1
+            @asked_at = now
+            @code = SecureRandom.hex(16)
+            event(:asked)
+            write(QUESTION.sub('CODE', @code))
+          end
+
+          def answered(running)
+            asked_at = @asked_at
+            @asked_at = @code = nil
+            @asks = 0
+            event(running ? :running : :not_running)
+            if running
+              @state = :up
+              # Lich prints the exit line a moment before the script leaves its
+              # list, so one from just before the question is looked at again.
+              @exited_at = @last_exit && @last_exit > asked_at - 1 ? @last_exit : nil
+            elsif @state == :login
+              start_script
+            elsif @exited_at
+              quit("#{SCRIPT} closed")
+            else
+              give_up("#{SCRIPT} did not start")
+            end
+          end
+
           def start_script
+            @state = :starting
             @start_sent_at = now
-            write(";#{@script}")
+            write(";#{SCRIPT}")
             event(:start_sent)
           end
 
           def give_up(reason)
-            @notify.call("UberSuite could not open: #{reason}. Logging out.\n\nCheck that #{@script}.lic is in your Lich scripts folder and that this Lich has WebUI.")
+            @notify.call("UberSuite could not open: #{reason}. Logging out.\n\nCheck that #{SCRIPT}.lic is in your Lich scripts folder and that this Lich has WebUI.")
             quit(reason)
           end
 
@@ -17681,6 +17732,9 @@ module UberSuiteWebUI
         UberSuiteConnector::Session.new(host, port, key).run
       end
   CONNECTOR
+
+  # How the connector's question to Lich starts (its QUESTION); the story does not echo it.
+  CONNECTOR_QUESTION = ';eq $_CLIENT_.puts_main_stream(%[<output class="" ubersuite="'
 
   def self.connector_path = File.join(DATA_DIR, 'ubersuite_webui', 'connector.rb')
 
@@ -20887,7 +20941,7 @@ module UberSuiteWebUI
     UpstreamHook.remove(COMMAND_HOOK) rescue nil
     UpstreamHook.add(COMMAND_HOOK, proc do |input|
       text = input.to_s.strip.sub(/\A<c>\s*/i, '')
-      story_command(text) if @story_events
+      story_command(text) if @story_events && !text.start_with?(CONNECTOR_QUESTION)
       @goals_at = l6_now if text.match?(GOALS_CMD) # its answer opens the trainer
       friends_fetch(delay: 3) if @friends_asked && text.match?(/\Abefriend\s+(?!list\b|find\b)\S/i) # a friend added or cleared
       if UberSuiteMap.take(text)

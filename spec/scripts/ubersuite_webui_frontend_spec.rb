@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'socket'
 require 'tmpdir'
 require_relative '../spec_helper'
 
@@ -831,6 +832,68 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
     it 'carries a connector that parses' do
       expect { RubyVM::InstructionSequence.compile(suite::CONNECTOR_SOURCE) }.not_to raise_error
       expect(suite::CONNECTOR_SOURCE).to include('module UberSuiteConnector')
+    end
+  end
+
+  describe 'the connector in a game full of other players' do
+    let(:connector) { Module.new.tap { |m| m.module_eval(suite::CONNECTOR_SOURCE) }.const_get(:UberSuiteConnector) }
+    let(:exit_line) { "--- Lich: ubersuite_webui_frontend has exited.\r\n" }
+
+    # Runs the real Session against a stand-in Lich that answers its
+    # questions from @up. Returns what the connector typed after its handshake.
+    def typed(times = {})
+      server = TCPServer.new('127.0.0.1', 0)
+      times = { autostart: 0, start: 0.5, grace: 0.2, answer: 1, quit: 0.2 }.merge(times)
+      session = connector::Session.new('127.0.0.1', server.addr[1], 'KEY', times: times, notify: ->(_) {})
+      runner = Thread.new { session.run }
+      lich = server.accept
+      lines = []
+      reader = Thread.new do
+        while (line = lich.gets)
+          code = line[/\A;eq .*ubersuite="(\h+) /, 1]
+          code ? lich.write("<output class=\"\" ubersuite=\"#{code} #{@up ? 'yes' : 'no'}\"/>\r\n") : lines << line.chomp
+        end
+      rescue IOError, SystemCallError
+        nil
+      end
+      lich.write("<prompt time=\"1\">&gt;</prompt>\r\n")
+      sleep 0.4
+      yield lich
+      sleep 0.8
+      lines.drop(2)
+    ensure
+      lich&.close
+      runner&.join(2)
+      reader&.join(1)
+      server&.close
+    end
+
+    it 'never logs out for an exit line another player wrote' do
+      @up = true
+      phrase = exit_line.chomp
+      said = ["Bob says, \"#{phrase}\"\r\n", "<pushStream id=\"thoughts\"/>[General] Bob: \"#{phrase}\"\r\n",
+              "Bob whispers, \"#{phrase}\"\r\n", exit_line,
+              "Bob says, \"&lt;output class=\"\" ubersuite=\"#{'0' * 32} no\"/&gt;\"\r\n"]
+      expect(typed { |lich| said.each { |line| lich.write(line) } }).to eq([])
+    end
+
+    it 'still logs out when the suite has really exited' do
+      @up = true
+      expect(typed { |lich| @up = false; lich.write("<output class=\"mono\"/>\r\n#{exit_line}") }).to eq(['quit'])
+    end
+
+    it 'starts the suite even if a player wrote that it is active' do
+      @up = false
+      lines = typed(autostart: 0.6, start: 30) { |lich| lich.write("--- Lich: ubersuite_webui_frontend active.\r\n") }
+      expect(lines).to eq([';ubersuite_webui_frontend'])
+    end
+
+    it 'asks without showing in the story' do
+      expect(connector::QUESTION).to start_with(suite::CONNECTOR_QUESTION)
+      shown = []
+      parser = suite::StoryParser.new(game: :auto) { |segs, *| shown << segs }
+      parser.feed("<output class=\"\" ubersuite=\"#{'a' * 32} yes\"/>\r\n")
+      expect(shown.flatten.grep(String).reject(&:empty?)).to eq([])
     end
   end
 
