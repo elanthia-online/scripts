@@ -532,6 +532,78 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
     end
   end
 
+  describe 'the BIGSHOT part' do
+    let(:dir) { Dir.mktmpdir('bigshot_profiles') }
+    let(:shown) { { rects: { 'bigshot' => [0, 0, 260, 240] } } }
+
+    before do
+      stub_const('UserVars', LichStub::UserVars)
+      LichStub::UserVars.reset!
+      LichStub::UserVars.op = { 'profile_current' => 'DeadPits', 'hunting_room_id' => '200' }
+      File.write(File.join(dir, 'Kresh Warrens.yaml'), { 'hunting_room_id' => '100' }.to_yaml)
+      File.write(File.join(dir, 'DeadPits.yaml'), { 'hunting_room_id' => '200' }.to_yaml)
+      allow(suite).to receive(:bigshot_dir).and_return(dir)
+      allow(suite).to receive(:msg)
+      suite.instance_variable_set(:@bigshot_profiles, nil)
+    end
+
+    after { FileUtils.rm_rf(dir) }
+
+    def wait_idle
+      100.times { break unless suite.instance_variable_get(:@bigshot_busy); sleep 0.01 }
+    end
+
+    def validate(layers)
+      tb = Lich::WebUI::TreeBuilder.new(owner: Object.new, page_id: 'bs', title: 'BS', root_props: { bare: true })
+      tb.composite(key: 'bs', width: 260, height: 240, layers: layers)
+      tb.build
+    end
+
+    it 'starts hidden and costs nothing while hidden' do
+      expect(suite.l6_default_on?('bigshot')).to be(false)
+      expect(suite.bigshot_state({ rects: {} })).to be_nil
+    end
+
+    it 'lists the profiles, the one in use lit, and builds' do
+      allow(suite).to receive(:bigshot_scripts).and_return([nil, nil])
+      s = suite.bigshot_state(shown)
+      expect(s[:profiles]).to eq(['DeadPits', 'Kresh Warrens'])
+      layers = suite.l6_part_layers('bigshot', { bigshot: s }, spec.art, 260, 240)
+      keys = layers.select { |l| l[:kind] == :region }.map { |l| l[:key] }
+      expect(keys).to eq(%w[bgs_hunt bgs_setup bgs_p_0 bgs_p_1])
+      expect { validate(layers) }.not_to raise_error
+    end
+
+    it 'loads a profile whose name has spaces' do
+      allow(suite).to receive(:bigshot_scripts).and_return([nil, nil])
+      suite.bigshot_state(shown)
+      suite.handle_region('bgs_p_1')
+      wait_idle
+      expect(LichStub::UserVars.op).to include('profile_current' => 'Kresh Warrens', 'hunting_room_id' => '100')
+    end
+
+    it 'restarts a hunting bigshot with the profile picked, as it was started' do
+      hunt = double('bigshot', name: 'bigshot', vars: ['bounty', 'bounty'])
+      allow(suite).to receive(:bigshot_scripts).and_return([hunt, nil])
+      allow(suite).to receive(:bigshot_stop)
+      allow(suite).to receive(:bigshot_start)
+      suite.bigshot_state(shown)
+      suite.handle_region('bgs_p_1')
+      wait_idle
+      expect(suite).to have_received(:bigshot_stop)
+      expect(suite).to have_received(:bigshot_start).with(['bounty'])
+      expect(LichStub::UserVars.op['profile_current']).to eq('Kresh Warrens')
+    end
+
+    it 'leaves the settings alone while bigshot\'s setup window is open' do
+      allow(suite).to receive(:bigshot_scripts).and_return([nil, double('setup')])
+      suite.bigshot_state(shown)
+      suite.handle_region('bgs_p_1')
+      wait_idle
+      expect(LichStub::UserVars.op['profile_current']).to eq('DeadPits')
+    end
+  end
+
   describe 'paper dolls' do
     it 'centres each figure in its part' do
       %w[male female outline robed custom].each do |kind|
