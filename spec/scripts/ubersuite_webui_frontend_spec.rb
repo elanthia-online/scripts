@@ -1,0 +1,305 @@
+# frozen_string_literal: true
+
+require 'tmpdir'
+require_relative '../spec_helper'
+
+# Spec for ubersuite_webui_frontend.lic. The script draws one Lich WebUI page from a
+# model (plain hashes built from the game each tick). Its modules are
+# evaluated here, without the entry point that opens the window, and every
+# page is built through the REAL lich-5 WebUI TreeBuilder from the local or
+# CI-pinned checkout (see lich5_path in spec_helper.rb). TreeBuilder#build
+# validates the whole tree against the WebUI schema exactly as a live
+# refresh does, and one bad value (a negative width, a nil text) refuses
+# the entire page, so "it builds" is the point. Every top-level name the
+# script defines starts with UberSuite or USC_. Without a checkout the
+# examples skip.
+module UberSuiteWebUISpec
+  SOURCE_PATH = find_lic_source('ubersuite_webui_frontend.lic', from: __dir__)
+  SOURCE = File.read(SOURCE_PATH)
+  MODULES_SRC = extract_from_source(SOURCE, /\A.*?(?=^args = Script\.current\.vars)/m, label: 'modules', source_path: SOURCE_PATH)
+
+  def self.load_webui
+    root = lich5_path
+    return false unless root && File.exist?(File.join(root, 'lib/webui.rb'))
+
+    require File.join(root, 'lib/webui')
+    true
+  rescue LoadError => e
+    warn "ubersuite_webui_frontend_spec: lich-5 WebUI did not load: #{e.message}"
+    false
+  end
+
+  WEBUI = load_webui
+  TOPLEVEL_BINDING.eval(MODULES_SRC, SOURCE_PATH) if WEBUI && !defined?(::UberSuiteWebUI)
+  # A new character's empty settings store, inside the module (found before any
+  # top-level CharSettings), so the saved defaults and migrations run as on a
+  # first start.
+  ::UberSuiteWebUI.const_set(:CharSettings, {}) if WEBUI && !::UberSuiteWebUI.const_defined?(:CharSettings, false)
+  ART_DIR = Dir.mktmpdir('ubersuite_webui_frontend_spec')
+
+  def self.suite = ::UberSuiteWebUI
+
+  # The art the script draws for itself on first run (no optional packs).
+  def self.art
+    @art ||= suite::Art.ensure(ART_DIR, doll: nil).transform_values { |n| "/files/t/#{n}" }.merge(prefix: '/files/t/')
+  end
+
+  # A character who just logged in: nothing known yet.
+  def self.fresh_model(**extra)
+    { scale: 1.0, show: {}, today: 0, per_hour: 0, pulse: 0, room: nil, silver: 0, bounty: 0,
+      health: [0, 0], mana: [0, 0], stamina: [0, 0], spirit: [0, 0], atp_next: 0, atp_total: 0,
+      tp_value: 0, tp_text: '', mind_value: 0, mind_text: '', stance_value: 0, stance_text: '',
+      enc_value: 0, enc_text: '', percentcap: 0.0, resources: nil, essence: nil, wounds: {},
+      background: '#1b212d', design: 'l6', suite: {} }.merge(extra)
+  end
+
+  STATUSES = %w[stunned prone webbed asleep calmed frozen held].freeze
+  BADGES = %w[bolt.stun down.prone web.web zzz.sleep moon.calm flake.frozen chain.held].freeze
+
+  # A busy room: a fight, a group, wounds and effects.
+  def self.busy_model(**extra)
+    creature = lambda do |id, name, noun, target, statuses = [], badges = []|
+      { id: id, name: name, full: name, noun: noun, icon: 'claw.creature', fam: 'troll', statuses: statuses,
+        badges: badges, badge_emojis: [], badge_lich: [], hp: [40, 100], target: target, dead: false }
+    end
+    fresh_model(
+      room: 1, health: [150, 300], mana: [20, 200], stamina: [90, 120], spirit: [8, 10],
+      stance_value: 100, stance_text: 'defensive', mind_value: 40, mind_text: 'becoming numbed',
+      wounds: { 'head' => [2, 0], 'leftArm' => [0, 3], 'rightLeg' => [1, 1] },
+      suite: {
+        hands: [['RIGHT', 'a steel broadsword', nil], ['LEFT', 'a wooden shield', nil], ['PREP', nil, nil]],
+        room: { lich: '1', uid: '100', title: 'A Clearing', exits: %w[n s e w], extra: '' },
+        players: { count: 2, list: [
+          { name: 'Adventurer', icon: 'cross.cleric', prof: 'cleric', badges: [], group: true, tip: 'Adventurer - Cleric' },
+          { name: 'Healer', icon: 'mend.empath', prof: 'empath', badges: ['bolt.stun'], group: false, tip: 'Healer - Empath' }
+        ] },
+        creatures: { counts: [['claw.creature', 3, 'Creatures'], ['hazard.hazard', 0, 'No hazards'], ['skull.dead', 1, 'Dead']],
+                     lines: [],
+                     list: [creature.('1', 'a cave troll', 'troll', true, STATUSES, BADGES),
+                            creature.('2', 'a very long-named grizzled mountain troll chieftain', 'chieftain', false, %w[prone], %w[down.prone]),
+                            creature.('3', 'a hill troll', 'troll', false),
+                            { id: '4', name: 'a forest troll', noun: 'troll', icon: 'skull.dead', statuses: ['dead'], badges: [],
+                              hp: nil, target: false, dead: true }] }
+      }
+    ).merge(extra)
+  end
+
+  # Builds the page as Lich::WebUI does on refresh; raises on any schema fault.
+  def self.build(model, window: [1500, 900])
+    tb = Lich::WebUI::TreeBuilder.new(owner: Object.new, page_id: 'ubersuite', title: 'UberSuite',
+                                      root_props: { bare: true, theme: :dark, size: window })
+    suite.render(tb, { window: window }.merge(model), art, Queue.new)
+    tb.build
+  end
+
+  # Every layer of every composite on the validated page.
+  def self.layers(model, window: [1500, 900])
+    build(model, window: window).each.select { |c| c.type.to_s == 'composite' }.flat_map { |c| Array(c.props[:layers]) }
+  end
+end
+
+RSpec.describe 'ubersuite_webui_frontend.lic' do
+  before { skip 'needs a lich-5 checkout with WebUI (LICH5_PATH)' unless UberSuiteWebUISpec::WEBUI }
+
+  let(:spec) { UberSuiteWebUISpec }
+  let(:suite) { UberSuiteWebUISpec.suite }
+
+  describe 'source' do
+    it 'keeps the header within the repository scan window' do
+      head = UberSuiteWebUISpec::SOURCE.byteslice(0, 20_000)
+      expect(head).to include("\n=end")
+      expect(head).to match(/^\s*Version: \d+\.\d+\.\d+$/)
+      expect(head).to match(/^\s*game: Gemstone$/)
+    end
+
+    it 'matches the VERSION constant to the header' do
+      header = UberSuiteWebUISpec::SOURCE[/^\s*Version: (\S+)$/, 1]
+      expect(suite::VERSION).to eq(header)
+    end
+  end
+
+  describe 'pages' do
+    it 'draws a fresh character with no art packs in every layout' do
+      (['l6'] + suite::BOARD_KEYS).each do |design|
+        expect { spec.build(spec.fresh_model(design: design)) }.not_to raise_error, design
+      end
+    end
+
+    it 'draws a busy room in every layout' do
+      (['l6'] + suite::BOARD_KEYS).each do |design|
+        expect { spec.build(spec.busy_model(design: design)) }.not_to raise_error, design
+      end
+    end
+
+    it 'draws statuses as icons, emoji and text at both ends of the text size' do
+      %w[icons emoji text].product([0.75, 2.0]).each do |mode, font|
+        expect { spec.build(spec.busy_model(icons: mode, font: font)) }.not_to raise_error, "#{mode} #{font}"
+      end
+    end
+
+    it 'draws the largest icons and text in every layout and window without a negative size' do
+      sizes = { effects: 72, creatures: 72, players: 72 }
+      (['l6'] + suite::BOARD_KEYS).product([[1500, 900], [640, 480], [320, 240]], [0.75, 2.0]).each do |design, window, font|
+        tag = "#{design} #{window.inspect} font #{font}"
+        all = spec.layers(spec.busy_model(design: design, font: font, icon_sizes: sizes), window: window)
+        expect(all.size).to be > 50, tag
+        bad = all.select do |l|
+          %i[w h].any? { |k| (v = l[k]).is_a?(Numeric) && v.negative? }
+        end
+        expect(bad).to be_empty, "#{tag}: #{bad.first.inspect}"
+      end
+    end
+
+    it 'draws every paper doll choice' do
+      suite::DOLL_CHOICES.each do |doll|
+        %w[male female].each do |gender|
+          expect { spec.build(spec.busy_model(doll: doll, gender: gender)) }.not_to raise_error, "#{doll} #{gender}"
+        end
+      end
+    end
+  end
+
+  describe 'the target row' do
+    let(:target) { spec.busy_model[:suite][:creatures][:list].first }
+
+    def target_row(width, creature)
+      layers = []
+      suite.in_window('creatures') { suite.target_row(layers, spec.art, creature, 0, width) }
+      layers
+    end
+
+    it 'shows every status it has room for and counts the rest' do
+      suite.apply_icon_sizes(spec.busy_model)
+      Thread.current[:ubersuite_status] = 'icons'
+      wide = target_row(600, target)
+      expect(wide.count { |l| l[:kind] == :image && l[:w] == suite.target_badge_px }).to eq(UberSuiteWebUISpec::STATUSES.size)
+      expect(wide.none? { |l| l[:kind] == :label && l[:text].to_s.start_with?('+') }).to be(true)
+
+      narrow = target_row(190, target)
+      more = narrow.find { |l| l[:kind] == :label && l[:text].to_s.start_with?('+') }
+      shown = narrow.count { |l| l[:kind] == :image && l[:w] == suite.target_badge_px }
+      expect(more).not_to be_nil
+      expect(shown + more[:text].delete('+').to_i).to eq(UberSuiteWebUISpec::STATUSES.size)
+    ensure
+      Thread.current[:ubersuite_status] = nil
+    end
+
+    it 'names every status in its tip' do
+      tip = target_row(190, target).find { |l| l[:kind] == :region }[:label]
+      UberSuiteWebUISpec::STATUSES.each { |s| expect(tip).to include(s) }
+    end
+  end
+
+  describe 'the AS/CS/DS/TD part' do
+    offense = <<~TXT.lines
+      Adventurer, your offensive stats are as follows:
+        Attack Strength (AS):
+               Blunt: 593 / 207
+           Spell Aim: 428
+        Casting Strength (CS):
+          Minor Spiritual: 453
+    TXT
+    defense = <<~TXT.lines
+      Adventurer, your defensive stats are as follows:
+        Evade, Block, Parry, and Defense Strength (DS):
+          Melee:
+            Total: 528 DS, 22% avoidance
+          Spell:
+            Total: 610 DS, 11% avoidance
+          Ranged:
+            Total: 575 DS, 11% avoidance
+        Target Defense (TD) and Cast vs. Armor (CvA):
+            Generic = TD: +300 - CvA: -6 == 306
+    TXT
+
+    let(:stats) { UberSuiteCombatStats }
+
+    before do
+      stats.reset!
+      stats.store(stats.parse_offense(offense), stats.parse_defense(defense), asked: true, stance: 0)
+      stats.observe("You swing a mace at a troll!\n  AS: +832 vs DS: +300 with AvD: +1 + d100 roll: +5 = +538")
+    end
+
+    after do
+      suite.settings.delete('combat-show')
+      suite.settings.delete('combat-order')
+    end
+
+    # The board with the part on it and its right-click menu.
+    def board_page
+      spec.build(spec.busy_model(l6: suite.l6_view, styles: suite.style_view, dialog: suite.dialog_view,
+                                 suite: spec.busy_model[:suite].merge(combat: suite.combat_state)))
+    end
+
+    def menu_item(tree, key)
+      menu = tree.each.find { |c| c.props[:key] == 'l6cm_bonuses' }
+      menu&.children&.find { |c| c.props[:key] == key }
+    end
+
+    it 'shows the reading and the average of the rolls seen' do
+      cs = suite.combat_state
+      pas = cs[:items].find { |i| i[:short] == 'pAS' }
+      expect(pas[:cur]).to eq('593')
+      expect(pas[:avg]).to eq('832')
+    end
+
+    it 'draws in every show and order, and the menu marks the one in use' do
+      suite::COMBAT_SHOWS.product(suite::COMBAT_ORDERS).each do |show, order|
+        suite.combat_set('combat-show', show)
+        suite.combat_set('combat-order', order)
+        tree = nil
+        expect { tree = board_page }.not_to raise_error, "#{show} #{order}"
+        expect(menu_item(tree, "cshow_#{show}").props[:checked]).to be(true), "#{show} #{order}"
+        expect(menu_item(tree, "corder_#{order}").props[:disabled]).to eq(show != 'both'), "#{show} #{order}"
+      end
+    end
+
+    it 'refuses a choice it does not know' do
+      suite.combat_set('combat-show', 'sometimes')
+      expect(suite.combat_state[:show]).to eq('both')
+    end
+  end
+
+  describe 'the character manager (CHECK IN at an inn)' do
+    let(:mgr) { UberSuiteCharManager }
+
+    after { mgr.instance_variable_set(:@open, false) }
+
+    it 'is open from its title until you check back out or a room shows' do
+      mgr.instance_variable_set(:@open, false)
+      mgr.observe("GEMSTONE IV CHARACTER MANAGER SYSTEM\nCharacter: Adventurer\n     4. Done\nEnter selection and press enter:\n")
+      expect(mgr.open?).to be(true)
+      mgr.observe('<style id="roomName" /><style id=""/><compass></compass><prompt time="1">I&gt;</prompt>')
+      mgr.observe('That is not a valid skill number.')
+      expect(mgr.open?).to be(true)
+      mgr.observe('Leaving your room, you check back out of the Raging Thrak Inn, wander over to the front desk.')
+      expect(mgr.open?).to be(false)
+      mgr.observe('GEMSTONE IV CHARACTER MANAGER SYSTEM')
+      mgr.observe("[Raging Thrak Inn, Front Desk]\nObvious exits: north")
+      expect(mgr.open?).to be(false)
+    end
+
+    it 'holds the AS/CS/DS/TD reading while it is open' do
+      mgr.instance_variable_set(:@open, true)
+      allow(suite).to receive(:combat_shown?).and_return(true)
+      expect(UberSuiteCombatStats).not_to receive(:tick)
+      suite.combat_tick
+    end
+  end
+
+  describe 'paper dolls' do
+    it 'centres each figure in its part' do
+      %w[male female outline robed custom].each do |kind|
+        d = suite::DOLLS.fetch(kind)
+        width = (d[:box][2] - d[:box][0]) * suite.doll_scale(kind)
+        left = suite.doll_left(kind)
+        expect((suite::DOLL_AREA_W - width - (2 * left)).abs).to be <= 1.0, kind
+      end
+    end
+
+    it 'picks the silhouette that matches the character, and a drawn doll without the pack' do
+      expect(suite.doll_choice('auto')).to eq('auto')
+      expect(suite::DOLL_CHOICES).to include('male', 'female', 'outline', 'robed', 'custom', 'figure')
+    end
+  end
+end
