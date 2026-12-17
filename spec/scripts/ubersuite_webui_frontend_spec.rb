@@ -479,7 +479,7 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
       suite.l6_handle([:l6, :release, 1000, 800])
       tree = dialog_tree
       expect(box(tree, 'settings').props[:width]).to eq(suite::DIALOG_W + 100)
-      expect(tree['dlg_ss_0'].props[:max_height]).to eq(suite::SETTINGS_SCROLL_H + 200)
+      expect(tree['dlg_ss_0'].props[:height]).to eq(suite::SETTINGS_SCROLL_H + 200)
       suite.dialog_close
       suite.dialog_open('settings')
       expect(suite.dialog_view[:geo]).to include(w: suite::DIALOG_W + 100, grow: 200)
@@ -495,6 +495,9 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
         tree = dialog_tree
         expect(tree).to include('dlg_move', 'dlg_size')
         expect(box(tree, kind).props[:width]).to eq(900), kind
+        # Taller too: its list or box by the 300 pixels, or blank room above the buttons.
+        tall = tree.values.any? { |c| c.type.to_s == 'scroll' && c.props[:height].to_i >= 300 }
+        expect(tall || tree['dlg_spacer']&.props&.dig(:height) == 300).to be(true), kind
       end
     end
   end
