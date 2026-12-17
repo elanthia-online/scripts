@@ -356,6 +356,48 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
     end
   end
 
+  describe 'buff and debuff rings' do
+    let(:end_ms) { 1_900_000_000_000 }
+    let(:timed) do
+      { name: 'Bleeding', icon: 'drop.debuff', color: :debuff, time: ' ', tip: 'Bleeding: ends at 1:00:00 PM',
+        clock: { start_ms: end_ms - 20_000, end_ms: end_ms } }
+    end
+    let(:posture) { { name: 'Sitting', icon: 'chair.posture', color: :posture, time: '', tip: 'Sitting' } }
+
+    after { suite.instance_variable_set(:@fx_clock, nil) }
+
+    it 'turns the ring and counts the time by the browser clock' do
+      layers = []
+      suite.effects_icons(layers, spec.art, 0, 1, [timed, posture], 'fx', 'none', 300, nil, nil, 'buffs')
+      ring = layers.find { |l| l[:sweep] }
+      expect(ring[:sweep]).to eq(start: end_ms - 20_000, end: end_ms)
+      expect(ring[:src]).to end_with(suite::Icons.ring_name(suite::Icons::RING_STEPS))
+      expect(layers.count { |l| l[:kind] == :image && l[:src].end_with?(suite::Icons.ring_name(0)) }).to eq(1)
+      expect(layers.select { |l| l[:countdown] }.map { |l| l[:countdown] }).to eq([{ end: end_ms, format: 'compact' }])
+      text = []
+      suite.effects_text(text, 0, 60, [timed, posture], 'fx', 'none', 300, nil, nil)
+      expect(text.select { |l| l[:countdown] }.map { |l| l[:countdown] }).to eq([{ end: end_ms, format: 'compact' }])
+    end
+
+    it 'keeps the stepped ring and time where the WebUI cannot count compact times' do
+      stepped = timed.except(:clock).merge(ring: 12, time: '10s')
+      layers = []
+      suite.effects_icons(layers, spec.art, 0, 1, [stepped], 'fx', 'none', 300, nil, nil, 'buffs')
+      expect(layers.none? { |l| l[:sweep] || l[:countdown] }).to be(true)
+      expect(layers.map { |l| l[:text] }).to include('10s')
+    end
+
+    it 'validates where the WebUI has the compact countdown' do
+      skip 'this lich-5 checkout has no compact countdown' unless suite.fx_clock?
+
+      %w[icons emoji text].each do |mode|
+        model = spec.busy_model(icons: mode)
+        model[:suite][:effects] = [timed, posture]
+        expect { spec.build(model) }.not_to raise_error, mode
+      end
+    end
+  end
+
   describe 'paper dolls' do
     it 'centres each figure in its part' do
       %w[male female outline robed custom].each do |kind|
