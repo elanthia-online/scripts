@@ -532,6 +532,21 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
     end
   end
 
+  describe 'the resolution layouts' do
+    it 'keeps the fight around the story: roundtime under the bars, every part but Bigshot on the large ones' do
+      suite::BOARDS.each do |key, _name, _kind, width, height|
+        r = suite.board_defaults(key)
+        board_h = height - suite::BOARD_CHROME - suite::L6_TOP
+        expect(r.values.all? { |x, y, w, h| x >= 0 && y >= 0 && x + w <= width && y + h <= board_h }).to be(true), key
+        expect(r.keys).to include('story', 'prompt', 'bars', 'rt', 'doll', 'creatures', 'hazards'), key
+        expect(r['rt'][0]).to eq(r['bars'][0]), key
+        expect(r).not_to have_key('bigshot')
+        expect(r.keys.sort).to eq((suite::L6_IDS - %w[bigshot]).sort), key unless suite::BOARDS_SMALL.include?(key)
+      end
+      expect(suite::BOARD_KEYS).to include('d3840x2160', 'v2160x3840')
+    end
+  end
+
   describe 'the BIGSHOT part' do
     let(:dir) { Dir.mktmpdir('bigshot_profiles') }
     let(:shown) { { rects: { 'bigshot' => [0, 0, 260, 240] } } }
