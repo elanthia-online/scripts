@@ -547,6 +547,64 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
     end
   end
 
+  describe 'bounty button navigation' do
+    let(:creatures) { UberSuiteCreatures }
+    let(:commands) { [] }
+    let(:messages) { [] }
+
+    before do
+      stub_const('Script', LichStub::Script)
+      allow(Script).to receive(:running).and_return([])
+      allow(creatures).to receive(:running?).with('go2').and_return(false)
+      allow(creatures).to receive(:refresh_bounty_ui)
+      allow(creatures).to receive(:put) { |command| commands << command }
+      allow(creatures).to receive(:respond) { |message| messages << message }
+    end
+
+    def click_bounty_button(command)
+      previous = %i[@own_creatures @creature_clock].to_h { |key| [key, suite.instance_variable_get(key)] }
+      suite.instance_variable_set(:@own_creatures, true)
+      suite.instance_variable_set(:@creature_clock, {})
+      allow(creatures).to receive(:bounty_action_cmd).and_return(command)
+      suite.handle_region('cw_action').value
+    ensure
+      previous.each { |key, value| suite.instance_variable_set(key, value) }
+    end
+
+    it 'stows and asks after a successful guild trip only' do
+      npc = double('taskmaster')
+      allow(creatures).to receive(:find_origin_turnin_npc).and_return(npc)
+      allow(creatures).to receive(:ask_bounty_and_sync) { |target| commands << [:ask, target] }
+      allow(Script).to receive(:run).with('go2', 'advguild').and_return(nil, double('finished go2'))
+
+      click_bounty_button('*cwguild')
+      refused_commands = commands.dup
+      commands.clear
+      click_bounty_button('*cwguild')
+
+      expect([refused_commands, commands]).to eq([[], ['stow all', [:ask, npc]]])
+      expect(messages).to contain_exactly(/go2 did not start.*press the bounty button again/)
+    end
+
+    it 'stops before stowing or looking for the gem dealer when go2 misses the configured shop' do
+      previous = %i[@cw_bounty_task_type @cw_bounty_location].to_h { |key| [key, creatures.instance_variable_get(key)] }
+      creatures.instance_variable_set(:@cw_bounty_task_type, :gem)
+      creatures.instance_variable_set(:@cw_bounty_location, 'Cold River')
+      stub_const('Room', class_double('Room', current: double('wrong room', id: 1, uid: [2], title: 'Wrong room')))
+      allow(creatures).to receive(:capture_gem_origin_context)
+      allow(creatures).to receive(:find_origin_gem_npc)
+      allow(Script).to receive(:run).with('go2', 'u7503259').and_return(double('finished go2'))
+
+      click_bounty_button('*cwgem')
+
+      expect(commands).to be_empty
+      expect(creatures).not_to have_received(:find_origin_gem_npc)
+      expect(messages).to contain_exactly(/go2 did not reach u7503259.*press the bounty button again/)
+    ensure
+      previous.each { |key, value| creatures.instance_variable_set(key, value) }
+    end
+  end
+
   describe 'the BIGSHOT part' do
     let(:dir) { Dir.mktmpdir('bigshot_profiles') }
     let(:shown) { { rects: { 'bigshot' => [0, 0, 260, 240] } } }
@@ -608,6 +666,38 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
       expect(suite).to have_received(:bigshot_stop)
       expect(suite).to have_received(:bigshot_start).with(['bounty'])
       expect(LichStub::UserVars.op['profile_current']).to eq('Kresh Warrens')
+    end
+
+    it 'reports a refused profile restart and clears the busy state' do
+      hunt = double('stopping bigshot', name: 'bigshot', vars: ['bounty', 'bounty'])
+      stub_const('Script', LichStub::Script)
+      allow(Script).to receive(:running).and_return([hunt], [hunt], [hunt], [])
+      allow(hunt).to receive(:kill)
+      allow(hunt).to receive(:join).with(suite::BIGSHOT_STOP_WAIT).and_return(nil)
+      allow(suite).to receive(:start_script).with('bigshot', ['bounty']).and_return(nil)
+
+      suite.bigshot_state(shown)
+      suite.handle_region('bgs_p_1').value
+
+      expect(hunt).to have_received(:join).with(suite::BIGSHOT_STOP_WAIT)
+      expect(suite).to have_received(:start_script).with('bigshot', ['bounty'])
+      expect(suite).to have_received(:msg).with(/Bigshot did not start.*press HUNT again/).once
+      expect(suite.bigshot_state(shown)[:busy]).to be_nil
+    end
+
+    it 'dims SETUP while hunting and answers a click without starting setup' do
+      allow(suite).to receive(:bigshot_scripts).and_return([double('hunting bigshot'), nil])
+      allow(suite).to receive(:start_script)
+
+      state = suite.bigshot_state(shown)
+      layers = suite.l6_part_layers('bigshot', { bigshot: state }, spec.art, 260, 240)
+      suite.handle_region('bgs_setup')
+
+      expect { validate(layers) }.not_to raise_error
+      expect(layers).to include(a_hash_including(text: 'SETUP', foreground: suite.rgb(150, 158, 172, 0.5)))
+      expect(layers).to include(a_hash_including(key: 'bgs_setup', label: 'Stop hunting first.', activates: true))
+      expect(suite).to have_received(:msg).with('Stop hunting first.').once
+      expect(suite).not_to have_received(:start_script)
     end
 
     it 'leaves the settings alone while bigshot\'s setup window is open' do
