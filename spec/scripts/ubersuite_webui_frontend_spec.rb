@@ -398,6 +398,27 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
     end
   end
 
+  describe 'Tab in the command line' do
+    let(:settings) { suite.settings }
+
+    after { settings.delete('tab-target') }
+
+    def tab(map) = map.find { |k| k[:code] == 'Tab' && k[:state].zero? }
+
+    it 'is handed over while the command line has the focus, unless switched off' do
+      expect(tab(suite.macro_keymap(recall: true))).to eq(code: 'Tab', state: 0, in_text: true)
+      expect(tab(suite.macro_keymap(recall: false))).to be_nil
+      settings['tab-target'] = false
+      expect(tab(suite.macro_keymap(recall: true))).to be_nil
+    end
+
+    it 'sends TARGET NEXT, and Shift+Tab is left to move the focus' do
+      expect(suite).to receive(:macro_send).with('target next').once
+      suite.macro_pressed('Tab', 0)
+      suite.macro_pressed('Tab', 1)
+    end
+  end
+
   describe 'paper dolls' do
     it 'centres each figure in its part' do
       %w[male female outline robed custom].each do |kind|
