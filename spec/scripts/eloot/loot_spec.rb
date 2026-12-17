@@ -142,6 +142,7 @@ RSpec.describe 'ELoot::Loot.sell_box_contents' do
     data_obj = Object.new
     data_obj.define_singleton_method(:put_regex) { /put/ }
     mod.define_singleton_method(:data) { data_obj }
+    mod.define_singleton_method(:counted_sell_excluded?) { |_| false }
     # Mirrors ELoot.nearest_shop: nil when the town hasn't got the shop.
     mod.define_singleton_method(:nearest_shop) { |shop| missing.include?(shop) ? nil : "#{shop}-room" }
     mod.const_set(:ELoot, mod)
@@ -172,6 +173,7 @@ RSpec.describe 'ELoot::Loot.sell_box_contents' do
     end
     mod.const_set(:Inventory, inventory)
 
+    mod.define_singleton_method(:protect_keep_counts) { |_| }
     mod.define_singleton_method(:check_items) { |items:| routes[items.first.name] || [] }
     mod.define_singleton_method(:appraise) do |item, place, _data, stow: true|
       recorder << [:appraise, item.name, place]
@@ -2716,7 +2718,7 @@ RSpec.describe 'ELoot::Hoard.hoarding_list' do
   end
 
   let(:item_class) { Struct.new(:name, :type, :id) }
-  let(:data_class) { Struct.new(:container_settings, :hoard_type, :settings, :items_to_hoard) }
+  let(:data_class) { Struct.new(:container_settings, :hoard_type, :settings, :items_to_hoard, :sell_keep_counts) }
 
   let(:container_items) do
     [
@@ -2795,7 +2797,7 @@ RSpec.describe 'ELoot::Hoard.hoarding_list (duplicate-grouping, gem type)' do
   end
 
   let(:item_class) { Struct.new(:name, :type, :id) }
-  let(:data_class) { Struct.new(:container_settings, :hoard_type, :settings, :items_to_hoard) }
+  let(:data_class) { Struct.new(:container_settings, :hoard_type, :settings, :items_to_hoard, :sell_keep_counts) }
 
   let(:harness) do
     # Two containers, each holding its own "fire opal" -- the scenario hoarding_list(single)
