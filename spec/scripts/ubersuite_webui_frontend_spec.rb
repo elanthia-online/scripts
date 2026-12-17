@@ -813,6 +813,21 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
       expect(File.binread(path)).to eq(suite::CONNECTOR_SOURCE)
     end
 
+    it 'names the Ruby4Lich5 current link when it leads to the running Ruby' do
+      root = File.join(dir, 'Ruby4Lich5')
+      [File.join(root, '4.0.10', 'bin'), File.join(root, 'current', 'bin')].each do |bin|
+        FileUtils.mkdir_p(bin)
+        File.write(File.join(bin, 'rubyw.exe'), '')
+      end
+      bindir = File.join(root, '4.0.10', 'bin')
+      allow(Gem).to receive(:win_platform?).and_return(true)
+      expect(suite.frontend_command(bindir)).to eq(File.join(bindir, 'rubyw.exe'))
+      allow(File).to receive(:realpath).and_call_original
+      allow(File).to receive(:realpath).with(File.join(root, 'current', 'bin', 'rubyw.exe')).and_return(File.join(bindir, 'rubyw.exe'))
+      allow(File).to receive(:realpath).with(File.join(bindir, 'rubyw.exe')).and_return(File.join(bindir, 'rubyw.exe'))
+      expect(suite.frontend_command(bindir)).to eq(File.join(root, 'current', 'bin', 'rubyw.exe'))
+    end
+
     it 'carries a connector that parses' do
       expect { RubyVM::InstructionSequence.compile(suite::CONNECTOR_SOURCE) }.not_to raise_error
       expect(suite::CONNECTOR_SOURCE).to include('module UberSuiteConnector')
