@@ -724,4 +724,162 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
       expect(suite::DOLL_CHOICES).to include('male', 'female', 'outline', 'robed', 'custom', 'figure')
     end
   end
+
+  describe 'as the launcher frontend' do
+    # The switch at the top of the module, run again as a fresh start would.
+    let(:switch) { UberSuiteWebUISpec::SOURCE.delete("\r")[/^  if \$frontend\.to_s == FRONTEND_ENTRY .*?^  end$/m] }
+    let(:frontend) { Module.new { class << self; attr_accessor :client; end } }
+
+    around do |example|
+      saved = [$frontend, ARGV.dup]
+      example.run
+    ensure
+      $frontend = saved[0]
+      ARGV.replace(saved[1])
+    end
+
+    before do
+      stub_const('Lich::Common::Frontend', frontend)
+      Lich.define_singleton_method(:log) { |*| nil } unless Lich.respond_to?(:log)
+    end
+
+    it 'reports Saga once started from the UberSuite entry, and a restarted suite still knows' do
+      $frontend = 'ubersuite'
+      suite.module_eval(switch)
+      expect(frontend.client).to eq('saga')
+      $frontend = 'saga' # what Frontend.client= does in Lich
+      expect(suite.frontend_entry?).to be(true)
+      expect(suite.sole_frontend?).to be(true)
+    end
+
+    it 'leaves every other frontend as it is' do
+      $frontend = 'stormfront'
+      ARGV.replace([])
+      suite.module_eval(switch)
+      expect(frontend.client).to be_nil
+      expect(suite.frontend_entry?).to be(false)
+      expect(suite.sole_frontend?).to be(false)
+    end
+  end
+
+  describe 'the Frontends tab entry' do
+    let(:dir) { Dir.mktmpdir('ubersuite_frontend_spec') }
+    let(:path) { File.join(dir, 'ubersuite_webui', 'connector.rb') }
+    let(:other) { { 'label' => 'Mine', 'command' => 'mine.exe', 'arguments' => [], 'capabilities' => [] } }
+    # Lich's FrontendSettings, as far as the suite uses it: the whole file read and replaced.
+    let(:settings) do
+      Class.new do
+        attr_reader :conf
+
+        def initialize(conf) = @conf = conf
+        def load! = Marshal.load(Marshal.dump(@conf))
+        def replace!(builtins:, custom:) = @conf = { 'version' => 1, 'builtins' => builtins, 'custom' => custom }
+      end.new({ 'version' => 1, 'builtins' => { 'wrayth' => { 'command' => 'w.exe' } }, 'custom' => { 'mine' => other } })
+    end
+
+    before do
+      allow(suite).to receive(:frontend_settings).and_return(settings)
+      allow(suite).to receive(:connector_path).and_return(path)
+      allow(suite).to receive(:msg)
+    end
+
+    after { FileUtils.rm_rf(dir) }
+
+    it 'adds UberSuite beside the other entries and writes the connector it runs' do
+      suite.frontend('install')
+      expect(File.binread(path)).to eq(suite::CONNECTOR_SOURCE)
+      expect(settings.conf['builtins']).to eq('wrayth' => { 'command' => 'w.exe' })
+      expect(settings.conf['custom']['mine']).to eq(other)
+      entry = settings.conf['custom']['ubersuite']
+      expect(entry).to include('label' => 'UberSuite', 'arguments' => [path, '%host%', '%port%', '%key%'])
+      expect(entry['capabilities']).to include('xml', 'streams', 'mono')
+    end
+
+    it 'takes it off again and leaves the rest' do
+      suite.frontend('install')
+      suite.frontend('remove')
+      expect(settings.conf['custom'].keys).to eq(['mine'])
+      expect(File.exist?(path)).to be(false)
+    end
+
+    it 'brings an older connector up to date when the entry starts the suite' do
+      suite.frontend('install')
+      File.binwrite(path, '# old')
+      allow(suite).to receive(:frontend_entry?).and_return(false)
+      suite.refresh_connector
+      expect(File.binread(path)).to eq('# old')
+      allow(suite).to receive(:frontend_entry?).and_return(true)
+      suite.refresh_connector
+      expect(File.binread(path)).to eq(suite::CONNECTOR_SOURCE)
+    end
+
+    it 'carries a connector that parses' do
+      expect { RubyVM::InstructionSequence.compile(suite::CONNECTOR_SOURCE) }.not_to raise_error
+      expect(suite::CONNECTOR_SOURCE).to include('module UberSuiteConnector')
+    end
+  end
+
+  describe 'a click that focuses nothing' do
+    def homes(supported)
+      allow(suite).to receive(:focus_home?).and_return(supported)
+      tb = Lich::WebUI::TreeBuilder.new(owner: Object.new, page_id: 'ubersuite', title: 'UberSuite',
+                                        root_props: { bare: true, theme: :dark, size: [1500, 900] })
+      sent = []
+      allow(tb).to receive(:facility).and_wrap_original do |original, name, *rest|
+        name == :focus_home ? sent << rest : original.call(name, *rest)
+      end
+      suite.render(tb, { window: [1500, 900] }.merge(spec.fresh_model), spec.art, Queue.new)
+      sent
+    end
+
+    it 'sends the caret back to the command line where the WebUI can, and builds where it cannot' do
+      expect(homes(true).size).to eq(1)
+      expect(homes(false)).to be_empty
+    end
+
+    it 'asks only a WebUI that has focus_home' do
+      expect(suite.focus_home?).to eq(Lich::WebUI::Contract::FACILITIES.key?(:focus_home))
+    end
+  end
+
+  describe 'the map with Keep Centered' do
+    let(:map) { ::UberSuiteMap }
+    let(:room) { Struct.new(:id) }
+    let(:state) { %i[@map @center_sig @center @center_rev @center_waiting @center_wanted @center_point] }
+
+    around do |example|
+      saved = state.to_h { |v| [v, map.instance_variable_get(v)] }
+      scroll = suite.instance_variable_get(:@map_user_scroll)
+      example.run
+    ensure
+      saved.each { |v, val| map.instance_variable_set(v, val) }
+      suite.instance_variable_set(:@map_user_scroll, scroll)
+    end
+
+    before do
+      state.each { |v| map.instance_variable_set(v, nil) }
+      map.instance_variable_set(:@map, 'spec.png')
+      map.instance_variable_set(:@center_rev, 0)
+      suite.instance_variable_set(:@map_user_scroll, nil)
+      allow(map).to receive(:settings).and_return('keep_centered' => true)
+    end
+
+    def at(time, id, marker)
+      allow(map).to receive(:now).and_return(time)
+      map.center(room.new(id), marker, 1.0, false, 0, 0, 400, 800)
+    end
+
+    it 'centres on a move made while you pan once you stop, and only once' do
+      first = at(100.0, 1, [100, 200, 20, 20])
+      expect(first.first(2)).to eq([110, 210])
+      expect(at(103.0, 1, [100, 200, 20, 20])).to be_nil
+      suite.instance_variable_set(:@map_user_scroll, 103.0) # you drag the map, then walk
+      expect(at(103.5, 2, [300, 600, 30, 30])).to be_nil
+      expect(at(104.9, 2, [300, 600, 30, 30])).to be_nil
+      centred = at(105.2, 2, [300, 600, 30, 30])
+      expect(centred.first(2)).to eq([315, 615])
+      expect(centred[2]).to be > first[2]
+      expect(at(107.0, 2, [300, 600, 30, 30])).to be_nil
+    end
+  end
 end
