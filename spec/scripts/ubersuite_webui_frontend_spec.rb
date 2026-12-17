@@ -419,6 +419,86 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
     end
   end
 
+  describe 'SETTINGS and the dialogs' do
+    let(:settings) { suite.settings }
+
+    before do
+      allow(suite).to receive(:msg)
+      allow(suite).to receive(:voice_names).and_return([])
+    end
+
+    after do
+      suite.dialog_close
+      %w[dialog-geo rt-style rt-layout story-times story-buffer creature-icons background on-top].each { |k| settings.delete(k) }
+    end
+
+    # The dialog as the page draws it, through the real builder.
+    def dialog_tree(page_w = 1400)
+      tb = Lich::WebUI::TreeBuilder.new(owner: Object.new, page_id: 't', title: 't')
+      tb.overlay(key: 'l6', positioned: true) { UberSuiteWebUISpec.suite.dialog_box(self, Queue.new, UberSuiteWebUISpec.suite.dialog_view, 1.0, page_w, 900, page_w) }
+      tb.build.each.to_h { |c| [c.props[:key].to_s, c] }
+    end
+
+    def box(tree, kind) = tree.find { |k, _| k.start_with?("dlg_#{kind}_") }.last
+
+    it 'has a tab for the whole window and for each part, each option once' do
+      suite.dialog_open('settings')
+      v = suite.dialog_view
+      names = v[:sections].map { |s| s[:name] }
+      expect(names.first).to eq('Whole window')
+      expect(names).to include('Story', 'Command line', 'Bars', 'Doll', 'Creatures', 'Roundtime', 'AS/CS/DS/TD', 'Map', 'Screen reader')
+      keys = suite.settings_section_fields(v[:sections]).map { |f| f[:key] }
+      expect(keys).to eq(keys.uniq)
+      expect(keys).to include('design', 'font-scale', 'links', 'story-times', 'rt-style', 'combat-order', 'quick-look', 'reader-rate')
+      expect(keys).not_to include('display-silver', 'display-bounty', 'display-room', 'display-atp', 'display-tp', 'display-percentcap')
+      whole = v[:sections].first
+      expect(suite.settings_section_fields([whole]).map { |f| f[:key] }.grep(/\Astory-/)).to be_empty
+      expect(dialog_tree["dlg_stabs_#{v[:rev]}"].props[:vertical]).to be(true)
+    end
+
+    it 'keeps each value as its field takes it on Okay' do
+      suite.dialog_open('settings')
+      suite.dialog_handle([:dialog, :ok, { 'rt-style' => 'blocks', 'rt-layout' => 'sideways', 'story-times' => true,
+                                           'story-buffer' => 999_999, 'creature-icons' => 30.4, 'background' => 'nonsense' }])
+      expect(settings['rt-style']).to eq('blocks')
+      expect(settings['rt-layout']).not_to eq('sideways')
+      expect(settings['story-times']).to be(true)
+      expect(settings['story-buffer']).to eq(suite::STORY_KEEP_RANGE.last)
+      expect(settings['creature-icons']).to eq(30)
+      expect(settings['background']).not_to eq('nonsense')
+      expect(suite.dialog_view).to be_nil
+    end
+
+    it 'moves a dialog by its title and grows it by its corner, and remembers both' do
+      suite.dialog_open('settings')
+      x0, y0 = box(dialog_tree, 'settings').placement.values_at(:x, :y)
+      suite.l6_handle([:l6, :press, 'dlg', :dlg_move, 500, 40, 1.0, 0, 0, 1])
+      expect(suite.l6_handle([:l6, :release, 580, 90])).to eq(:dialog)
+      expect(box(dialog_tree, 'settings').placement.values_at(:x, :y)).to eq([x0 + 80, y0 + 50])
+      suite.l6_handle([:l6, :press, 'dlg', :dlg_size, 900, 600, 1.0, 0, 0, 1])
+      suite.l6_handle([:l6, :release, 1000, 800])
+      tree = dialog_tree
+      expect(box(tree, 'settings').props[:width]).to eq(suite::DIALOG_W + 100)
+      expect(tree['dlg_ss_0'].props[:max_height]).to eq(suite::SETTINGS_SCROLL_H + 200)
+      suite.dialog_close
+      suite.dialog_open('settings')
+      expect(suite.dialog_view[:geo]).to include(w: suite::DIALOG_W + 100, grow: 200)
+      suite.l6_handle([:l6, :press, 'dlg', :dlg_move, 500, 40, 1.0, 0, 0, 2])
+      expect(suite.dialog_view[:geo]).to be_nil
+    end
+
+    it 'builds every dialog moved and grown' do
+      settings['dialog-geo'] = suite::DIALOG_TITLES.keys.to_h { |k| [k, { 'x' => 10, 'y' => 10, 'w' => 900, 'grow' => 300 }] }
+      (suite::DIALOG_TITLES.keys - ['training']).each do |kind|
+        suite.dialog_close
+        suite.dialog_open(kind)
+        tree = dialog_tree
+        expect(tree).to include('dlg_move', 'dlg_size')
+        expect(box(tree, kind).props[:width]).to eq(900), kind
+      end
+    end
+  end
+
   describe 'paper dolls' do
     it 'centres each figure in its part' do
       %w[male female outline robed custom].each do |kind|
