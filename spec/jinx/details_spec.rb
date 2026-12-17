@@ -195,18 +195,20 @@ module ::Lich
 
           def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
-          # Serves one response from a real local socket, since WebMock can't send a
-          # body slowly. With answer: false it accepts the connection and says nothing.
-          # WebMock is switched off meanwhile (its stubs stay registered): its
-          # Net::HTTP patch buffers real responses, which would hide the trickle.
-          def with_local_server(body: "", byte_delay: 0, answer: true)
+          # Serves one raw HTTP response from a real local socket, since WebMock can't
+          # send slowly: the bytes before drip_from go at once, the rest one at a
+          # time with byte_delay between. With no response it accepts the connection
+          # and says nothing. WebMock is switched off meanwhile (its stubs stay
+          # registered): its Net::HTTP patch buffers real responses.
+          def with_local_server(response: nil, drip_from: 0, byte_delay: 0)
             server = TCPServer.new("127.0.0.1", 0)
             thread = Thread.new do
               client = server.accept
               client.gets("\r\n\r\n")
-              if answer
-                client.write("HTTP/1.1 200 OK\r\nContent-Length: #{body.bytesize}\r\n\r\n")
-                body.each_char { |char| client.write(char); client.flush; sleep(byte_delay) }
+              if response
+                client.write(response[0...drip_from])
+                client.flush
+                response[drip_from..].each_char { |char| client.write(char); client.flush; sleep(byte_delay) }
               else
                 sleep(5)
               end
@@ -223,26 +225,45 @@ module ::Lich
             server&.close
           end
 
+          def ok_head(length) = "HTTP/1.1 200 OK\r\nContent-Length: #{length}\r\n\r\n"
+          CHUNKED_HEAD = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" unless defined?(CHUNKED_HEAD)
+
           # Timeout.timeout turns a regression into a failure instead of a hung suite
+          def expect_timed_out(repo)
+            started = now
+            expect { Timeout.timeout(5) { Details.header(repo, asset) } }.to raise_error(Jinx::Error, "timed out")
+            expect(now - started).to be < 2.0
+          end
+
           it "covers the whole body, so a host that trickles bytes can't hold the fetch" do
-            with_local_server(body: "x" * 50, byte_delay: 0.2) do |repo|
-              started = now
-              expect { Timeout.timeout(5) { Details.header(repo, asset) } }.to raise_error(Jinx::Error, "timed out")
-              expect(now - started).to be < 2.0
-            end
+            head = ok_head(50)
+            with_local_server(response: head + ("x" * 50), drip_from: head.size, byte_delay: 0.2) { |repo| expect_timed_out(repo) }
+          end
+
+          it "covers the status line and headers, which Net::HTTP reads with no hook" do
+            with_local_server(response: ok_head(5) + "notes", drip_from: 0, byte_delay: 0.2) { |repo| expect_timed_out(repo) }
+          end
+
+          it "covers the size lines of a chunked body" do
+            body = "0000000000000000000005\r\nnotes\r\n0\r\n\r\n"
+            with_local_server(response: CHUNKED_HEAD + body, drip_from: CHUNKED_HEAD.size, byte_delay: 0.2) { |repo| expect_timed_out(repo) }
           end
 
           it "gives up on a host that accepts the connection and never answers" do
-            with_local_server(answer: false) do |repo|
-              started = now
-              expect { Timeout.timeout(5) { Details.header(repo, asset) } }.to raise_error(Jinx::Error, "timed out")
-              expect(now - started).to be < 2.0
-            end
+            with_local_server { |repo| expect_timed_out(repo) }
           end
 
           it "still reads a slow body that finishes before the deadline" do
-            with_local_server(body: "slow notes", byte_delay: 0.03) do |repo|
+            head = ok_head(10)
+            with_local_server(response: head + "slow notes", drip_from: head.size, byte_delay: 0.03) do |repo|
               expect(Timeout.timeout(5) { Details.header(repo, asset) }).to eq("slow notes")
+            end
+          end
+
+          it "reads a chunked body" do
+            response = CHUNKED_HEAD + "5\r\nnotes\r\n0\r\n\r\n"
+            with_local_server(response: response, drip_from: response.size) do |repo|
+              expect(Timeout.timeout(5) { Details.header(repo, asset) }).to eq("notes")
             end
           end
         end
