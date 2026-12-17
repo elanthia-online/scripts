@@ -456,6 +456,36 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
       expect(dialog_tree["dlg_stabs_#{v[:rev]}"].props[:vertical]).to be(true)
     end
 
+    it 'offers message formatting and the familiar speech copy as two choices' do
+      suite.dialog_open('settings')
+      feeds = suite.dialog_view[:sections].find { |s| s[:name] == 'Speech and feeds' }
+      expect(suite.settings_section_fields([feeds]).map { |f| f[:key] }).to include('messaging', 'familiar-speech')
+      expect(suite::SETTINGS_AT_START).to include('messaging', 'familiar-speech')
+    end
+
+    it 'hooks the stream only for what is switched on' do
+      hooks = {}
+      hook_class = Class.new do
+        define_singleton_method(:add) { |name, action| hooks[name] = action }
+        define_singleton_method(:remove) { |name| hooks.delete(name) }
+      end
+      stub_const('DownstreamHook', hook_class)
+      messaging = ::UberSuiteMessaging
+      line = "Arlen just bit the dust!\n"
+      allow(messaging).to receive(:messaging_transform).and_return('marked')
+      allow(messaging).to receive(:messaging_frontend_text) { |text| text }
+
+      messaging.start(mark_messages: false, familiar_speech: false)
+      expect(hooks).to be_empty
+      messaging.start(mark_messages: true, familiar_speech: false)
+      expect(hooks.values.first.call(line)).to eq('marked')
+      stub_const('UberSuiteMessaging::MESSAGING_SAGA_FRONTEND', true)
+      messaging.start(mark_messages: false, familiar_speech: true)
+      expect(hooks.values.first.call(line)).to eq(line)
+    ensure
+      messaging&.stop
+    end
+
     it 'keeps each value as its field takes it on Okay' do
       suite.dialog_open('settings')
       suite.dialog_handle([:dialog, :ok, { 'rt-style' => 'blocks', 'rt-layout' => 'sideways', 'story-times' => true,
