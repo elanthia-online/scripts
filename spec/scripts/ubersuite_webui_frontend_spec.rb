@@ -1120,6 +1120,17 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
     end
   end
 
+  describe 'the command hook when the script ends' do
+    it 'is declared to end with the script on a Lich that takes the declaration' do
+      stub_const('UpstreamHook', Module.new { def self.add(_name, _action, persist: nil); end })
+      expect(suite.command_hook_scope).to eq(persist: false)
+    end
+
+    it 'is added the old way on a Lich that does not' do
+      stub_const('UpstreamHook', Module.new { def self.add(_name, _action); end })
+      expect(suite.command_hook_scope).to eq({})
+    end
+  end
   describe 'the map with Keep Centered' do
     let(:map) { ::UberSuiteMap }
     let(:room) { Struct.new(:id) }
