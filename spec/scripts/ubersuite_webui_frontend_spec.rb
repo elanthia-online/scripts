@@ -545,6 +545,29 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
         expect(tall || tree['dlg_spacer']&.props&.dig(:height) == 300).to be(true), kind
       end
     end
+
+    it 'takes a colour pasted into the colour box without Enter' do
+      suite.dialog_open('highlights')
+      suite.dialog_handle([:dialog, :select, suite::STORY_PRESET_TABLE.keys.index('exits')])
+      paste = lambda do |value|
+        q = Queue.new
+        tb = Lich::WebUI::TreeBuilder.new(owner: Object.new, page_id: 't', title: 't')
+        tb.overlay(key: 'l6', positioned: true) { UberSuiteWebUISpec.suite.dialog_box(self, q, UberSuiteWebUISpec.suite.dialog_view, 1.0, 1400, 900, 1400) }
+        tb.build
+        _, change = tb.bindings.find { |(cid, event), _| cid.include?('text_input:dlg_hex_') && event.to_s == 'change' }
+        change.call(Struct.new(:payload).new({ value: value }))
+        suite.dialog_handle(q.pop) until q.empty?
+        suite.dialog_view[:presets]['exits']['color']
+      end
+      expect(paste.call('#7faaff')).to eq('#7faaff')
+      expect(paste.call(' 3366CC ')).to eq('#3366cc')
+      expect(paste.call('#7fa')).to eq('#3366cc') # a part of a colour waits
+      expect(suite.dialog_view[:error]).to be_nil
+      suite.dialog_handle([:dialog, :ok, {}])
+      expect(suite.story_presets['exits']['color']).to eq('#3366cc')
+    ensure
+      settings.delete('presets')
+    end
   end
 
   describe 'the resolution layouts' do
