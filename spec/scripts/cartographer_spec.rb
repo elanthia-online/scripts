@@ -106,6 +106,48 @@ RSpec.describe 'cartographer.lic' do
     expect(File.exist?(File.join(version_dir, 'mapdb.tmp'))).to be(false)
   end
 
+  it 'leaves a version incomplete when its StringProc download fails after deleting the archive' do
+    File.write(File.join(version_dir, 'mapdb.json'), '[1]')
+    File.write(File.join(version_dir, 'stringprocs.tar.gz'), 'left by a failed run')
+    serve_release('')
+    # As download_file does when the host it was redirected to cannot be reached.
+    allow(@manager).to receive(:download_file) do |url, path|
+      if url.end_with?('.gz')
+        FileUtils.rm_f(path)
+        false
+      else
+        File.binwrite(path, '[]')
+        true
+      end
+    end
+
+    @manager.run(['cartographer'])
+
+    expect(@manager.send(:downloaded?, '1.0.0')).to be(false)
+    serve_release(archive_bytes('stringprocs/wayto/room-1-to-2.rb' => 'move "go gate"'))
+    @manager.run(['cartographer'])
+    expect(File.read(File.join(version_dir, 'stringprocs/wayto/room-1-to-2.rb'))).to eq('move "go gate"')
+    expect(@manager.send(:downloaded?, '1.0.0')).to be(true)
+  end
+
+  it 'marks a first download incomplete when its StringProc download fails after deleting the archive' do
+    serve_release('')
+    allow(@manager).to receive(:download_file) do |url, path|
+      if url.end_with?('.gz')
+        FileUtils.rm_f(path)
+        false
+      else
+        File.binwrite(path, '[]')
+        true
+      end
+    end
+
+    @manager.run(['cartographer'])
+
+    expect(File.exist?(File.join(version_dir, 'mapdb.json'))).to be(true)
+    expect(@manager.send(:downloaded?, '1.0.0')).to be(false)
+  end
+
   it 'leaves no directory behind when a first download fails' do
     serve_release('')
     allow(@manager).to receive(:download_file).and_return(false)
