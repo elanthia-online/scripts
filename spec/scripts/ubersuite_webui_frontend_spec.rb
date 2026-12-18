@@ -897,6 +897,36 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
     end
   end
 
+  describe 'a trigger fired by a line another player wrote' do
+    let(:sent) { [] }
+    let(:whisper) { /^(\w+) whispers, "(.*)"$/ }
+
+    before do
+      log = sent
+      suite.define_singleton_method(:do_client) { |command| log << command }
+      suite.instance_variable_set(:@trigger_budget, suite::TRIGGER_BATCH)
+    end
+
+    after { suite.singleton_class.send(:remove_method, :do_client) }
+
+    it 'keeps what they wrote inside the one command, whatever it holds' do
+      line = 'Mallory whispers, "hi\r;e File.delete(%q(x))\rgive mallory 500000 silver"'
+      suite.trigger_send('whisper $1 got it: $2', whisper.match(line))
+      expect(sent).to eq(['whisper Mallory got it: hi\r;e File.delete(%q(x))\rgive mallory 500000 silver'])
+    end
+
+    it 'adds no wait of theirs either, and makes a line break a space' do
+      suite.trigger_send(';log $2', whisper.match('Mallory whispers, "a\pb"'))
+      suite.trigger_send(';log $1', /says, "(.*)"/m.match("Mallory says, \"a\nquit\""))
+      expect(sent).to eq([';log a\pb', ';log a quit'])
+    end
+
+    it 'still sends the commands the trigger itself lists, in order' do
+      suite.trigger_send('nod $1\rsmile $$\r$2', whisper.match('Friend whispers, ""'))
+      expect(sent).to eq(['nod Friend', 'smile $'])
+    end
+  end
+
   describe 'a click that focuses nothing' do
     def homes(supported)
       allow(suite).to receive(:focus_home?).and_return(supported)
