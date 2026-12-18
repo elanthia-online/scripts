@@ -79,6 +79,62 @@ RSpec.describe 'cartographer.lic' do
     expect(@output.grep(/incomplete/)).to be_empty
   end
 
+  it 'keeps an incomplete version when its repair cannot download the map' do
+    File.write(File.join(version_dir, 'mapdb.json'), '[1]')
+    File.write(File.join(version_dir, 'stringprocs.tar.gz'), 'left by a failed run')
+    serve_release('')
+    allow(@manager).to receive(:download_file).and_return(false)
+
+    @manager.run(['cartographer'])
+
+    expect(File.read(File.join(version_dir, 'mapdb.json'))).to eq('[1]')
+    expect(File.exist?(File.join(version_dir, 'mapdb.tmp'))).to be(false)
+    @manager.run(['cartographer --load 1.0.0', '--load', '1.0.0'])
+    expect(@output).to include(a_string_matching(/1\.0\.0 is incomplete/))
+    expect(@manager).to have_received(:load_cartographer_data).once
+  end
+
+  it 'keeps an incomplete version when the downloaded map fails validation' do
+    File.write(File.join(version_dir, 'mapdb.json'), '[1]')
+    File.write(File.join(version_dir, 'stringprocs.tar.gz'), 'left by a failed run')
+    serve_release('')
+    allow(@manager).to receive(:validate_mapdb).and_return(false)
+
+    @manager.run(['cartographer'])
+
+    expect(File.read(File.join(version_dir, 'mapdb.json'))).to eq('[1]')
+    expect(File.exist?(File.join(version_dir, 'mapdb.tmp'))).to be(false)
+  end
+
+  it 'leaves no directory behind when a first download fails' do
+    serve_release('')
+    allow(@manager).to receive(:download_file).and_return(false)
+
+    @manager.run(['cartographer'])
+
+    expect(Dir.exist?(File.join(@data_dir, 'GSIV', '_cartographer', '1.0.0'))).to be(false)
+  end
+
+  it 'loads an incomplete version with a warning when --version cannot reach GitHub' do
+    File.write(File.join(version_dir, 'mapdb.json'), '[1]')
+    File.write(File.join(version_dir, 'stringprocs.tar.gz'), 'left by a failed run')
+    allow(@manager).to receive(:fetch_json).and_return(nil)
+
+    @manager.run(['cartographer --version 1.0.0', '--version', '1.0.0'])
+
+    expect(@output).to include(a_string_matching(/1\.0\.0 is incomplete/))
+    expect(@manager).to have_received(:load_cartographer_data).once
+  end
+
+  it 'marks an incomplete version in --list' do
+    File.write(File.join(version_dir, 'mapdb.json'), '[1]')
+    File.write(File.join(version_dir, 'stringprocs.tar.gz'), 'left by a failed run')
+
+    @manager.run(['cartographer --list', '--list'])
+
+    expect(@output).to include(a_string_matching(/1\.0\.0 .*\(incomplete\)/))
+  end
+
   it 'warns when --load picks an incomplete version' do
     File.write(File.join(version_dir, 'mapdb.json'), '[]')
     File.write(File.join(version_dir, 'stringprocs.tar.gz'), 'left by a failed run')
