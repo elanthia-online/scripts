@@ -38,9 +38,9 @@ module Migration
   end
 
   # Written at the top of gameobj-data.xml. The published copy lives in this
-  # repository (scripts/gameobj-data.xml) so Lich, ;lich5-update, ;jinx and
-  # ;repository can fetch it from GitHub; it must stay exactly what the
-  # migrations produce.
+  # repository (scripts/gameobj-data.xml) so Lich's updater and ;jinx can
+  # fetch it from GitHub (and ;repository will, once it moves there;
+  # lich-5#1678); it must stay exactly what the migrations produce.
   HEADER = <<~XML.freeze
     <!--
       GENERATED FILE: do not edit by hand.
