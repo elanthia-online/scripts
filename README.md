@@ -5,9 +5,7 @@
 
 This project is here to easily automate shared collaboration on scripts for Lich.
 
-Scripts merged to `master` are published from GitHub: through Lich's own updater (`;lich5-update`),
-the jinx repository at https://extras.repo.elanthia.online, and `;repository`. Tillmen's repository
-server, which this repository used to upload to, is offline.
+It will automatically publish changed scripts on merges to `master`
 
 # collaboration
 
