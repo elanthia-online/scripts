@@ -481,7 +481,7 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
     it 'hooks the stream only for what is switched on' do
       hooks = {}
       hook_class = Class.new do
-        define_singleton_method(:add) { |name, action| hooks[name] = action }
+        define_singleton_method(:add) { |name, action, **_how| hooks[name] = action }
         define_singleton_method(:remove) { |name| hooks.delete(name) }
       end
       stub_const('DownstreamHook', hook_class)
@@ -1093,7 +1093,13 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
 
     it 'reads no speech commands of its own into the Mac voice' do
       stub_const("#{suite}::OS_KIND", :mac)
-      expect(suite.voice_command('hello [[slnc 60000]] there').last).to end_with('hello [ [slnc 60000]] there')
+      expect(suite.voice_command('hello [[slnc 60000]] there').last).to end_with('hello ((slnc 60000]] there')
+      # Three or more brackets in a row still held a pair once one was split off.
+      ['hi [[[slnc 600000]] there', '[[[[volm 0]]', '[ [[rate 400]] [[['].each do |heard|
+        spoken = suite.voice_command(heard).last
+        expect(spoken).to start_with('[[volm ')
+        expect(spoken.sub(/\A\[\[volm [\d.]+\]\] /, '')).not_to include('[')
+      end
     end
   end
 
@@ -1129,6 +1135,63 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
     it 'is added the old way on a Lich that does not' do
       stub_const('UpstreamHook', Module.new { def self.add(_name, _action); end })
       expect(suite.command_hook_scope).to eq({})
+    end
+  end
+
+  describe 'the hooks kept for the whole session' do
+    # Stand-ins that take what Lich's registries take and note how each hook was added.
+    let(:added) { {} }
+    let(:registry) do
+      notes = added
+      Module.new do
+        define_singleton_method(:add) { |name, _action, persist: nil, priority: 0| notes[name] = { persist: persist, priority: priority } }
+        define_singleton_method(:remove) { |_name| nil }
+      end
+    end
+
+    before do
+      stub_const('DownstreamHook', registry)
+      stub_const('UpstreamHook', registry)
+    end
+
+    it 'are each declared to end with the script, so a kill leaves none behind' do
+      # The parts that read the game to start are stood in for; each still
+      # adds its hook through the real method.
+      %w[UberSuiteCreatures UberSuiteFilters UberSuiteTimers].each { |name| stub_const(name, double(name).as_null_object) }
+      stub_const('Lich::Messaging', double('Messaging').as_null_object)
+      stub_const('Char', double('Char', name: 'Tester').as_null_object) unless defined?(::Char)
+      stub_const('Room', double('Room').as_null_object) unless defined?(::Room)
+      # The story also starts a thread that reads script output: not wanted here.
+      allow(Thread).to receive(:new)
+      failed = []
+      allow(suite).to receive(:msg) { |text| failed << text }
+      kept = %i[@own_timers @timers_failed @own_filters @filters_failed @own_creatures @creature_clock @story_game @story_reader]
+      saved = kept.to_h { |name| [name, suite.instance_variable_get(name)] }
+      open = ::UberSuiteCharManager.instance_variable_get(:@open)
+      begin
+        kept.each { |name| suite.instance_variable_set(name, nil) }
+        ::UberSuiteMessaging.start
+        ::UberSuiteCharManager.start([])
+        ::UberSuiteCombatStats.start
+        suite.watch_exp
+        suite.start_creatures
+        suite.start_filters
+        suite.timers_tick
+        suite.watch_feet
+        suite.watch_feed
+        suite.watch_hook_story
+        suite.watch_commands
+      ensure
+        saved.each { |name, value| suite.instance_variable_set(name, value) }
+        ::UberSuiteCharManager.instance_variable_set(:@open, open)
+      end
+
+      expect(failed).to eq([])
+      names = [::UberSuiteMessaging::HOOK, ::UberSuiteCharManager::HOOK, ::UberSuiteCombatStats::HOOK,
+               suite::EXP_HOOK, suite::CREATURE_HOOK, suite::FILTER_HOOK, suite::TIMER_HOOK, suite::FEET_HOOK,
+               suite::FEED_HOOK, suite::STORY_HOOK, suite::COMMAND_HOOK]
+      expect(added.keys).to match_array(names)
+      expect(added.reject { |_name, how| how[:persist] == false }).to eq({})
     end
   end
   describe 'the map with Keep Centered' do
