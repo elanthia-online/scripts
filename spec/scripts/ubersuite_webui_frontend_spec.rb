@@ -800,6 +800,68 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
     end
   end
 
+  describe 'picking a bigshot profile while hunting' do
+    let(:dir) { Dir.mktmpdir('ubersuite_bigshot_spec') }
+    let(:hunt) { double('bigshot', vars: ['bigshot quick', 'quick'], kill: nil) }
+    let(:uservars) { Struct.new(:op).new(:untouched) }
+
+    before do
+      stub_const('UserVars', uservars)
+      allow(suite).to receive(:bigshot_dir).and_return(dir)
+      allow(suite).to receive(:bigshot_scripts).and_return([hunt, nil])
+      allow(suite).to receive(:settings).and_return({})
+      allow(suite).to receive(:bigshot_job) { |_doing, &blk| blk.call }
+      allow(suite).to receive(:bigshot_stop) { hunt.kill }
+      allow(suite).to receive(:bigshot_start)
+      allow(suite).to receive(:msg)
+    end
+
+    after { FileUtils.rm_rf(dir) }
+
+    it 'leaves bigshot hunting when the profile cannot be read' do
+      File.write(File.join(dir, 'bad.yaml'), "a: [unclosed\n")
+      suite.bigshot_pick('bad')
+      suite.bigshot_pick('gone')
+      expect(hunt).not_to have_received(:kill)
+      expect(suite).not_to have_received(:bigshot_start)
+      expect(uservars.op).to eq(:untouched)
+      expect(suite).to have_received(:msg).with(/could not be read/).twice
+    end
+
+    it 'stops, loads and starts again with a profile it can read' do
+      File.write(File.join(dir, 'good.yaml'), { 'hunting_stance' => 'offensive' }.to_yaml)
+      suite.bigshot_pick('good')
+      expect(hunt).to have_received(:kill)
+      expect(uservars.op).to include('hunting_stance' => 'offensive', 'profile_current' => 'good')
+      expect(suite).to have_received(:bigshot_start).with(['quick'])
+    end
+  end
+
+  describe 'the befriend list request' do
+    after do
+      suite.instance_variable_get(:@friends_thread)&.kill
+      %i[@friends_thread @friends_due @friends_asked].each { |v| suite.instance_variable_set(v, nil) }
+    end
+
+    # A hook calls friends_fetch on Lich's thread; a thread started there is not the script's.
+    it 'starts no thread where it is asked for; the loop does, once it is due' do
+      asked = []
+      allow(suite).to receive(:friends_ask) { |c| asked << c; [] }
+      allow(suite).to receive(:settings).and_return({})
+      allow(suite).to receive(:save_settings)
+      suite.instance_variable_set(:@friends_thread, nil)
+      suite.friends_fetch(delay: 30)
+      expect(suite.instance_variable_get(:@friends_thread)).to be_nil
+      suite.friends_tick
+      expect(suite.instance_variable_get(:@friends_thread)).to be_nil
+      suite.friends_fetch
+      suite.friends_tick
+      suite.instance_variable_get(:@friends_thread).join(2)
+      expect(asked).to eq(['befriend list all'])
+      expect(suite.instance_variable_get(:@friends_due)).to be_nil
+    end
+  end
+
   describe 'the Frontends tab entry' do
     let(:dir) { Dir.mktmpdir('ubersuite_frontend_spec') }
     let(:path) { File.join(dir, 'ubersuite_webui', 'connector.rb') }
@@ -819,9 +881,36 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
       allow(suite).to receive(:frontend_settings).and_return(settings)
       allow(suite).to receive(:connector_path).and_return(path)
       allow(suite).to receive(:msg)
+      stub_const('DATA_DIR', dir)
     end
 
     after { FileUtils.rm_rf(dir) }
+
+    # Lich answers a frontends.yml it cannot apply with an empty list, or the
+    # one it had before: the entries only the file holds must not be written over.
+    it 'changes nothing when frontends.yml holds an entry Lich did not load' do
+      File.write(File.join(dir, 'frontends.yml'), { 'version' => 1, 'custom' => { 'mine' => other, 'broken' => other } }.to_yaml)
+      before = Marshal.load(Marshal.dump(settings.conf))
+      suite.frontend('install')
+      suite.frontend('remove')
+      expect(settings.conf).to eq(before)
+      expect(File.exist?(path)).to be(false)
+      expect(suite).to have_received(:msg).with(/nothing was changed/).twice
+    end
+
+    it 'changes nothing when frontends.yml does not parse' do
+      File.write(File.join(dir, 'frontends.yml'), "custom:\n  mine: [unclosed\n")
+      before = Marshal.load(Marshal.dump(settings.conf))
+      suite.frontend('install')
+      expect(settings.conf).to eq(before)
+    end
+
+    it 'installs when every entry in frontends.yml was loaded, whatever the case of its name' do
+      File.write(File.join(dir, 'frontends.yml'), { 'version' => 1, 'builtins' => { 'wrayth' => { 'command' => 'w.exe' } },
+                                                    'custom' => { 'Mine' => other, 'note' => 'not an entry' } }.to_yaml)
+      suite.frontend('install')
+      expect(settings.conf['custom'].keys).to contain_exactly('mine', 'ubersuite')
+    end
 
     it 'adds UberSuite beside the other entries and writes the connector it runs' do
       suite.frontend('install')

@@ -28,8 +28,10 @@
   data/frontends.yml through Lich's own settings, keeping the other
   entries. frontend remove takes both away.
 
-  While it runs it stops the e*_sagapanel scripts (they draw only for
-  Saga) and answers their * commands, keeping their saved settings. Its
+  It stops the e*_sagapanel scripts (they draw only for Saga) and, while
+  it runs, answers their * commands, keeping their saved settings. It
+  does not start them again: beside Saga, start them yourself after
+  closing the suite. Its
   art is drawn into data/ubersuite_webui/ on first run; the neon, lich,
   creature, profession and silhouette doll art packs are optional and used
   when installed there.
@@ -3524,8 +3526,10 @@ module UberSuiteWebUI
     args = hunt ? Array(hunt.vars)[1..].to_a.compact : []
     start = hunt || settings['bigshot-start'] == true
     bigshot_job(hunt ? "Switching to #{name}" : "Loading #{name}") do
-      bigshot_stop if hunt
-      if bigshot_load(name)
+      # Read before the hunt is stopped: a profile that cannot be read leaves bigshot hunting.
+      if (op = bigshot_read(name))
+        bigshot_stop if hunt
+        bigshot_load(name, op)
         bigshot_start(args) if start
       end
     end
@@ -3545,24 +3549,31 @@ module UberSuiteWebUI
 
   # Loads a profile into bigshot's settings, as its Load Profile does.
   # @return [Boolean] whether it loaded
-  def self.bigshot_load(name)
+  # A profile's settings as bigshot keeps them, nil (and a message) when the file cannot be read.
+  def self.bigshot_read(name)
     path = File.join(bigshot_dir, "#{name}.yaml")
     data = YAML.safe_load_file(path, permitted_classes: [Symbol], aliases: true)
     unless data.is_a?(Hash)
       msg("Bigshot profile #{name} could not be read.")
-      return false
+      return nil
     end
 
     op = data.transform_keys(&:to_s)
     op['profile_current'] = name
     op['save_profile_name'] = ''
+    op
+  rescue StandardError => e
+    msg("Bigshot profile #{name} could not be read: #{e.message}")
+    nil
+  end
+
+  def self.bigshot_load(name, op = bigshot_read(name))
+    return false unless op
+
     UserVars.op = op
     @bigshot_profiles = nil
     msg("Bigshot profile #{name} loaded.")
     true
-  rescue StandardError => e
-    msg("Bigshot profile #{name} could not be read: #{e.message}")
-    false
   end
 
   # Stops the hunting bigshot and waits for it to finish (its exit
@@ -17447,6 +17458,7 @@ module UberSuiteWebUI
   # The Saga panel suite and its panels draw only for Saga, and the suite has
   # everything they show built in: while it runs they are stopped (checked at
   # the start and every few seconds, so an autostart that comes later is too).
+  # They are not started again when it closes; the message says so.
   SAGA_PANEL_SCRIPT = /\A(?:esagapanelsuite|\w+_sagapanel)\z/i.freeze
 
   def self.stop_saga_panels
@@ -17455,7 +17467,8 @@ module UberSuiteWebUI
     return if found.empty?
 
     found.each { |scr| scr.kill rescue nil }
-    msg "stopped #{found.map(&:name).uniq.join(', ')}: the suite has what they show built in."
+    msg "stopped #{found.map(&:name).uniq.join(', ')}: the suite has what they show built in. " \
+        'It does not start them again; start them yourself after closing the suite if you play in Saga.'
   rescue StandardError => e
     debug "saga panels: #{e.message}"
   end
@@ -17794,6 +17807,32 @@ module UberSuiteWebUI
     debug "connector: #{e.message}"
   end
 
+  FRONTENDS_FILE = 'frontends.yml'.freeze
+
+  # True when everything in frontends.yml is in what Lich loaded from it.
+  # Lich answers a file it cannot parse with an empty list, and one with an
+  # entry it refuses with the list it had before; written back, either would
+  # drop the player's other entries.
+  def self.frontends_file_read?(now, path = File.join(DATA_DIR, FRONTENDS_FILE))
+    return true unless File.file?(path)
+
+    raw = YAML.safe_load_file(path, permitted_classes: [], permitted_symbols: [], aliases: false)
+    return true unless raw.is_a?(Hash)
+
+    fe = defined?(Lich::Common::Frontend) ? Lich::Common::Frontend : nil
+    names = { 'custom'   => ->(k) { k.to_s.strip.downcase },
+              'builtins' => ->(k) { fe.respond_to?(:canonical_name) ? fe.canonical_name(k.to_s.strip).to_s : k.to_s.strip } }
+    names.all? do |key, name|
+      have = raw[key]
+      next true unless have.is_a?(Hash)
+
+      loaded = (now[key] || {}).keys.map(&:to_s)
+      have.all? { |id, entry| !entry.is_a?(Hash) || loaded.include?(name.call(id)) }
+    end
+  rescue Psych::Exception, SystemCallError
+    false
+  end
+
   # ;ubersuite_webui_frontend frontend [install|remove]
   def self.frontend(action)
     fs = frontend_settings
@@ -17801,6 +17840,11 @@ module UberSuiteWebUI
 
     now = fs.load!
     custom = (now['custom'] || {}).dup
+    if %w[install remove].include?(action.to_s.downcase) && !frontends_file_read?(now)
+      return msg("Lich could not read all of data/#{FRONTENDS_FILE}, so nothing was changed: saving now would drop the entries " \
+                 'it could not read. Open the launcher\'s Frontends tab, fix or remove the entry it complains about, and try again.')
+    end
+
     case action.to_s.downcase
     when 'install'
       write_connector
@@ -24681,13 +24725,23 @@ module UberSuiteWebUI
   FRIENDS_START = /friends|befriend|\A\s*\d+\.\s/i.freeze
   FRIEND_ROW = /\A\s*\d+\.\s+([A-Z][A-Za-z'-]+)/.freeze
 
-  # Asks the game for your befriend list, quietly, in the background.
+  # Asks the game for your befriend list, quietly, in the background. Hooks
+  # call this on Lich's own threads, where a thread started would not be the
+  # script's: ;kill would not reach it and it would have no script to send
+  # for it. So this only notes the request, and the suite's loop starts the
+  # thread (friends_tick).
   def self.friends_fetch(delay: 0, say: false)
     @friends_asked = true
-    return if @friends_thread&.alive?
+    @friends_due = [Time.now + delay, say || (@friends_due && @friends_due[1]) || false]
+  end
 
+  def self.friends_tick
+    due = @friends_due
+    return if due.nil? || Time.now < due[0] || @friends_thread&.alive?
+
+    @friends_due = nil
+    say = due[1]
     @friends_thread = Thread.new do
-      sleep delay if delay.positive?
       names = friends_ask('befriend list all')
       names = friends_ask('befriend list') if names.nil?
       if names
@@ -26443,7 +26497,7 @@ module UberSuiteWebUI
     watch_commands
     filters_tick
     experience_tick
-    quiet_job { periodic_checks } unless UberSuiteCharManager.open?
+    quiet_job { periodic_checks } unless UberSuiteCharManager.open? || Script.running?('go2')
     last_check = Time.now
     auto = settings['auto-resize']
     saved = settings['window'] if auto
@@ -26621,6 +26675,7 @@ module UberSuiteWebUI
         last_check = Time.now
       end
       saga_panels_tick
+      friends_tick
       experience_tick
       creatures_tick
       filters_tick
@@ -26636,6 +26691,8 @@ module UberSuiteWebUI
   ensure
     stop_commands rescue nil
     @quiet_job&.kill rescue nil
+    @friends_thread&.kill rescue nil
+    @friends_due = nil
     UberSuiteCharManager.stop rescue nil
     UberSuiteCombatStats.stop rescue nil
     voice_shutdown rescue nil
