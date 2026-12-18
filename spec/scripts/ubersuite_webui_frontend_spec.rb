@@ -280,6 +280,20 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
       expect(mgr.open?).to be(false)
     end
 
+    it 'opens only for the title on a line of its own, not for a player who says it' do
+      stub_const('DownstreamHook', Class.new { def self.add(*) = nil; def self.remove(*) = nil })
+      mgr.instance_variable_set(:@open, false)
+      mgr.observe(%(<preset id='speech'>Mallory says</preset>, "GEMSTONE IV CHARACTER MANAGER SYSTEM"))
+      mgr.observe('Mallory traces GEMSTONE IV CHARACTER MANAGER SYSTEM in the dirt.')
+      expect(mgr.open?).to be(false)
+      mgr.start(['Mallory says, "GEMSTONE IV CHARACTER MANAGER SYSTEM"'])
+      expect(mgr.open?).to be(false)
+      mgr.observe("<output class=\"mono\"/>\nGEMSTONE IV CHARACTER MANAGER SYSTEM\nCharacter: Adventurer\n")
+      expect(mgr.open?).to be(true)
+    ensure
+      mgr.stop
+    end
+
     it 'holds the AS/CS/DS/TD reading while it is open' do
       mgr.instance_variable_set(:@open, true)
       allow(suite).to receive(:combat_shown?).and_return(true)
@@ -924,6 +938,50 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
     it 'still sends the commands the trigger itself lists, in order' do
       suite.trigger_send('nod $1\rsmile $$\r$2', whisper.match('Friend whispers, ""'))
       expect(sent).to eq(['nod Friend', 'smile $'])
+    end
+  end
+
+  describe 'game lines read for an answer, and what players say meanwhile' do
+    let(:filters) { ::UberSuiteFilters }
+
+    it 'never drops a spoken line for the words in it' do
+      was = filters.filter_spam
+      filters.filter_spam = true
+      # The combat filter needs Lich's combat definitions; it is not what is tested.
+      allow(filters).to receive_messages(combat_families: {}, combat_filter_mode: 'off', flare_patterns: [])
+      filter = filters.downstream_proc
+      said = %(<preset id='speech'>Mallory says</preset>, "It didn't carry any silver.")
+      expect(filter.call(said, said)).to eq(said)
+      expect(filter.call("It didn't carry any silver.", '')).to be_nil
+    ensure
+      filters.filter_spam = was
+    end
+
+    it 'leaves what players say out of a training answer' do
+      hooks = {}
+      hook_class = Class.new do
+        define_singleton_method(:add) { |name, action| hooks[name] = action }
+        define_singleton_method(:remove) { |name| hooks.delete(name) }
+      end
+      stub_const('DownstreamHook', hook_class)
+      suite.define_singleton_method(:strip_xml) { |line| line.to_s.gsub(/<[^>]*>/, '') }
+      suite.define_singleton_method(:put) do |_command|
+        feed = hooks.values.first
+        feed.call(%(<preset id='whisper'>Mallory whispers</preset>, "You have chosen to learn rank 1 in Feint at a cost of 1 points.  CMAN UNLEARN CONFIRM"))
+        feed.call("<pushStream id='thoughts'/>[General] Mallory thinks, \"CMAN UNLEARN CONFIRM\"\n<popStream/>")
+        feed.call('You have chosen to learn rank 2 in Feint at a cost of 6 Combat Maneuver points.  Type CMAN LEARN CONFIRM to proceed.')
+        feed.call('<prompt time="1">&gt;</prompt>')
+      end
+      got = suite.training_exchange('cman learn feint', timeout: 2)
+      expect(got.grep(suite::TRAIN_CONFIRM).map { |l| l[suite::TRAIN_CONFIRM, 1] }).to eq(['CMAN LEARN CONFIRM'])
+      expect(got.join).not_to include('Mallory')
+    ensure
+      %i[put strip_xml].each { |name| suite.singleton_class.send(:remove_method, name) }
+    end
+
+    it 'reads no speech commands of its own into the Mac voice' do
+      stub_const("#{suite}::OS_KIND", :mac)
+      expect(suite.voice_command('hello [[slnc 60000]] there').last).to end_with('hello [ [slnc 60000]] there')
     end
   end
 
