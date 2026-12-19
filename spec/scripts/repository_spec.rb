@@ -274,6 +274,64 @@ RSpec.describe 'repository.lic' do
     end
   end
 
+  describe "handing EO's scripts to ;lich5-update" do
+    let(:tracked) { [] }
+    let(:refuse) { [] }
+    let(:asked) { [] }
+
+    before do
+      list = tracked
+      refused = refuse
+      calls = asked
+      stub_const('Lich::Util::Update::SCRIPT_REPOS',
+                 'scripts' => { default_tracked: %w[go2.lic], script_prefix: 'scripts', subdirs: {} })
+      stub_const('Lich::Util::Update::TrackedScripts', Class.new do
+        define_method(:track_script) { |_key, name| (calls << name) && (list << name unless refused.include?(name)) }
+      end)
+      allow(UserVars).to receive(:tracked_scripts) { { 'scripts' => list } }
+      serve_index(entry('bigshot', source: 'scripts', body: 'b'), entry('eloot', source: 'scripts', body: 'e'),
+                  entry('foo', source: 'community', body: 'f'))
+    end
+
+    it 'set-updatable on an EO script tracks it in Lich instead of here' do
+      run('set-updatable', 'bigshot')
+      expect(tracked).to eq(['bigshot.lic'])
+      expect(settings['updatable'][:scripts]).to be_empty
+      expect(said.join).to include('lich5-update')
+    end
+
+    it 'keeps it here when Lich refuses it' do
+      refuse << 'bigshot.lic'
+      run('set-updatable', 'bigshot')
+      expect(settings['updatable'][:scripts].map { |s| s[:filename] }).to eq(['bigshot.lic'])
+    end
+
+    it 'community scripts stay with repository' do
+      run('set-updatable', 'foo')
+      expect(tracked).to be_empty
+      expect(settings['updatable'][:scripts].map { |s| s[:filename] }).to eq(['foo.lic'])
+    end
+
+    it 'a plain download stays with repository' do
+      run('download', 'bigshot')
+      expect(tracked).to be_empty
+      expect(File.read(script_path('bigshot.lic'))).to eq('b')
+    end
+
+    it "moves existing EO entries to Lich at download-updates, and updates the refused ones itself, asking once" do
+      refuse << 'eloot.lic'
+      settings['updatable'][:mapdb].clear
+      settings['updatable'][:scripts] = %w[bigshot.lic eloot.lic foo.lic].map { |f| { filename: f, game: 'gs', author: 'x' } }
+      run('download-updates')
+      run('download-updates')
+      expect(tracked).to eq(['bigshot.lic'])
+      expect(asked).to eq(%w[bigshot.lic eloot.lic])
+      expect(settings['updatable'][:scripts].map { |s| s[:filename] }).to eq(%w[eloot.lic foo.lic])
+      expect(File.read(script_path('eloot.lic'))).to eq('e')
+      expect(File.exist?(script_path('bigshot.lic'))).to be(false)
+    end
+  end
+
   describe 'set-updatable' do
     it "won't add a script Lich keeps current" do
       serve_index(entry('go2', source: 'scripts', body: 'go', game: 'any'))
@@ -361,22 +419,23 @@ RSpec.describe 'repository.lic' do
       expect(Dir.children(map_dir).sort).to eq(["map-#{published}.json", *(3..5).map { |i| "map-#{1_700_000_000 + i}.json" }].sort)
     end
 
-    it 'keeps a newer map the player saved, at login and when asked' do
-      serve_release
-      local_map(published + 60, '[{"id":1}]')
-      settings['updatable'][:mapdb][game] = true
-      run('download-updates')
-      run('download-mapdb')
-      expect(downloads).to be_empty
-      expect(said.grep(/local changes newer/).length).to eq(2)
-    end
-
-    it 'download-mapdb --force keeps the newer map as .bak and installs the release' do
+    it 'keeps a newer map the player saved at login' do
       serve_release
       local = local_map(published + 60, '[{"id":1}]')
-      run('download-mapdb', '--force')
+      settings['updatable'][:mapdb][game] = true
+      run('download-updates')
+      expect(downloads).to be_empty
+      expect(File.exist?(local)).to be(true)
+      expect(said.grep(/local changes newer/).length).to eq(1)
+    end
+
+    it 'download-mapdb replaces it as v2 did, keeping it as .bak' do
+      serve_release
+      local = local_map(published + 60, '[{"id":1}]')
+      run('download-mapdb')
       expect(File.exist?("#{local}.bak")).to be(true)
       expect(File.read(File.join(map_dir, "map-#{published}.json"))).to eq(map_json)
+      expect(said.join).to include('.bak')
     end
 
     it 'refuses a download that does not match the release digest' do
