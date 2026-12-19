@@ -200,8 +200,19 @@ module PortkeySpec
       it 'stops with a message when the new pass is refused too' do
         run_main(outcomes: [:buy, :buy], restock: [[new_pass]])
         expect(log.grep(/^use /)).to eq(['use 100', 'use 200'])
-        expect(log.last).to match(/^say: The new day pass was refused as well/)
+        expect(log.last).to match(/^say: Another day pass was refused as well/)
         expect(log).not_to include('random walk')
+      end
+
+      # The retry skips only the pass just dropped, so a second expired pass in
+      # the sack is used next. Nothing is bought, and the message must not say
+      # that a new pass failed.
+      it 'stops without buying when a second old pass is refused too' do
+        sack.contents << item.new('300', 'Chronomage day pass')
+        run_main(outcomes: [:buy, :buy], restock: [])
+        expect(log.grep(/^use /)).to eq(['use 100', 'use 300'])
+        expect(log.grep(/^ask #7/)).to be_empty
+        expect(log.last).to eq('say: Another day pass was refused as well. Stopping here so no more passes are bought; run ;portkey again to buy a new one.')
       end
 
       it 'stops with a message when no new pass could be bought' do
