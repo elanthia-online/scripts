@@ -11,19 +11,19 @@
 require_relative '../spec_helper'
 
 module LichVersionCheckSpec
-  # script => the minimum its inline check enforced before the move
+  # script => its minimum. Script.require_lich_version! shipped in Lich 5.19.0,
+  # so the seven scripts that allowed an older Lich now start there.
   MINIMUMS = {
-    'banditpatrol' => '5.7.0',
+    'banditpatrol' => '5.19.0',
     'elogin'       => '5.20.0',
-    'flarelog'     => '5.10.0',
-    'resource'     => '5.5.0',
-    'shift'        => '5.7.0',
-    'spellactive'  => '5.9.0',
-    'symbolz'      => '5.9.0',
-    'uberbar_eo'   => '5.11.0'
+    'flarelog'     => '5.19.0',
+    'resource'     => '5.19.0',
+    'shift'        => '5.19.0',
+    'spellactive'  => '5.19.0',
+    'symbolz'      => '5.19.0',
+    'uberbar_eo'   => '5.19.0'
   }.freeze
 
-  # Script.require_lich_version! shipped in Lich 5.19.0.
   SHARED_CHECK_SINCE = Gem::Version.new('5.19.0')
   HEADER = /^[\s\t#]*required:[\s\t]*Lich[\s\t]*(?:>=?[\s\t]*)?([\d.]+)/i
   CHECK_LINE = /^\s*exit (?:if|unless) .*Script\.require_lich_version!$/
@@ -66,10 +66,9 @@ module LichVersionCheckSpec
           expect(stopped?(double('Script', require_lich_version!: false))).to be(true)
         end
 
-        if Gem::Version.new(minimum) < SHARED_CHECK_SINCE
-          it 'still runs on a Lich that predates the shared check' do
-            expect(stopped?(Module.new)).to be(false)
-          end
+        it 'calls the shared check plainly, and requires a Lich that has it' do
+          expect(check.strip).to eq('exit unless Script.require_lich_version!')
+          expect(Gem::Version.new(minimum)).to be >= SHARED_CHECK_SINCE
         end
       end
     end
