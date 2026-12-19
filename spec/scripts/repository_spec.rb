@@ -389,6 +389,24 @@ RSpec.describe 'repository.lic' do
       expect(said.grep(/changes of yours, so repository keeps/).length).to eq(1)
     end
 
+    # A copy from before 3.00 has no install record: an old server copy or a
+    # restored backup can't be told from an edit, so no hand-off decision is
+    # made until repository installs it once
+    it 'makes no hand-off decision for a differing copy repository never installed, and hands it off once it has' do
+      File.write(script_path('bigshot.lic'), 'an old server copy')
+      File.utime(Time.at(1_795_000_000), Time.at(1_795_000_000), script_path('bigshot.lic'))
+      settings['updatable'][:mapdb].clear
+      settings['updatable'][:scripts] = [{ filename: 'bigshot.lic', game: 'gs', author: 'x' }]
+      run('download-updates')
+      expect(asked).to be_empty
+      expect(settings['updatable'][:scripts].first).not_to include(:lich_edited)
+      expect(said.grep(/changes of yours, so repository keeps/)).to be_empty
+
+      run('download', 'bigshot') # the player takes the current copy
+      run('download-updates')
+      expect(tracked['Alice']).to eq(['bigshot.lic'])
+    end
+
     it 'set-updatable on an edited EO script keeps it here, and says why' do
       File.write(script_path('bigshot.lic'), 'my edits')
       File.utime(Time.at(1_795_000_000), Time.at(1_795_000_000), script_path('bigshot.lic'))
