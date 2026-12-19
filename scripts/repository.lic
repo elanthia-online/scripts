@@ -1,18 +1,32 @@
 =begin
 
-  This script allows you to connect to the Lich server to upload and download scripts,
-  and the map database.
+  Find, download and update Lich scripts and the map database.
+
+  Scripts come from the Elanthia Online script registry
+  (https://script-registry.elanthia.online), which lists EO's curated
+  repositories and the community repository
+  (https://github.com/elanthia-online/community-scripts). Maps come from the
+  releases of https://github.com/elanthia-online/mapdb.
 
   ;repository help
 
         author: elanthia-online
- maintained by: Tillmen, EO team, SpiffyJr
+ maintained by: EO team
           game: any
           tags: core
       required: Lich >= 5.19.0
-       version: 2.78
+       version: 3.00
 
   changelog:
+    3.00 (2026-12-19):
+      Scripts and maps now come from GitHub: the old repository server is gone
+      list, info, download and download-updates use the new script registry; your updatable scripts and autostart keep working
+      download-updates no longer overwrites a script you changed yourself (use --force to replace it)
+      Scripts Lich already keeps up to date (the core scripts, and all of dr-scripts on DragonRealms) are left to Lich
+      download-mapdb, mapdb-check and map auto-update use the mapdb releases; missing map images download on their own
+      A map you saved yourself that is newer than the release is kept, not replaced (use --force to replace it)
+      Upload, delete and map editing move to GitHub; those commands now say where to go
+      Ratings, comments and download counts are gone with the old server
     2.78 (2026-12-06):
       Clearer message when the repository server is down, with working JINX commands to use instead
       Give up after a short wait when the server stops answering, instead of hanging (and holding up login)
@@ -59,66 +73,580 @@ rescue LoadError
   exit
 end
 
-require 'socket'
-require 'openssl'
-require 'digest/md5'
+require 'net/http'
+require 'uri'
+require 'json'
+require 'digest'
+require 'fileutils'
+require 'time'
+require 'tmpdir'
 
-module RepositoryTillmen
-  # Method to extract version from script header comments
-  def self.get_script_version
-    data = Script.list.find { |x| x.name == Script.current.name }.inspect
-    return data[/version: ([\d\.]+)/i, 1]
+module EORepository
+  %i[INDEX_URL DATA_BASE_URL MAPDB_REPO MAPDB_LATEST_URL MAPDB_LATEST_PAGE OPEN_TIMEOUT READ_TIMEOUT MAX_REDIRECTS
+     TRUST_ORDER DATA_FILE COMMUNITY_URL MAPDB_URL CORE_SCRIPTS GS_CORE_FILES RETIRED].each do |name|
+    remove_const(name) if const_defined?(name, false)
   end
 
-  # Settings key for an author's saved password
-  def self.password_key(author)
-    "password:#{author.downcase.gsub(/[^a-z]/, '')}"
+  # The combined script list, rebuilt by script-registry whenever a source publishes
+  INDEX_URL = 'https://script-registry.elanthia.online/index.json'
+  # elanthia-online/scripts' jinx repository: the data files Lich asks for by name
+  DATA_BASE_URL = 'https://extras.repo.elanthia.online'
+  MAPDB_REPO = 'elanthia-online/mapdb'
+  # The API call is rate limited (60 an hour per address, shared with Lich's
+  # own login sync), so it's made only when the release tag has changed
+  MAPDB_LATEST_URL = "https://api.github.com/repos/#{MAPDB_REPO}/releases/latest"
+  MAPDB_LATEST_PAGE = "https://github.com/#{MAPDB_REPO}/releases/latest"
+  COMMUNITY_URL = 'https://github.com/elanthia-online/community-scripts'
+  MAPDB_URL = "https://github.com/#{MAPDB_REPO}"
+  # Seconds; an unresponsive host must not hold up login
+  OPEN_TIMEOUT = 10
+  READ_TIMEOUT = 60
+  MAX_REDIRECTS = 5
+  # A bare name resolves to the first of these that has it
+  TRUST_ORDER = %w[curated community external].freeze
+  # Files that are data, not scripts: written to DATA_DIR
+  DATA_FILE = /\.(?:ui|xml|json|yaml|yml)\z/i
+  # Used only when this Lich can't say what ;lich5-update keeps current
+  CORE_SCRIPTS = %w[alias.lic autostart.lic go2.lic jinx.lic log.lic map.lic repository.lic vars.lic version.lic].freeze
+  GS_CORE_FILES = %w[ewaggle.lic effect-list.xml gameobj-data.xml].freeze
+  # Old-server commands, and what replaced them
+  RETIRED = {
+    'rate'            => 'Ratings went away with the old repository server.',
+    'change-password' => "Repository passwords went away with the old server; publishing now uses your GitHub account: #{COMMUNITY_URL}",
+    'checkout-mapdb'  => "Map changes are now pull requests to #{MAPDB_URL}; there is nothing to check out.",
+    'release-mapdb'   => "Map changes are now pull requests to #{MAPDB_URL}; there is nothing to release.",
+    'approve-mapdb'   => "Map changes are approved by reviewing their pull request at #{MAPDB_URL}/pulls."
+  }.freeze
+
+  def self.version
+    @version ||= begin
+      data = Script.list.find { |x| x.name == Script.current.name }.inspect
+      data[/version: ([\d\.]+)/i, 1] || '3'
+    end
   end
 
-  # Class variables instead of constants to avoid redefinition warnings
-  @client_version = get_script_version
-  @hostname = 'repo.lichproject.org'
-  @port = 7157
-  # Seconds to wait to look up and connect to the server, and for each read or
-  # write after that, so an unresponsive server can't hold up login
-  @connect_timeout = 10
-  @io_timeout = 30
-  # The reply to an upload waits while the server checks the whole file, so it
-  # gets longer
-  @upload_reply_timeout = 300
-  # Errors that mean the server went away or stopped answering partway through a
-  # request
-  @network_errors = [EOFError, IO::TimeoutError, Errno::ECONNRESET, Errno::ECONNABORTED,
-                     Errno::EPIPE, Errno::ETIMEDOUT, OpenSSL::SSL::SSLError]
+  # All output goes through here, so it is one place to change (and to stub in specs)
+  module Out
+    def self.echo(msg) = Kernel.send(:echo, msg)
+    def self.respond(msg) = Kernel.send(:respond, msg)
+  end
 
-  @ca_cert = OpenSSL::X509::Certificate.new(
-    "-----BEGIN CERTIFICATE-----\n" \
-    "MIIDoDCCAoigAwIBAgIUYwhIyTlqWaEd5mYGXoQQoC+ndKcwDQYJKoZIhvcNAQEL\n" \
-    "BQAwYTELMAkGA1UEBhMCVVMxETAPBgNVBAgMCElsbGlub2lzMRIwEAYDVQQKDAlN\n" \
-    "YXR0IExvd2UxDzANBgNVBAMMBlJvb3RDQTEaMBgGCSqGSIb3DQEJARYLbWF0dEBp\n" \
-    "bzQudXMwHhcNMjQwNjA1MTM1NzUxWhcNNDQwNTMxMTM1NzUxWjBhMQswCQYDVQQG\n" \
-    "EwJVUzERMA8GA1UECAwISWxsaW5vaXMxEjAQBgNVBAoMCU1hdHQgTG93ZTEPMA0G\n" \
-    "A1UEAwwGUm9vdENBMRowGAYJKoZIhvcNAQkBFgttYXR0QGlvNC51czCCASIwDQYJ\n" \
-    "KoZIhvcNAQEBBQADggEPADCCAQoCggEBAJwhGfQgwI1h4vlqAqaR152AlewjJMlL\n" \
-    "yoqtjoS9Cyri23SY7c6v0rwhoOXuoV1D2d9InmmE2CgLL3Bn2sNa/kWFjkyedUca\n" \
-    "vd8JrtGQzEkVH83CIPiKFCWLE5SXLvqCVx7Jz/pBBL1s173p69kOy0REYAV/OAdj\n" \
-    "ioCXK6tHqYG70xvLIJGiTrExGeOttMw2S+86y4bSxj2i35IscaBTepPv7BWH8JtZ\n" \
-    "yN4Xv9DBr/99sWSarlzUW6+FTcNqdJLP5W5a508VLJnevmlisswlazKiYNriCQvZ\n" \
-    "snmPJrYFYMxe9JIKl1CA8MiUKUx8AUt39KzxkgZrq40VxIrpdxrnUKUCAwEAAaNQ\n" \
-    "ME4wHQYDVR0OBBYEFJxuCVGIbPP3LO6GAHAViOCKZ4HIMB8GA1UdIwQYMBaAFJxu\n" \
-    "CVGIbPP3LO6GAHAViOCKZ4HIMAwGA1UdEwQFMAMBAf8wDQYJKoZIhvcNAQELBQAD\n" \
-    "ggEBAGKn0vYx9Ta5+/X1WRUuADuie6JuNMHUxzYtxwEba/m5lA4nE5f2yoO6Y/Y3\n" \
-    "LZDX2Y9kWt+7pGQ2SKOT79gNcnOSc3SGYWkX48J6C1hihhjD3AfD0hb1mgvlJuij\n" \
-    "zNnZ7vczOF8AcvBeu8ww5eIrkN6TTshjICg71/deVo9HvjhiCGK0XvL+WL6EQwLe\n" \
-    "6/nVVFrPfd0sRZZ5OTJR5nM1kA71oChUw9mHCyrAc3zYyW37k+p8ADRFfON8th8M\n" \
-    "1Blel1SpgqlQ22WpYoHbUCSjGt6JKC/HrSHdKBezTuRahOSfqwncAE77Dz4FJaQ5\n" \
-    "WD2mk3SZbB2ytAHUDEy3xr697EI=\n" \
-    "-----END CERTIFICATE-----"
-  )
+  class Error < StandardError; end
 
-  class << self
-    attr_reader :client_version, :hostname, :port, :ca_cert, :connect_timeout, :io_timeout, :upload_reply_timeout,
-                :network_errors
+  # HTTPS GETs with timeouts and a bounded number of redirects
+  module Http
+    def self.get(url, accept: nil, redirects: MAX_REDIRECTS)
+      request(url, accept: accept, redirects: redirects) { |res| return res.body }
+    end
+
+    def self.get_json(url)
+      JSON.parse(get(url, accept: 'application/json'))
+    rescue JSON::ParserError => e
+      raise Error, "#{url} did not return valid JSON (#{e.message[0, 80]})"
+    end
+
+    # Where url redirects to, without following it (nil when it doesn't)
+    def self.location(url)
+      uri = URI(url)
+      raise Error, "refusing a non-https address: #{url}" unless uri.is_a?(URI::HTTPS)
+
+      Net::HTTP.start(uri.host, uri.port, use_ssl: true, open_timeout: OPEN_TIMEOUT, read_timeout: READ_TIMEOUT) do |http|
+        req = Net::HTTP::Head.new(uri)
+        req['User-Agent'] = "lich-repository/#{EORepository.version}"
+        res = http.request(req)
+        res.is_a?(Net::HTTPRedirection) ? URI.join(url, res['location']).to_s : nil
+      end
+    rescue Error
+      raise
+    rescue StandardError => e
+      raise Error, "could not reach #{uri&.host || url}: #{e.message[0, 120]}"
+    end
+
+    # Streams url into path
+    def self.download(url, path, redirects: MAX_REDIRECTS)
+      request(url, redirects: redirects) do |res|
+        File.open(path, 'wb') { |f| res.read_body { |chunk| f.write(chunk) } }
+        return path
+      end
+    end
+
+    def self.request(url, accept: nil, redirects: MAX_REDIRECTS, &block)
+      uri = URI(url)
+      raise Error, "refusing a non-https address: #{url}" unless uri.is_a?(URI::HTTPS)
+
+      Net::HTTP.start(uri.host, uri.port, use_ssl: true, open_timeout: OPEN_TIMEOUT, read_timeout: READ_TIMEOUT) do |http|
+        req = Net::HTTP::Get.new(uri)
+        req['User-Agent'] = "lich-repository/#{EORepository.version}"
+        req['Accept'] = accept if accept
+        http.request(req) do |res|
+          case res
+          when Net::HTTPSuccess
+            block.call(res)
+          when Net::HTTPRedirection
+            raise Error, "too many redirects for #{url}" if redirects <= 0
+
+            return request(URI.join(url, res['location']).to_s, accept: accept, redirects: redirects - 1, &block)
+          when Net::HTTPForbidden, Net::HTTPTooManyRequests
+            raise Error, "#{uri.host} refused the request (HTTP #{res.code}); GitHub may be rate limiting, try again later"
+          else
+            raise Error, "#{url}: HTTP #{res.code}"
+          end
+        end
+      end
+    rescue Error
+      raise
+    rescue StandardError => e # Net::OpenTimeout and Net::ReadTimeout included
+      raise Error, "could not reach #{uri&.host || url}: #{e.message[0, 120]}"
+    end
+  end
+
+  def self.sha256_file(path) = Digest::SHA256.file(path).hexdigest
+
+  def self.temp_path(name)
+    dir = defined?(TEMP_DIR) ? TEMP_DIR : Dir.tmpdir
+    File.join(dir, "repository-#{Process.pid}-#{rand(1_000_000_000)}-#{File.basename(name)}")
+  end
+
+  # Moves a finished download into place, across devices if it has to
+  def self.move_into_place(source, destination)
+    FileUtils.mkdir_p(File.dirname(destination))
+    FileUtils.mv(source, destination, force: true)
+  end
+
+  # Where a file of this name lives locally
+  def self.local_path(filename)
+    File.join(filename =~ DATA_FILE ? DATA_DIR : SCRIPT_DIR, filename)
+  end
+
+  # Game codes the current instance lists: its own game plus "any"
+  def self.game_codes(option = nil)
+    return option.split(',').map { |g| g.downcase.strip } if option
+
+    case XMLData.game
+    when /^GS/ then %w[gs any]
+    when /^DR/ then %w[dr any]
+    else %w[any]
+    end
+  end
+
+  # One script, as the registry lists it
+  class Entry
+    attr_reader :data
+
+    def initialize(data)
+      @data = data
+    end
+
+    def name = @data['name'].to_s
+    def file = File.basename(@data['path'].to_s)
+    def game = @data['game'].to_s
+    def source = @data['source'].to_s
+    def trust = @data['trust'].to_s
+    def url = @data['url'].to_s
+    def sha256 = @data['sha256'].to_s
+    def size = @data['size'].to_i
+    def last_commit = @data['last_commit'].to_i
+    def author = @data['author'].to_s
+    def version = @data['version'].to_s
+    def tags = Array(@data['tags'])
+    def owners = Array(@data['owners'])
+    def description = @data['description'].to_s
+    def trust_rank = TRUST_ORDER.index(trust) || TRUST_ORDER.length
+  end
+
+  # The registry's index.json, fetched once per run
+  class Index
+    %i[HEADERS].each { |name| remove_const(name) if const_defined?(name, false) }
+    HEADERS = ['file', 'game', 'size', 'last update', 'author', 'tags', 'source', 'comments'].freeze
+
+    def initialize(fetcher: Http)
+      @fetcher = fetcher
+    end
+
+    def entries
+      @entries ||= begin
+        data = @fetcher.get_json(INDEX_URL)
+        raise Error, 'the script registry returned no scripts' unless data.is_a?(Hash) && data['scripts'].is_a?(Array)
+
+        data['scripts'].map { |s| Entry.new(s) }.select { |e| e.file.end_with?('.lic') && e.url.start_with?('https://') }
+      end
+    end
+
+    # Entries named name (with or without .lic, any case) for these game codes,
+    # best trust first. "source:name" picks one source.
+    def lookup(name, games)
+      source, bare = name.include?(':') ? name.split(':', 2) : [nil, name]
+      want = bare.downcase.sub(/\.lic\z/, '')
+      found = entries.select do |e|
+        e.file.downcase.sub(/\.lic\z/, '') == want && games.include?(e.game) && (source.nil? || e.source.casecmp?(source))
+      end
+      found.sort_by { |e| [e.trust_rank, TRUST_ORDER.include?(e.trust) ? 0 : 1] }
+    end
+
+    # Entries whose file name starts with name, when nothing matches exactly
+    def prefix(name, games)
+      want = name.downcase.sub(/\.lic\z/, '')
+      entries.select { |e| e.file.downcase.start_with?(want) && games.include?(e.game) }
+    end
+
+    # The same table v2 built from the old server's list, so ListProcessor's
+    # filters and sorting keep working
+    def table
+      rows = entries.map do |e|
+        comments = [e.description, ("owners: #{e.owners.join(', ')}" unless e.owners.empty?)].compact.reject(&:empty?).join("\n")
+        [e.file, e.game, e.size.to_s, e.last_commit.to_s, e.author, e.tags.join(','), e.source, comments]
+      end
+      [HEADERS.dup, *rows]
+    end
+  end
+
+  # Which files Lich's own updater (;lich5-update) already keeps current.
+  # repository leaves those alone, so the two never take turns overwriting.
+  module LichManaged
+    def self.reason(filename, source: nil)
+      return 'Lich keeps dr-scripts up to date' if source == 'dr-scripts'
+
+      return "Lich keeps #{filename} up to date" if tracked?(filename)
+
+      nil
+    end
+
+    def self.tracked?(filename)
+      repos = lich_repos
+      return fallback.include?(filename) unless repos
+
+      repos.any? do |key, config|
+        next false if config[:game_filter] && XMLData.game !~ config[:game_filter]
+        next false if config[:tracking_mode] == :all # dr-scripts: matched by source
+
+        tracked = Array(config[:default_tracked]) + user_tracked(key)
+        tracked.include?(filename) ||
+          Array(config[:subdirs]&.values).any? { |sd| sd[:pattern] && "#{config[:script_prefix]}/#{filename}" =~ sd[:pattern] }
+      end
+    end
+
+    def self.lich_repos
+      return nil unless defined?(Lich::Util::Update::SCRIPT_REPOS)
+
+      Lich::Util::Update::SCRIPT_REPOS
+    rescue StandardError
+      nil
+    end
+
+    def self.user_tracked(key)
+      Array(UserVars.tracked_scripts&.dig(key))
+    rescue StandardError
+      []
+    end
+
+    def self.fallback
+      XMLData.game =~ /^GS/ ? CORE_SCRIPTS + GS_CORE_FILES : CORE_SCRIPTS
+    end
+  end
+
+  # Installs and records scripts from the registry
+  class Installer
+    def initialize(options)
+      @options = options
+    end
+
+    # Downloads entry, checks it against the registry's sha256, and installs it.
+    # @return [Boolean]
+    def install(entry)
+      temp = EORepository.temp_path(entry.file)
+      Http.download(entry.url, temp)
+      actual = EORepository.sha256_file(temp)
+      unless actual == entry.sha256
+        Out.echo "error: #{entry.file} does not match the registry's checksum; not installed"
+        return false
+      end
+      if (required = requirement(temp))
+        unless @options.force
+          Out.echo "error: #{entry.file} requires Lich #{required}; you have #{LICH_VERSION} (--force installs it anyway)"
+          return false
+        end
+        Out.echo "warning: #{entry.file} requires Lich #{required}; you have #{LICH_VERSION}"
+      end
+      EORepository.move_into_place(temp, EORepository.local_path(entry.file))
+      Installed.record(entry.file, entry)
+      true
+    ensure
+      File.delete(temp) if temp && File.exist?(temp)
+    end
+
+    private
+
+    def requirement(path)
+      comments = File.open(path, 'rb') { |f| CommentParser.extract_comments(f.read(20_000).to_s) }
+      CommentParser.check_lich_requirement(comments)
+    end
+  end
+
+  # What repository installed, so an update never replaces a file someone edited
+  module Installed
+    def self.all
+      Settings['installed'] ||= {}
+    end
+
+    def self.[](filename) = all[filename]
+
+    def self.record(filename, entry)
+      all[filename] = { 'source' => entry.source, 'sha256' => entry.sha256, 'last_commit' => entry.last_commit }
+    end
+
+    def self.note_skipped(filename, local_sha, index_sha)
+      (all[filename] ||= {}).merge!('skipped_local' => local_sha, 'skipped_index' => index_sha)
+    end
+  end
+
+  # Data files Lich asks for by name (effect-list.xml, gameobj-data.xml,
+  # spell-list.xml), from elanthia-online/scripts' jinx repository
+  class DataFiles
+    def initialize(options, fetcher: Http)
+      @options = options
+      @fetcher = fetcher
+    end
+
+    def find(filename)
+      manifest.find { |a| File.basename(a['file'].to_s).casecmp?(filename) && a['type'] == 'data' }
+    end
+
+    def up_to_date?(asset)
+      path = EORepository.local_path(File.basename(asset['file']))
+      File.exist?(path) && Digest::SHA1.file(path).base64digest == asset['md5']
+    end
+
+    def install(asset)
+      name = File.basename(asset['file'])
+      temp = EORepository.temp_path(name)
+      @fetcher.download("#{DATA_BASE_URL}/assets/#{URI.encode_www_form_component(name)}", temp)
+      unless Digest::SHA1.file(temp).base64digest == asset['md5']
+        Out.echo "error: #{name} does not match its published checksum; not installed"
+        return false
+      end
+      EORepository.move_into_place(temp, EORepository.local_path(name))
+      reload(name)
+      true
+    ensure
+      File.delete(temp) if temp && File.exist?(temp)
+    end
+
+    private
+
+    def manifest
+      @manifest ||= Array(@fetcher.get_json("#{DATA_BASE_URL}/manifest.json")['available'])
+    end
+
+    def reload(name)
+      return unless XMLData.game =~ /^GS/
+
+      case name
+      when 'spell-list.xml', 'effect-list.xml' then Spell.load
+      when 'gameobj-data.xml' then GameObj.load_data
+      end
+    end
+  end
+
+  # The map database, from elanthia-online/mapdb's latest release
+  class Mapdb
+    %i[MAP_FILE].each { |name| remove_const(name) if const_defined?(name, false) }
+    MAP_FILE = /\Amap-(\d+)\.(?:dat|xml|json)\z/i
+
+    def initialize(options, fetcher: Http)
+      @options = options
+      @fetcher = fetcher
+    end
+
+    def asset_name
+      XMLData.game =~ /^DR/ ? 'mapdb-dr.json' : 'mapdb-gs.json'
+    end
+
+    def images_dir
+      XMLData.game =~ /^DR/ ? 'dr' : 'gs'
+    end
+
+    def map_dir
+      File.join(DATA_DIR, XMLData.game)
+    end
+
+    def release
+      @release ||= begin
+        rel = @fetcher.get_json(MAPDB_LATEST_URL)
+        asset = Array(rel['assets']).find { |a| a['name'] == asset_name }
+        raise Error, "the latest mapdb release (#{rel['tag_name']}) has no #{asset_name}" unless asset
+
+        digest = asset['digest'].to_s[/\Asha256:(\h{64})\z/, 1]
+        raise Error, "the latest mapdb release has no checksum for #{asset_name}" unless digest
+
+        { tag: rel['tag_name'].to_s, published: Time.parse(rel['published_at'].to_s).to_i,
+          url: asset['browser_download_url'].to_s, sha256: digest, size: asset['size'].to_i }
+      end
+    end
+
+    # The latest release's tag, from the web page's redirect: no API call
+    def latest_tag
+      @latest_tag ||= begin
+        target = @fetcher.location(MAPDB_LATEST_PAGE).to_s
+        tag = target[%r{/releases/tag/([^/?#]+)\z}, 1]
+        raise Error, 'could not tell which mapdb release is the latest' unless tag
+
+        URI.decode_www_form_component(tag)
+      end
+    end
+
+    # True when the map repository installed is still the newest local map and
+    # the latest release is the one it came from. Needs no API call.
+    def unchanged_since_install?
+      rec = installed
+      newest = local_maps.first
+      return false unless rec && newest && File.basename(newest[1]) == rec['file']
+      return false unless rec['tag'] == latest_tag
+
+      EORepository.sha256_file(newest[1]) == rec['sha256']
+    end
+
+    # Local map files, newest first: [[epoch, path], ...]
+    def local_maps
+      return [] unless File.directory?(map_dir)
+
+      Dir.children(map_dir).filter_map { |fn| (m = fn.match(MAP_FILE)) && [m[1].to_i, File.join(map_dir, fn)] }.sort.reverse
+    end
+
+    def installed
+      (Settings['mapdb'] ||= {})[XMLData.game]
+    end
+
+    # :current, :outdated, or :local_newer (a map saved locally is newer than
+    # what repository installed, and would be hidden by a download)
+    def status
+      newest = local_maps.first
+      return :outdated unless newest
+      return :current if newest[1].end_with?('.json') && EORepository.sha256_file(newest[1]) == release[:sha256]
+
+      rec = installed
+      ours = rec && File.basename(newest[1]) == rec['file'] && File.exist?(newest[1]) && EORepository.sha256_file(newest[1]) == rec['sha256']
+      return :outdated if ours
+      return :local_newer if newest[0] >= release[:published] || (rec && newest[0] > rec['published'].to_i)
+
+      :outdated
+    end
+
+    # @param auto [Boolean] true from download-updates: quieter, never forces
+    # @return [Boolean] true when a new map was installed
+    def update(auto: false)
+      if unchanged_since_install?
+        Out.echo "map database is up to date (#{latest_tag})" unless auto
+        return false
+      end
+
+      case status
+      when :current
+        Out.echo "map database is up to date (#{release[:tag]})" unless auto
+        return false
+      when :local_newer
+        unless @options.force && !auto
+          Out.echo "your #{XMLData.game} map has local changes newer than mapdb #{release[:tag]}; keeping yours. " \
+                   "#{$clean_lich_char}repository download-mapdb --force replaces it (your copy is kept as .bak)"
+          return false
+        end
+        back_up_newer
+      end
+      install
+    end
+
+    def check
+      if unchanged_since_install?
+        Out.echo "your map database is up to date (#{latest_tag})"
+        return
+      end
+
+      Out.echo "latest map database: #{release[:tag]} (#{Time.at(release[:published]).strftime('%Y-%m-%d')})"
+      case status
+      when :current then Out.echo 'your map database is up to date'
+      when :local_newer then Out.echo 'your map database has local changes newer than the latest release'
+      else
+        Out.echo "your map database is not the latest release; #{$clean_lich_char}repository download-mapdb updates it"
+        Out.echo 'it may still be a map from the old repository server' unless installed
+      end
+    end
+
+    private
+
+    def install
+      FileUtils.mkdir_p(map_dir)
+      target = File.join(map_dir, "map-#{release[:published]}.json")
+      temp = EORepository.temp_path(asset_name)
+      Out.echo "downloading map database #{release[:tag]} (#{(release[:size] / 1_048_576.0).round(1)} MB)..."
+      @fetcher.download(release[:url], temp)
+      unless EORepository.sha256_file(temp) == release[:sha256]
+        Out.echo "error: #{asset_name} does not match the release's checksum; not installed"
+        return false
+      end
+      unless valid_map?(temp)
+        Out.echo "error: #{asset_name} is not a valid map database; not installed"
+        return false
+      end
+      EORepository.move_into_place(temp, target)
+      (Settings['mapdb'] ||= {})[XMLData.game] =
+        { 'tag' => release[:tag], 'sha256' => release[:sha256], 'file' => File.basename(target), 'published' => release[:published] }
+      prune(target)
+      Out.echo 'loading map database...'
+      Map.reload
+      download_images
+      true
+    ensure
+      File.delete(temp) if temp && File.exist?(temp)
+    end
+
+    def valid_map?(path)
+      data = JSON.parse(File.read(path))
+      data.is_a?(Array) && !data.empty? && data.first.is_a?(Hash) && data.first.key?('id')
+    rescue JSON::ParserError
+      false
+    end
+
+    # Keeps the new map and the three before it
+    def prune(keep)
+      local_maps.map(&:last).reject { |p| p == keep }.drop(3).each { |p| File.delete(p) rescue nil }
+    end
+
+    def back_up_newer
+      local_maps.each do |epoch, path|
+        next unless epoch >= release[:published]
+
+        EORepository.move_into_place(path, "#{path}.bak")
+        Out.echo "kept your map as #{File.basename(path)}.bak"
+      end
+    end
+
+    # Map images rooms name that aren't in MAP_DIR yet, at the release's tag
+    def download_images
+      names = Map.list.map(&:image).compact.uniq.select { |n| safe_name?(n) }
+      FileUtils.mkdir_p(MAP_DIR)
+      missing = names.reject { |n| File.exist?(File.join(MAP_DIR, n)) }
+      return if missing.empty?
+
+      Out.echo "downloading #{missing.length} missing map image#{'s' unless missing.length == 1}..."
+      failed = 0
+      missing.each do |name|
+        url = "https://raw.githubusercontent.com/#{MAPDB_REPO}/#{URI.encode_www_form_component(release[:tag])}/" \
+              "#{images_dir}/images/#{URI.encode_www_form_component(name).gsub('+', '%20')}"
+        temp = EORepository.temp_path(name)
+        begin
+          @fetcher.download(url, temp)
+          EORepository.move_into_place(temp, File.join(MAP_DIR, name))
+        rescue Error
+          failed += 1
+        ensure
+          File.delete(temp) if File.exist?(temp)
+        end
+      end
+      Out.echo "#{failed} map image#{'s' unless failed == 1} could not be downloaded" if failed.positive?
+    end
+
+    def safe_name?(name)
+      name == File.basename(name) && !name.start_with?('.') && name !~ %r{[/\\]}
+    end
   end
 
   # Command line parser
@@ -253,152 +781,6 @@ module RepositoryTillmen
     end
   end
 
-  # Network connection handler
-  class Connection
-    @jinx_context = {}
-    # Hints for the request in progress, in case the connection is lost after it
-    # was made
-    @connected_hints = []
-
-    class << self
-      attr_accessor :jinx_context
-    end
-
-    def self.connect(force: false)
-      verify_mode = if RepositoryTillmen.ca_cert.not_before > Time.now
-                      respond "repository warning: SSL cert reports it is not valid yet. Setting verify mode to NONE."
-                      OpenSSL::SSL::VERIFY_NONE
-                    elsif RepositoryTillmen.ca_cert.not_after < Time.now
-                      respond "repository warning: SSL cert is expired. Setting verify mode to NONE."
-                      OpenSSL::SSL::VERIFY_NONE
-                    else
-                      OpenSSL::SSL::VERIFY_PEER
-                    end
-
-      cert_store = OpenSSL::X509::Store.new
-      cert_store.add_cert(RepositoryTillmen.ca_cert)
-
-      ssl_context = OpenSSL::SSL::SSLContext.new
-      ssl_context.options = (OpenSSL::SSL::OP_NO_SSLv2 + OpenSSL::SSL::OP_NO_SSLv3)
-      ssl_context.cert_store = cert_store
-
-      if OpenSSL::SSL::VERIFY_PEER == OpenSSL::SSL::VERIFY_NONE
-        ssl_context.verify_mode = 1
-      else
-        ssl_context.verify_mode = verify_mode
-      end
-
-      socket = Socket.tcp(RepositoryTillmen.hostname, RepositoryTillmen.port,
-                          open_timeout: RepositoryTillmen.connect_timeout)
-      socket.timeout = RepositoryTillmen.io_timeout
-      ssl_socket = OpenSSL::SSL::SSLSocket.new(socket, ssl_context)
-      ssl_socket.connect
-
-      cert_cn = ssl_socket.peer_cert.subject.to_a.find { |n| n[0] == 'CN' }[1]
-      unless ['lichproject.org', 'Lich Repository'].include?(cert_cn)
-        if force
-          echo "warning: server certificate hostname mismatch"
-        else
-          echo "error: server certificate hostname mismatch"
-          ssl_socket.close rescue nil
-          socket.close rescue nil
-          exit
-        end
-      end
-
-      ssl_socket.define_singleton_method(:geth) do
-        line = gets
-        # The server closed the connection without replying
-        raise EOFError, 'connection closed by the server' if line.nil?
-
-        hash = {}
-        line.scan(/[^\t]+\t[^\t]+(?:\t|\n)/).each do |s|
-          parts = s.chomp.split("\t")
-          hash[parts[0].downcase] = parts[1]
-        end
-        hash
-      end
-
-      # Read a reply body of a known size; a short read means the server closed
-      # the connection partway through
-      ssl_socket.define_singleton_method(:read_exactly) do |size|
-        data = read(size)
-        raise EOFError, 'connection closed during the reply' unless data && data.bytesize == size
-
-        data
-      end
-
-      ssl_socket.define_singleton_method(:geth_after_upload) do
-        io.timeout = RepositoryTillmen.upload_reply_timeout
-        geth
-      ensure
-        io.timeout = RepositoryTillmen.io_timeout
-      end
-
-      ssl_socket.define_singleton_method(:puth) do |h|
-        puts h.to_a.flatten.join("\t")
-      end
-
-      @connected_hints = @jinx_context[:hints].to_a
-      [ssl_socket, socket]
-    rescue => e
-      report_unavailable(e)
-      show_hints(@jinx_context[:hints].to_a)
-
-      ssl_socket.close rescue nil
-      socket.close rescue nil
-      exit
-    end
-
-    # Tell the player the repository server can't be reached, and why
-    def self.report_unavailable(error)
-      echo "error: can't reach the script repository at #{RepositoryTillmen.hostname} (#{failure_reason(error)})"
-      echo 'The repository server may be down. Try again later.'
-    end
-
-    # The server stopped answering or closed the connection partway through
-    def self.report_lost(error)
-      echo "error: lost the connection to the script repository at #{RepositoryTillmen.hostname} (#{failure_reason(error)})"
-      echo 'The repository server may be down. Try again later.'
-      show_hints(@connected_hints)
-    end
-
-    def self.show_hints(hints)
-      return if hints.empty?
-
-      echo 'In the meantime, you can try JINX, which downloads from other servers:'
-      # A label goes before the command, so the command can be copied as is
-      hints.each do |hint|
-        label, args = hint.is_a?(Array) ? hint : [nil, hint]
-        echo "  #{"#{label}: " if label}#{$clean_lich_char}jinx #{args}"
-      end
-    end
-
-    def self.failure_reason(error)
-      if error.is_a?(Errno::ECONNREFUSED)
-        'connection refused'
-      elsif error.is_a?(Errno::ETIMEDOUT) || error.is_a?(IO::TimeoutError)
-        'no response from the server'
-      elsif error.is_a?(SocketError)
-        "could not look up #{RepositoryTillmen.hostname}"
-      else
-        error.message
-      end
-    end
-
-    # JINX commands to suggest if the server can't be reached. Pass command and
-    # filename for one file, or hints for a list: each hint is the JINX
-    # arguments, or a [label, arguments] pair.
-    def self.set_jinx_context(command: nil, filename: nil, hints: nil)
-      hints ||= command && filename ? ["#{command} #{filename}"] : []
-      @jinx_context = { hints: hints }
-    end
-
-    def self.clear_jinx_context
-      @jinx_context = {}
-    end
-  end
-
   # Comment parser for script files
   class CommentParser
     def self.extract_comments(data)
@@ -481,167 +863,6 @@ module RepositoryTillmen
         end
       end
       nil
-    end
-  end
-
-  # Repository list manager
-  class RepositoryList
-    attr_reader :cached_list, :cached_list_offset, :cached_list_comments
-
-    def initialize
-      @cached_list = nil
-      @cached_list_offset = nil
-      @cached_list_comments = nil
-    end
-
-    def fetch_list
-      request = {
-        'action'                 => 'list',
-        'supported compressions' => 'gzip',
-        'client'                 => RepositoryTillmen.client_version
-      }
-      request['current-md5sum'] = Digest::MD5.new.update(@cached_list).to_s if @cached_list
-
-      ssl_socket, socket = Connection.connect
-
-      begin
-        ssl_socket.puth(request)
-        response = ssl_socket.geth
-
-        echo "warning: server says: #{response['warning']}" if response['warning']
-
-        if response['error']
-          if response['error'] == 'already up-to-date'
-            echo 'list up-to-date' if $repository_debug
-            return parse_list(@cached_list)
-          else
-            echo "error: server says: #{response['error']}"
-            exit
-          end
-        end
-
-        validate_response(response)
-        data = read_response_data(ssl_socket, response)
-
-        @cached_list = data
-        @cached_list_offset = Time.now.to_i - response['server time'].to_i
-
-        parse_list(data)
-      ensure
-        ssl_socket.close rescue nil
-        socket.close rescue nil
-      end
-    end
-
-    def add_comments_to_list(list)
-      request = {
-        'action'                 => 'list-comments',
-        'supported compressions' => 'gzip',
-        'client'                 => RepositoryTillmen.client_version
-      }
-      request['current-md5sum'] = Digest::MD5.new.update(@cached_list_comments).to_s if @cached_list_comments
-
-      ssl_socket, socket = Connection.connect
-
-      begin
-        ssl_socket.puth(request)
-        response = ssl_socket.geth
-
-        echo "warning: server says: #{response['warning']}" if response['warning']
-
-        if response['error']
-          if response['error'] == 'already up-to-date'
-            echo 'comments up-to-date' if $repository_debug
-            return list
-          else
-            echo "error: server says: #{response['error']}"
-            exit
-          end
-        end
-
-        validate_response(response)
-        data = read_response_data(ssl_socket, response)
-
-        @cached_list_comments = data
-
-        merge_comments_into_list(list, data)
-      ensure
-        ssl_socket.close rescue nil
-        socket.close rescue nil
-      end
-    end
-
-    private
-
-    def validate_response(response)
-      if response['size'].nil? || response['size'] !~ /^[0-9]+$/ || !response['server time']
-        echo "error: unrecognized response from server: #{response.inspect}"
-        exit
-      elsif response['compression'] && response['compression'] != 'gzip'
-        echo "error: unsupported compression method: #{response['compression']}"
-        exit
-      end
-    end
-
-    def read_response_data(ssl_socket, response)
-      data = ssl_socket.read_exactly(response['size'].to_i)
-
-      if response['compression'] == 'gzip'
-        data = decompress_gzip(data)
-      end
-
-      data
-    end
-
-    def decompress_gzip(data)
-      StringIO.open(data) do |io|
-        gz_reader = Zlib::GzipReader.new(io)
-        decompressed = gz_reader.read
-        gz_reader.close
-        decompressed
-      end
-    end
-
-    def parse_list(data)
-      list = data.split("\n").map { |d| d.split("\t", -1) }
-      headers = list.shift
-
-      if (lui = headers.index('last update'))
-        list.each { |row| row[lui] = row[lui].to_i + @cached_list_offset }
-      end
-
-      list.unshift(headers)
-      list
-    end
-
-    def merge_comments_into_list(list, comments_data)
-      headers = list.shift
-      fi = headers.index('file')
-      gi = headers.index('game')
-      ci = headers.length
-      headers[ci] = 'comments'
-
-      first_line = true
-      headers2 = fi2 = gi2 = ci2 = nil
-
-      comments_data.split("\n").each do |line|
-        if first_line
-          first_line = false
-          headers2 = line.split("\t", -1)
-          fi2 = headers2.index('file')
-          gi2 = headers2.index('game')
-          ci2 = headers2.index('comments')
-        else
-          row2 = line.split("\t", -1)
-          row = list.find { |r| (r[fi] == row2[fi2]) && (r[gi] == row2[gi2]) }
-          if row
-            row[ci] = row2[ci2].gsub("\x14", "\t").gsub("\x12", "\n")
-          end
-        end
-      end
-
-      list.unshift(headers)
-      list
     end
   end
 
@@ -837,7 +1058,7 @@ module RepositoryTillmen
       return unless (i = headers.index(sort_key))
 
       list.sort! do |a, b|
-        if sort_key =~ /^(?:size|updated|age|downloads)$/
+        if sort_key =~ /^(?:size|last update|downloads)$/
           a[i].to_i <=> b[i].to_i
         elsif sort_key == 'rating'
           a[i].to_s.slice(/[0-9\.]+/).to_f <=> b[i].to_s.slice(/[0-9\.]+/).to_f
@@ -851,10 +1072,13 @@ module RepositoryTillmen
       return unless (lui = headers.index('last update'))
 
       list.each_index do |ri|
-        list[ri][lui] = Time.at(list[ri][lui].to_i)
-                            .strftime("%Y-%m-%d %I:%M%p")
-                            .downcase
-                            .gsub(/\s0/, '  ')
+        epoch = list[ri][lui].to_i
+        # dr-scripts entries carry no commit time
+        list[ri][lui] = if epoch.positive?
+                          Time.at(epoch).strftime("%Y-%m-%d %I:%M%p").downcase.gsub(/\s0/, '  ')
+                        else
+                          ''
+                        end
       end
     end
 
@@ -983,7 +1207,7 @@ module RepositoryTillmen
                   iter[1] = item[1] # game
                   iter[2] = "#{(item[2].to_f / 1024).to_s.slice(/^[0-9]+(?:\.[0-9])?/)}k" # size_show
                   iter[3] = item[2].to_i # size_sort
-                  iter[4] = Time.at(item[3].to_i).strftime("%Y-%m-%d") # last_updated
+                  iter[4] = item[3].to_i.positive? ? Time.at(item[3].to_i).strftime("%Y-%m-%d") : '' # last_updated
                   iter[5] = item[4] # author
                   iter[6] = downloads # DLs_show
                   iter[7] = item[5].to_i # DLs_sort
@@ -1148,1146 +1372,8 @@ module RepositoryTillmen
     end
   end
 
-  # File uploader
-  class FileUploader
-    def initialize(options)
-      @options = options
-    end
-
-    def upload_file(file)
-      filename, file_path = find_file(file)
-      return false unless filename && file_path
-
-      return false unless check_non_ascii(file_path)
-
-      md5sum = Digest::MD5.file(file_path).to_s
-      comments = File.open(file_path, 'rb') { |f| CommentParser.extract_comments(f.read(20_000)) }
-
-      author = @options.author || CommentParser.extract_author(comments) || Char.name
-      game = @options.game || CommentParser.extract_game(comments) || determine_default_game
-      password = @options.password || Settings[RepositoryTillmen.password_key(author)]
-
-      if password.nil? && author != 'nobody' && file !~ /^playershops\.xml$/i
-        echo "error: no password is saved for author #{author}"
-        echo "If that's not the author name you want for this script, specify a different name by adding \"author: NAME\" to the comments at the top of your script, or add \"--author=NAME\" to the upload command."
-        echo "Otherwise, specify a password by adding \"--password=NEWPASSWORD\" to the upload command."
-        return false
-      end
-
-      password ||= 'nothing'
-      tags = @options.tags&.join(',') || CommentParser.extract_tags(comments)
-      size = File.stat(file_path).size
-
-      perform_upload(filename, file_path, game, author, password, tags, size, md5sum)
-    end
-
-    def upload_mapdb
-      unless defined?(Map.save_json)
-        echo 'error: Your version of Lich is too old to upload the map database.'
-        return false
-      end
-
-      game = determine_mapdb_game
-      return false unless game
-
-      echo 'saving map database...'
-      Map.save_json
-
-      filename = find_latest_map_file
-      unless filename && File.exist?(filename)
-        echo 'error: could not find map database'
-        return false
-      end
-
-      return false unless check_non_ascii(filename)
-
-      author = @options.author || Char.name
-      password = @options.password || Settings[RepositoryTillmen.password_key(author)]
-
-      if password.nil?
-        echo "error: no password is saved for author #{author}"
-        echo "If that's not the author name you want, specify a different name by adding \"--author=NAME\" to the command."
-        echo "Otherwise, specify a password by adding \"--password=NEWPASSWORD\" to the upload command."
-        return false
-      end
-
-      perform_mapdb_upload(filename, game, author, password)
-    end
-
-    def checkout_mapdb
-      unless defined?(Map.save_json)
-        echo 'error: Your version of Lich is too old to checkout the map database.'
-        return false
-      end
-
-      game = determine_mapdb_game
-      return false unless game
-
-      author = @options.author || Char.name
-      password = @options.password || Settings[RepositoryTillmen.password_key(author)]
-
-      if password.nil?
-        echo "error: no password is saved for author #{author}"
-        echo "If that's not the author name you want to use, specify a different name by adding \"--author=NAME\" to the command."
-        echo "Otherwise, specify a password by adding \"--password=NEWPASSWORD\" to the command."
-        return false
-      end
-
-      ssl_socket, socket = Connection.connect
-
-      begin
-        ssl_socket.puth({
-          'action'   => 'checkout-mapdb',
-          'author'   => author,
-          'password' => password,
-          'game'     => game,
-          'client'   => RepositoryTillmen.client_version
-        })
-
-        response = ssl_socket.geth
-
-        echo "warning: server says: #{response['warning']}" if response['warning']
-
-        if response['error']
-          echo "error: server says: #{response['error']}"
-          return false
-        elsif response['success']
-          if @options.password
-            Settings[RepositoryTillmen.password_key(author)] = @options.password
-            echo "password saved for author #{author}"
-          end
-          echo 'success; running download-mapdb now...'
-          true
-        else
-          false
-        end
-      ensure
-        ssl_socket.close rescue nil
-        socket.close rescue nil
-      end
-    end
-
-    def release_mapdb
-      game = determine_mapdb_game
-      return false unless game
-
-      author = @options.author || Char.name
-      password = @options.password || Settings[RepositoryTillmen.password_key(author)]
-
-      if password.nil?
-        echo "error: no password is saved for author #{author}"
-        echo "If that's not the author name you want to use, specify a different name by adding \"--author=NAME\" to the command."
-        echo "Otherwise, specify a password by adding \"--password=NEWPASSWORD\" to the command."
-        return false
-      end
-
-      ssl_socket, socket = Connection.connect
-
-      begin
-        ssl_socket.puth({
-          'action'   => 'release-mapdb',
-          'author'   => author,
-          'password' => password,
-          'game'     => game,
-          'client'   => RepositoryTillmen.client_version
-        })
-
-        response = ssl_socket.geth
-
-        echo "warning: server says: #{response['warning']}" if response['warning']
-
-        if response['error']
-          echo "error: server says: #{response['error']}"
-          return false
-        elsif response['success']
-          if @options.password
-            Settings[RepositoryTillmen.password_key(author)] = @options.password
-            echo "password saved for author #{author}"
-          end
-          echo 'success: other people can work on the map database now'
-          true
-        else
-          false
-        end
-      ensure
-        ssl_socket.close rescue nil
-        socket.close rescue nil
-      end
-    end
-
-    def approve_mapdb(game_arg, timestamp)
-      author = @options.author || Char.name
-      password = @options.password || Settings[RepositoryTillmen.password_key(author)]
-
-      if password.nil?
-        echo "error: no password is saved for author #{author}"
-        echo "If that's not the author name you want to use, specify a different name by adding \"--author=NAME\" to the command."
-        echo "Otherwise, specify a password by adding \"--password=NEWPASSWORD\" to the command."
-        return false
-      end
-
-      ssl_socket, socket = Connection.connect
-
-      begin
-        ssl_socket.puth({
-          'action'    => 'approve-mapdb',
-          'author'    => author,
-          'password'  => password,
-          'game'      => game_arg,
-          'timestamp' => timestamp,
-          'client'    => RepositoryTillmen.client_version
-        })
-
-        response = ssl_socket.geth
-
-        echo "warning: server says: #{response['warning']}" if response['warning']
-
-        if response['error']
-          echo "error: server says: #{response['error']}"
-          return false
-        elsif response['success']
-          if @options.password
-            Settings[RepositoryTillmen.password_key(author)] = @options.password
-            echo "password saved for author #{author}"
-          end
-          echo 'success'
-          true
-        else
-          false
-        end
-      ensure
-        ssl_socket.close rescue nil
-        socket.close rescue nil
-      end
-    end
-
-    private
-
-    def find_file(file)
-      if File.exist?(File.join(SCRIPT_DIR, file))
-        [file, File.join(SCRIPT_DIR, file)]
-      elsif File.exist?(File.join(SCRIPT_DIR, "#{file}.lic"))
-        ["#{file}.lic", File.join(SCRIPT_DIR, "#{file}.lic")]
-      elsif file =~ /\.(?:ui|xml|json|yaml|yml)$/i &&
-            LICH_VERSION.split('.').map { |n| n.rjust(5, '0') }.join('.') >= '00004.00006.00000' &&
-            File.exist?(File.join(DATA_DIR, file))
-        [file, File.join(DATA_DIR, file)]
-      else
-        echo "error: could not find #{file}"
-        nil
-      end
-    end
-
-    # Scans a file for non-ASCII characters. Returns an Array of Hashes:
-    #   { line: Integer, col: Integer, char: String, codepoint: Integer }
-    # Reads line-by-line to keep memory bounded for large files (e.g. map JSON).
-    # Lines that aren't valid UTF-8 fall back to a byte-wise scan so the bad
-    # bytes are still reported rather than crashing the check.
-    def non_ascii_violations(file_path)
-      violations = []
-      File.open(file_path, 'rb') do |f|
-        f.each_line.with_index(1) do |line, line_no|
-          decoded = line.dup.force_encoding(Encoding::UTF_8)
-          if decoded.valid_encoding?
-            decoded.each_char.with_index(1) do |ch, col|
-              violations << { line: line_no, col: col, char: ch, codepoint: ch.ord } if ch.ord > 127
-            end
-          else
-            col = 0
-            line.each_byte do |b|
-              col += 1
-              violations << { line: line_no, col: col, char: b.chr, codepoint: b } if b > 127
-            end
-          end
-        end
-      end
-      violations
-    end
-
-    # Reports any non-ASCII characters found in file_path. Returns true when the
-    # file is clean (safe to upload), false when violations were found (caller
-    # should abort).
-    def check_non_ascii(file_path)
-      violations = non_ascii_violations(file_path)
-      return true if violations.empty?
-
-      noun = violations.size == 1 ? 'character' : 'characters'
-      echo "error: non-ASCII characters detected in #{file_path}"
-      echo "found #{violations.size} non-ASCII #{noun}; upload aborted"
-      violations.each do |v|
-        echo format('  line %d, col %d: %s (U+%04X)', v[:line], v[:col], v[:char], v[:codepoint])
-      end
-      false
-    end
-
-    def determine_default_game
-      if XMLData.game =~ /^GS/
-        'gs'
-      elsif XMLData.game =~ /^DR/
-        'dr'
-      else
-        'other'
-      end
-    end
-
-    def determine_mapdb_game
-      if XMLData.game =~ /^GS/i
-        XMLData.game =~ /^GSF$|^GSPlat$/i ? XMLData.game.downcase : 'gsiv'
-      elsif XMLData.game =~ /^DR/i
-        XMLData.game =~ /^DRF$|^DRX$/i ? XMLData.game.downcase : 'dr'
-      elsif XMLData.game =~ /^GST$/
-        'GSIV'.downcase
-      else
-        echo 'error: unknown game'
-        nil
-      end
-    end
-
-    def find_latest_map_file
-      maps = Dir.entries(File.join(DATA_DIR, XMLData.game))
-                .select { |fn| fn =~ /^map\-[0-9]+\.json$/i }
-                .map { |fn| File.join(DATA_DIR, XMLData.game, fn) }
-                .sort
-      maps[-1]
-    end
-
-    def perform_upload(filename, file_path, game, author, password, tags, size, md5sum)
-      request = {
-        'action'   => 'upload',
-        'file'     => filename,
-        'game'     => game,
-        'size'     => size,
-        'author'   => author,
-        'password' => password,
-        'md5sum'   => md5sum,
-        'tags'     => tags,
-        'client'   => RepositoryTillmen.client_version
-      }
-
-      upload_path = file_path
-      delete_temp = false
-
-      if size > 5000
-        temp_file = File.join(TEMP_DIR, "#{rand(100000000)}.repo")
-        File.open(file_path, 'rb') do |f|
-          Zlib::GzipWriter.open(temp_file) do |gz|
-            while (data = f.read(1_000_000))
-              gz.write(data)
-            end
-          end
-        end
-        upload_path = temp_file
-        delete_temp = true
-        size = File.stat(upload_path).size
-        request['size'] = size
-        request['compression'] = 'gzip'
-      end
-
-      ssl_socket, socket = Connection.connect
-
-      begin
-        ssl_socket.puth(request)
-        response = ssl_socket.geth
-
-        echo "warning: server says: #{response['warning']}" if response['warning']
-
-        if response['error']
-          echo "error: server says: #{response['error']}"
-          return false
-        elsif !response['continue']
-          echo "error: unrecognized response from server: #{response.inspect}"
-          return false
-        end
-
-        if @options.password
-          Settings[RepositoryTillmen.password_key(author)] = @options.password
-          echo "password saved for author #{author}"
-        end
-
-        File.open(upload_path, 'rb') do |f|
-          (size / 1_000_000).times { ssl_socket.write(f.read(1_000_000)) }
-          remainder = size % 1_000_000
-          ssl_socket.write(f.read(remainder)) unless remainder == 0
-        end
-
-        response = ssl_socket.geth_after_upload
-
-        echo "warning: server says: #{response['warning']}" if response['warning']
-
-        if response['error']
-          echo "error: server says: #{response['error']}"
-          false
-        elsif response['success']
-          echo 'upload complete'
-          true
-        else
-          echo "error: unrecognized response from server: #{response.inspect}"
-          false
-        end
-      ensure
-        ssl_socket.close rescue nil
-        socket.close rescue nil
-        File.delete(upload_path) if delete_temp
-      end
-    end
-
-    def perform_mapdb_upload(filename, game, author, password)
-      md5sum = Digest::MD5.file(filename).to_s
-      request = {
-        'action'   => 'upload-mapdb',
-        'game'     => game,
-        'author'   => author,
-        'password' => password,
-        'md5sum'   => md5sum,
-        'client'   => RepositoryTillmen.client_version
-      }
-
-      echo 'compressing map database...'
-      temp_file = File.join(TEMP_DIR, "#{rand(100000000)}.repo")
-
-      File.open(filename, 'rb') do |f|
-        Zlib::GzipWriter.open(temp_file) do |gz|
-          while (data = f.read(1_000_000))
-            gz.write(data)
-          end
-        end
-      end
-
-      size = File.stat(temp_file).size
-      request['size'] = size
-      request['compression'] = 'gzip'
-
-      ssl_socket, socket = Connection.connect(force: @options.force)
-
-      begin
-        ssl_socket.puth(request)
-        response = ssl_socket.geth
-
-        echo "warning: server says: #{response['warning']}" if response['warning']
-
-        if response['error']
-          echo "error: server says: #{response['error']}"
-          return false
-        elsif !response['continue']
-          echo "error: unrecognized response from server: #{response.inspect}"
-          return false
-        end
-
-        if @options.password
-          Settings[RepositoryTillmen.password_key(author)] = @options.password
-          echo "password saved for author #{author}"
-        end
-
-        echo 'uploading map database...'
-        start_time = Time.now.to_f
-        progress = 0
-        progress_time = Time.now.to_i
-        chunk_size = 16384
-
-        File.open(temp_file, 'rb') do |f|
-          (size / chunk_size).times do
-            ssl_socket.write(f.read(chunk_size))
-            progress += chunk_size
-
-            if (Time.now.to_i - progress_time) > 9
-              progress_time = Time.now.to_i
-              rate = ((progress / 1024.0) / (Time.now.to_f - start_time) * 10).round / 10.0
-              echo "still uploading (#{((progress * 100) / size).round}%, #{rate} KB/s)..."
-            end
-          end
-
-          remainder = size % chunk_size
-          ssl_socket.write(f.read(remainder)) unless remainder == 0
-        end
-
-        response = ssl_socket.geth_after_upload
-
-        echo "warning: server says: #{response['warning']}" if response['warning']
-
-        if response['error']
-          echo "error: server says: #{response['error']}"
-          false
-        elsif response['success']
-          echo 'upload complete'
-          upload_map_images(ssl_socket, socket)
-          true
-        else
-          echo "error: unrecognized response from server: #{response.inspect}"
-          false
-        end
-      ensure
-        ssl_socket.close rescue nil
-        socket.close rescue nil
-        File.delete(temp_file)
-      end
-    end
-
-    def upload_map_images(_ssl_socket, _socket)
-      image_filenames = Map.list.map(&:image).compact.uniq
-
-      image_filenames.each do |fn|
-        unless fn =~ /\.(?:png|jpg|gif)$/i
-          echo "warning: ignoring #{fn} (map images should have a .png or .jpg file extension)"
-        end
-        unless File.exist?(File.join(MAP_DIR, fn))
-          echo "warning: ignoring #{fn} (file not found in #{MAP_DIR})"
-        end
-      end
-
-      image_filenames.delete_if { |fn| fn !~ /\.(?:png|jpg|gif)$/i || !File.exist?(File.join(MAP_DIR, fn)) }
-      return if image_filenames.empty?
-
-      ssl_socket, socket = Connection.connect
-
-      begin
-        ssl_socket.puth({
-          'action' => 'upload-mapdb-images',
-          'files'  => image_filenames.join('/'),
-          'client' => RepositoryTillmen.client_version
-        })
-
-        response = ssl_socket.geth
-
-        echo "warning: server says: #{response['warning']}" if response['warning']
-
-        if response['error']
-          echo "error: server says: #{response['error']}"
-          return
-        elsif response['need-images']
-          response['need-images'].split('/').each do |filename|
-            upload_single_map_image(ssl_socket, filename)
-          end
-          echo 'done'
-        elsif response['success']
-          # All images already uploaded
-        else
-          echo "error: unrecognized response from server: #{response.inspect}"
-        end
-      ensure
-        ssl_socket.close rescue nil
-        socket.close rescue nil
-      end
-    end
-
-    def upload_single_map_image(ssl_socket, filename)
-      file_path = File.join(MAP_DIR, filename)
-      size = File.stat(file_path).size
-
-      echo "uploading #{filename}..."
-
-      ssl_socket.puth({
-        'file'   => filename,
-        'size'   => size,
-        'md5sum' => Digest::MD5.file(file_path).to_s,
-        'client' => RepositoryTillmen.client_version
-      })
-
-      response = ssl_socket.geth
-
-      echo "warning: server says: #{response['warning']}" if response['warning']
-
-      if response['error']
-        echo "error: server says: #{response['error']}"
-        return
-      elsif !response['continue']
-        echo "error: unrecognized response from server: #{response.inspect}"
-        return
-      end
-
-      File.open(file_path, 'rb') do |f|
-        (size / 1_000_000).times { ssl_socket.write(f.read(1_000_000)) }
-        remainder = size % 1_000_000
-        ssl_socket.write(f.read(remainder)) unless remainder == 0
-      end
-
-      response = ssl_socket.geth_after_upload
-
-      echo "warning: server says: #{response['warning']}" if response['warning']
-
-      unless response['success']
-        echo "error: server says: #{response['error']}" if response['error']
-        echo "error: unrecognized response from server: #{response.inspect}" unless response['error']
-      end
-    end
-  end
-
-  # File deletion and rating
-  class FileManager
-    def initialize(options)
-      @options = options
-    end
-
-    def delete_file(file_name, list_processor, repo_list)
-      list = find_matching_file(file_name, list_processor, repo_list)
-      headers = list.shift
-
-      fi = headers.index('file')
-      gi = headers.index('game')
-      ai = headers.index('author')
-
-      file = list[0][fi]
-      game = list[0][gi]
-      author = list[0][ai]
-
-      password = @options.password || Settings[RepositoryTillmen.password_key(author)]
-
-      if password.nil? && author != 'nobody'
-        echo "error: no password is saved for author #{author}; specify a password by adding \"--password=PASSWORD\" to the delete command"
-        return false
-      end
-
-      password ||= 'nothing'
-
-      echo "deleting #{file} in 5 seconds... (;k repository to cancel)"
-      sleep 5
-
-      ssl_socket, socket = Connection.connect
-
-      begin
-        ssl_socket.puth({
-          'action'   => 'delete',
-          'file'     => file,
-          'game'     => game,
-          'author'   => author,
-          'password' => password,
-          'client'   => RepositoryTillmen.client_version
-        })
-
-        response = ssl_socket.geth
-
-        echo "warning: server says: #{response['warning']}" if response['warning']
-
-        if response['error']
-          echo "error: server says: #{response['error']}"
-          false
-        elsif response['success']
-          if @options.password
-            Settings[RepositoryTillmen.password_key(author)] = @options.password
-            echo "password saved for author #{author}"
-          end
-          echo 'done'
-          true
-        else
-          echo "error: unrecognized response from server: #{response.inspect}"
-          false
-        end
-      ensure
-        ssl_socket.close rescue nil
-        socket.close rescue nil
-      end
-    end
-
-    def rate_file(file_name, rating, list_processor, repo_list)
-      unless rating =~ /^(?:[1-9]|10)$/
-        echo 'error: rating needs to be 1-10'
-        return false
-      end
-
-      list = find_matching_file(file_name, list_processor, repo_list)
-      headers = list.shift
-
-      fi = headers.index('file')
-      gi = headers.index('game')
-
-      file = list[0][fi]
-      game = list[0][gi]
-
-      ssl_socket, socket = Connection.connect
-
-      begin
-        ssl_socket.puth({
-          'action' => 'rate',
-          'file'   => file,
-          'game'   => game,
-          'rating' => rating,
-          'client' => RepositoryTillmen.client_version
-        })
-
-        response = ssl_socket.geth
-
-        echo "warning: server says: #{response['warning']}" if response['warning']
-
-        if response['error']
-          echo "error: server says: #{response['error']}"
-          false
-        elsif response['success']
-          echo 'Thank you for rating this script.'
-          true
-        else
-          echo "error: unrecognized response from server: #{response.inspect}"
-          false
-        end
-      ensure
-        ssl_socket.close rescue nil
-        socket.close rescue nil
-      end
-    end
-
-    def change_password(new_password)
-      author = @options.author || Char.name
-      password = @options.password || Settings[RepositoryTillmen.password_key(author)]
-
-      if password.nil?
-        echo "error: no password is saved for author #{author}; specify a password by adding \"--password=OLDPASSWORD\" to the change-password command (or if this author name has not been used before, the initial password must be set with an upload command)"
-        return false
-      end
-
-      ssl_socket, socket = Connection.connect
-
-      begin
-        ssl_socket.puth({
-          'action'       => 'change password',
-          'author'       => author,
-          'password'     => password,
-          'new password' => new_password,
-          'client'       => RepositoryTillmen.client_version
-        })
-
-        response = ssl_socket.geth
-
-        echo "warning: server says: #{response['warning']}" if response['warning']
-
-        if response['error']
-          echo "error: server says: #{response['error']}"
-          false
-        elsif response['success']
-          echo 'your password has been changed on the server'
-          Settings[RepositoryTillmen.password_key(author)] = new_password
-          echo "password saved for author #{author}"
-          true
-        else
-          echo "error: unrecognized response from server: #{response.inspect}"
-          false
-        end
-      ensure
-        ssl_socket.close rescue nil
-        socket.close rescue nil
-      end
-    end
-
-    private
-
-    def find_matching_file(name, list_processor, repo_list)
-      list = list_processor.filter_list(repo_list.fetch_list)
-      headers = list.shift
-
-      unless (fi = headers.index('file')) && (headers.index('game'))
-        echo 'error: list is missing headers'
-        exit
-      end
-
-      exact_matches = list.select { |row| row[fi].downcase == name.downcase }
-      list = exact_matches.empty? ? list.select { |row| row[fi] =~ /^#{name}/i } : exact_matches
-
-      if list.empty?
-        echo "error: file not found"
-        exit
-      elsif list.length > 1
-        list.unshift(headers)
-        respond "\nMultiple files match: be more specific\n\n#{list_processor.format_list(list)}\n\n"
-        exit
-      end
-
-      list.unshift(headers)
-      list
-    end
-  end
-
-  # File downloader
-  class FileDownloader
-    def initialize(options)
-      @options = options
-    end
-
-    def download_file(file, game, version = nil)
-      ssl_socket, socket = Connection.connect(force: @options.force)
-
-      begin
-        request = {
-          'action'                 => 'download',
-          'file'                   => file,
-          'game'                   => game,
-          'supported compressions' => 'gzip',
-          'client'                 => RepositoryTillmen.client_version
-        }
-        request['version'] = version if version
-
-        ssl_socket.puth(request)
-        response = ssl_socket.geth
-
-        echo "warning: server says: #{response['warning']}" if response['warning']
-
-        if response['error']
-          echo "error: server says: #{response['error']}"
-          return false
-        end
-
-        unless response['file'] == file && response['size'] =~ /^[0-9]+$/
-          echo 'error: out of cheese 6'
-          return false
-        end
-
-        if response['compression'] && response['compression'] != 'gzip'
-          echo "error: unsupported compression method: #{response['compression']}"
-          return false
-        end
-
-        download_and_save_file(ssl_socket, response, file)
-      ensure
-        ssl_socket.close rescue nil
-        socket.close rescue nil
-      end
-    end
-
-    def download_mapdb
-      unless defined?(Map.save_json)
-        echo 'error: Your version of Lich is too old to download the map database.'
-        return
-      end
-
-      game = determine_mapdb_game
-      request = {
-        'action'                 => 'download-mapdb',
-        'game'                   => game,
-        'supported compressions' => 'gzip',
-        'client'                 => RepositoryTillmen.client_version
-      }
-
-      current_map = find_current_map
-      if current_map
-        request['current-md5sum'] = Digest::MD5.file(current_map).to_s
-      end
-
-      # download-updates sets its own, longer list of hints; keep it
-      outer_jinx_context = Connection.jinx_context
-      if outer_jinx_context[:hints].to_a.empty?
-        Connection.set_jinx_context(command: 'update', filename: 'mapdb.json')
-      end
-
-      ssl_socket, socket = Connection.connect(force: @options.force)
-
-      begin
-        ssl_socket.puth(request)
-        response = ssl_socket.geth
-
-        echo "warning: server says: #{response['warning']}" if response['warning']
-
-        if response['error']
-          handle_mapdb_error(response)
-          return false
-        end
-
-        if response['compression'] && response['compression'] != 'gzip'
-          echo "error: unsupported compression method: #{response['compression']}"
-          return false
-        end
-
-        download_and_install_mapdb(ssl_socket, response)
-        download_map_images(ssl_socket, socket)
-
-        echo 'done'
-        true
-      ensure
-        Connection.jinx_context = outer_jinx_context
-        ssl_socket.close rescue nil
-        socket.close rescue nil
-      end
-    end
-
-    def check_mapdb
-      game = determine_mapdb_game
-      request = {
-        'action'                 => 'download-mapdb',
-        'game'                   => game,
-        'supported compressions' => 'gzip',
-        'client'                 => RepositoryTillmen.client_version
-      }
-
-      current_map = find_current_map
-      if current_map
-        request['current-md5sum'] = Digest::MD5.file(current_map).to_s
-      end
-
-      ssl_socket, socket = Connection.connect
-
-      begin
-        ssl_socket.puth(request)
-        response = ssl_socket.geth
-
-        echo "warning: server says: #{response['warning']}" if response['warning']
-
-        if response['error'] == 'already up-to-date'
-          echo "map database is currently up to date."
-        else
-          echo "map database is not currently up to date."
-        end
-
-        if response['uploaded by'] && response['timestamp']
-          echo "map database last updated by #{response['uploaded by']} at #{Time.at(response['timestamp'].to_i)}"
-        end
-      ensure
-        ssl_socket.close rescue nil
-        socket.close rescue nil
-      end
-    end
-
-    private
-
-    def determine_mapdb_game
-      if XMLData.game =~ /^GS/i
-        XMLData.game =~ /^GSF$|^GSPlat$/i ? XMLData.game.downcase : 'gsiv'
-      elsif XMLData.game =~ /^DR/i
-        XMLData.game =~ /^DRF$|^DRX$/i ? XMLData.game.downcase : 'dr'
-      else
-        XMLData.game.downcase
-      end
-    end
-
-    def find_current_map
-      maps = Dir.entries(File.join(DATA_DIR, XMLData.game))
-                .select { |fn| fn =~ /^map\-[0-9]+\.(?:dat|xml|json)$/i }
-                .sort
-      return nil if maps.empty?
-
-      File.join(DATA_DIR, XMLData.game, maps[-1])
-    end
-
-    def handle_mapdb_error(response)
-      if response['error'] == 'already up-to-date'
-        if response['timestamp'] && response['uploaded by']
-          echo "map database is up-to-date; last updated by #{response['uploaded by']} at #{Time.at(response['timestamp'].to_i)}"
-        else
-          echo 'map database is up-to-date'
-        end
-      else
-        echo "error: server says: #{response['error']}"
-      end
-    end
-
-    def download_and_save_file(ssl_socket, response, file)
-      response['size'] = response['size'].to_i
-
-      target_dir = if file =~ /\.(?:ui|xml|json|yaml|yml)$/i &&
-                      LICH_VERSION.split('.').map { |n| n.rjust(5, '0') }.join('.') >= '00004.00006.00000'
-                     DATA_DIR
-                   else
-                     SCRIPT_DIR
-                   end
-
-      new_filename = File.join(target_dir, file)
-      temp_filename = File.join(TEMP_DIR, "#{rand(100000000)}.repo")
-
-      # Download to temp file
-      File.open(temp_filename, 'wb') do |f|
-        (response['size'] / 1_000_000).times { f.write(ssl_socket.read_exactly(1_000_000)) }
-        remainder = response['size'] % 1_000_000
-        f.write(ssl_socket.read_exactly(remainder)) unless remainder == 0
-      end
-
-      # Decompress if needed
-      if response['compression'] == 'gzip'
-        temp_filename = decompress_file(temp_filename)
-      end
-
-      # Verify MD5
-      if Digest::MD5.file(temp_filename).to_s != response['md5sum']
-        if @options.force
-          echo "warning: md5sum mismatch: file likely corrupted in transit"
-        else
-          echo "error: md5sum mismatch: file likely corrupted in transit"
-          File.delete(temp_filename)
-          return false
-        end
-      end
-
-      # Check requirements
-      requirement = check_file_requirements(temp_filename)
-      if requirement && !@options.force
-        echo "error: #{file} requires Lich version #{requirement}; your current Lich version is #{LICH_VERSION}"
-        File.delete(temp_filename)
-        return false
-      elsif requirement
-        echo "warning: #{file} requires Lich version #{requirement}; your current Lich version is #{LICH_VERSION}"
-      end
-
-      # Move to final location
-      move_file(temp_filename, new_filename)
-
-      # Reload if necessary
-      reload_file_if_needed(file)
-
-      true
-    end
-
-    def decompress_file(filename)
-      ungzip_name = File.join(TEMP_DIR, "#{rand(100000000)}")
-      File.open(ungzip_name, 'wb') do |f|
-        Zlib::GzipReader.open(filename) do |gz|
-          while (data = gz.read(1_000_000))
-            f.write(data)
-          end
-        end
-      end
-
-      move_file(ungzip_name, filename)
-      filename
-    end
-
-    def check_file_requirements(filename)
-      comments = File.open(filename, 'rb') { |f| CommentParser.extract_comments(f.read(20_000)) }
-      CommentParser.check_lich_requirement(comments)
-    end
-
-    def reload_file_if_needed(file)
-      return unless XMLData.game =~ /^GS/
-
-      case file
-      when 'spell-list.xml', 'effect-list.xml'
-        Spell.load
-      when 'gameobj-data.xml'
-        GameObj.load_data
-      end
-    end
-
-    def move_file(source, destination)
-      File.rename(source, destination)
-    rescue => e
-      if e.to_s =~ /Invalid cross-device link/
-        File.open(source, 'rb') { |r| File.open(destination, 'wb') { |w| w.write(r.read) } }
-        File.delete(source)
-      else
-        raise
-      end
-    end
-
-    def download_and_install_mapdb(ssl_socket, response)
-      response['size'] = response['size'].to_i
-      new_filename = File.join(DATA_DIR, XMLData.game, "map-#{response['timestamp']}.json")
-      temp_filename = File.join(TEMP_DIR, "#{rand(100000000)}.repo")
-
-      if response['timestamp'] && response['uploaded by']
-        echo "downloading map database... (uploaded by #{response['uploaded by']} at #{Time.at(response['timestamp'].to_i)})"
-      else
-        echo 'downloading map database...'
-      end
-
-      File.open(temp_filename, 'wb') do |f|
-        (response['size'] / 1_000_000).times { f.write(ssl_socket.read_exactly(1_000_000)) }
-        remainder = response['size'] % 1_000_000
-        f.write(ssl_socket.read_exactly(remainder)) unless remainder == 0
-      end
-
-      if response['compression'] == 'gzip'
-        temp_filename = decompress_file(temp_filename)
-      end
-
-      if Digest::MD5.file(temp_filename).to_s != response['md5sum']
-        if @options.force
-          echo "warning: md5sum mismatch: file likely corrupted in transit"
-        else
-          echo "error: md5sum mismatch: file likely corrupted in transit"
-          File.delete(temp_filename)
-          return false
-        end
-      end
-
-      move_file(temp_filename, new_filename)
-      cleanup_old_maps(response['timestamp'])
-      backup_newer_maps(response['timestamp'])
-
-      echo 'loading map database...'
-      Map.reload
-      true
-    end
-
-    def cleanup_old_maps(timestamp)
-      map_dir = File.join(DATA_DIR, XMLData.game)
-      old_maps = Dir.entries(map_dir)
-                    .select { |fn| fn =~ /^map\-([0-9]+)\.(?:dat|xml|json)$/i && $1 != timestamp }
-                    .sort[0...-3]
-
-      return if old_maps.empty?
-
-      echo "deleting old map databases..."
-      old_maps.each { |fn| File.delete(File.join(map_dir, fn)) rescue nil }
-    end
-
-    def backup_newer_maps(timestamp)
-      map_dir = File.join(DATA_DIR, XMLData.game)
-      Dir.entries(map_dir).each do |fn|
-        next unless fn =~ /^map\-([0-9]+)\.(?:dat|xml|json)$/i && $1.to_i > timestamp.to_i
-
-        source = File.join(map_dir, fn)
-        destination = File.join(map_dir, "#{fn}.bak")
-        move_file(source, destination)
-      end
-    end
-
-    def download_map_images(_ssl_socket, _socket)
-      image_filenames = Map.list.map(&:image).compact.uniq
-      Dir.mkdir(MAP_DIR) unless File.exist?(MAP_DIR)
-      image_filenames.delete_if { |fn| File.exist?(File.join(MAP_DIR, fn)) }
-
-      return if image_filenames.empty?
-
-      echo 'downloading missing map images...'
-
-      ssl_socket, socket = Connection.connect
-
-      begin
-        ssl_socket.puth({
-          'action' => 'download-mapdb-images',
-          'files'  => image_filenames.join('/'),
-          'client' => RepositoryTillmen.client_version
-        })
-
-        loop do
-          response = ssl_socket.geth
-
-          echo "warning: server says: #{response['warning']}" if response['warning']
-
-          break if response['error'] || response['success']
-
-          unless response['file'] && response['size'] && response['md5sum']
-            echo "error: unrecognized response from server: #{response.inspect}"
-            break
-          end
-
-          download_map_image(ssl_socket, response)
-        end
-      ensure
-        ssl_socket.close rescue nil
-        socket.close rescue nil
-      end
-    end
-
-    def download_map_image(ssl_socket, response)
-      response['size'] = response['size'].to_i
-      temp_filename = File.join(TEMP_DIR, "#{rand(100000000)}.repo")
-
-      echo "downloading #{response['file']}..."
-
-      File.open(temp_filename, 'wb') do |f|
-        (response['size'] / 1_000_000).times { f.write(ssl_socket.read_exactly(1_000_000)) }
-        remainder = response['size'] % 1_000_000
-        f.write(ssl_socket.read_exactly(remainder)) unless remainder == 0
-      end
-
-      if Digest::MD5.file(temp_filename).to_s != response['md5sum']
-        if @options.force
-          echo "warning: md5sum mismatch: file likely corrupted in transit"
-        else
-          echo "error: md5sum mismatch: file likely corrupted in transit"
-          File.delete(temp_filename)
-          return
-        end
-      end
-
-      move_file(temp_filename, File.join(MAP_DIR, response['file']))
-    end
-  end
-
-  # Settings manager for updatable scripts/mapdb
+  # Settings for download-updates: Settings['updatable'] keeps v2's shape,
+  # so players' existing choices carry over
   class SettingsManager
     def self.initialize_settings
       Settings['updatable'] ||= {}
@@ -2296,752 +1382,405 @@ module RepositoryTillmen
 
       setup_default_settings if Settings['updatable'][:mapdb].empty?
       migrate_old_settings
-      ensure_required_scripts
     end
 
+    # A new install: map auto-update for this instance. The core scripts need no
+    # entry, because Lich keeps them current.
     def self.setup_default_settings
       Settings['updatable'][:mapdb][XMLData.game] = true
-      Settings['updatable'][:lich] = false
-
-      # Common scripts to DR and GS
-      add_default_script('alias.lic', 'gs', 'elanthia-online')
-      add_default_script('autostart.lic', 'gs', 'elanthia-online')
-      add_default_script('go2.lic', 'gs', 'elanthia-online')
-      add_default_script('jinx.lic', 'gs', 'elanthia-online')
-      add_default_script('log.lic', 'gs', 'elanthia-online')
-      add_default_script('map.lic', 'gs', 'elanthia-online')
-      add_default_script('repository.lic', 'gs', 'elanthia-online')
-      add_default_script('vars.lic', 'gs', 'elanthia-online')
-      add_default_script('version.lic', 'gs', 'elanthia-online')
-
-      if XMLData.game =~ /^GS/
-        setup_gemstone_defaults
-      elsif XMLData.game =~ /^DR/
-        setup_dragonrealms_defaults
+      case XMLData.game
+      when /^GS/ then %w[GSIV GSF GSPlat GST].each { |g| Settings['updatable'][:mapdb][g] = true }
+      when /^DR/ then Settings['updatable'][:mapdb]['DR'] = true
       end
     end
 
-    def self.setup_gemstone_defaults
-      Settings['updatable'][:mapdb]['GSIV'] = true
-      Settings['updatable'][:mapdb]['GSF'] = true
-      Settings['updatable'][:mapdb]['GSPlat'] = true
-
-      add_default_script('ewaggle.lic', 'gs', 'elanthia-online')
-      add_default_script('effect-list.xml', 'gs', 'elanthia-online')
-      add_default_script('gameobj-data.xml', 'gs', 'elanthia-online')
-    end
-
-    def self.setup_dragonrealms_defaults
-      Settings['updatable'][:mapdb]['DR'] = true
-      Settings['updatable'][:mapdb]['DRF'] = false
-      Settings['updatable'][:mapdb]['DRX'] = false
-
-      add_default_script('dependency.lic', 'dr', 'elanthia-online')
-    end
-
-    def self.add_default_script(filename, game, author)
-      Settings['updatable'][:scripts].push(
-        filename: filename,
-        game: game,
-        author: author
-      )
-    end
-
     def self.migrate_old_settings
-      # Update GST/DRT mapdb settings
       if XMLData.game =~ /^GS/ && Settings['updatable'][:mapdb]['GST'].nil?
         Settings['updatable'][:mapdb]['GST'] = true
       elsif XMLData.game =~ /^DR/ && Settings['updatable'][:mapdb]['DRT'].nil?
         Settings['updatable'][:mapdb]['DRT'] = true
       end
-
-      # Update gameobj-data.xml ownership
-      update_script_author('gameobj-data.xml', 'Tillmen', 'elanthia-online')
-
-      # Update core script ownership
-      %w[repository.lic lnet.lic alias.lic vars.lic go2.lic autostart.lic log.lic].each do |script_name|
-        idx = Settings['updatable'][:scripts].find_index do |s|
-          s[:filename] == script_name && s[:author] != 'elanthia-online'
-        end
-
-        if idx
-          echo "updating ownership of #{Settings['updatable'][:scripts][idx][:filename]} to elanthia-online"
-          Settings['updatable'][:scripts][idx][:author] = 'elanthia-online'
-          Settings['updatable'][:scripts][idx][:game] = 'gs'
-        end
-      end
-
-      # Add effect-list.xml if using Lich 5.7+ and spell-list.xml is updatable
-      if XMLData.game =~ /^GS/ &&
-         Gem::Version.new(LICH_VERSION) >= Gem::Version.new("5.7.0") &&
-         !Settings['updatable'][:scripts].any? { |s| s[:filename] == 'effect-list.xml' } &&
-         Settings['updatable'][:scripts].any? { |s| s[:filename] == 'spell-list.xml' }
-
-        echo "adding effect-list.xml to updatable list as spell-list.xml no longer used by Lich 5.7+"
-        add_default_script('effect-list.xml', 'gs', 'elanthia-online')
-      end
-    end
-
-    def self.ensure_required_scripts
-      # Ensure dependency.lic is always updatable for DR instances
-      update_script_author('dependency.lic', nil, 'elanthia-online', game: 'dr')
-
-      if XMLData.game =~ /^DR/ &&
-         !Settings['updatable'][:scripts].any? { |s| s[:filename] == 'dependency.lic' }
-
-        echo "adding dependency.lic to updatable list"
-        add_default_script('dependency.lic', 'dr', 'elanthia-online')
-      end
-    end
-
-    def self.update_script_author(filename, old_author, new_author, game: nil)
-      idx = Settings['updatable'][:scripts].find_index do |s|
-        next false unless s[:filename] == filename
-
-        old_author.nil? ? s[:author] != new_author : s[:author] == old_author
-      end
-
-      return unless idx
-
-      echo "updating ownership of #{Settings['updatable'][:scripts][idx][:filename]} to #{new_author}"
-      Settings['updatable'][:scripts][idx][:author] = new_author
-      Settings['updatable'][:scripts][idx][:game] = game if game
     end
 
     def self.show_updatable
-      table_rows = []
-
+      rows = []
       Settings['updatable'][:mapdb].each do |game, value|
         next if XMLData.game =~ /^DR/ && game =~ /^GS/
         next if XMLData.game =~ /^GS/ && game =~ /^DR/
 
-        table_rows << [{ value: "mapdb #{game}: #{value ? 'on' : 'off'}", colspan: 3 }]
+        rows << [{ value: "mapdb #{game}: #{value ? 'on' : 'off'}", colspan: 3 }]
       end
-
-      table_rows << :separator
-      table_rows << ['Script/File', 'Author', 'Game']
-      table_rows << :separator
-
+      rows << :separator
+      rows << ['Script/File', 'Game', 'Updated by']
+      rows << :separator
       if Settings['updatable'][:scripts].empty?
-        table_rows << [{ value: "No Scripts Updatable", colspan: 3 }]
+        rows << [{ value: 'No Scripts Updatable', colspan: 3 }]
       else
-        Settings['updatable'][:scripts].sort_by { |s| s[:filename] }.each do |script|
-          table_rows << [script[:filename], script[:author], script[:game]]
+        Settings['updatable'][:scripts].sort_by { |s| s[:filename].to_s }.each do |s|
+          managed = LichManaged.reason(s[:filename], source: s[:source])
+          rows << [s[:filename], s[:game], managed ? 'Lich' : 'repository']
         end
       end
-
-      table = Terminal::Table.new(rows: table_rows)
-
+      table = Terminal::Table.new(rows: rows)
       if $frontend =~ /^(?:stormfront|wrayth|genie)$/i
-        _respond "<output class=\"mono\"/>\n#{table}\n<output class=\"\"/>"
+        Kernel.send(:_respond, "<output class=\"mono\"/>\n#{table}\n<output class=\"\"/>")
       else
-        _respond table.to_s.split("\n")
+        Kernel.send(:_respond, table.to_s.split("\n"))
       end
-    end
-
-    def self.cleanup_cached_settings
-      Settings["cached-list-comments"] = nil if Settings["cached-list-comments"]
-      Settings["cached-list"] = nil if Settings["cached-list"]
-      Settings["cached-list-offset"] = nil if Settings["cached-list-offset"]
     end
   end
 
-  # Command executor
   class CommandExecutor
-    def initialize(parser)
+    def initialize(parser, index: nil, mapdb: nil, data_files: nil)
       @parser = parser
       @options = parser.options
-      @mapdb_reloaded = false
-      # Lazy initialization - only create these when needed
-      @repo_list = nil
-      @list_processor = nil
-      @downloader = nil
+      @index = index
+      @mapdb = mapdb
+      @data_files = data_files
     end
 
-    def repo_list
-      @repo_list ||= RepositoryList.new
-    end
-
-    def list_processor
-      @list_processor ||= ListProcessor.new(@options)
-    end
-
-    def downloader
-      @downloader ||= FileDownloader.new(@options)
-    end
+    def index = (@index ||= Index.new)
+    def mapdb = (@mapdb ||= Mapdb.new(@options))
+    def data_files = (@data_files ||= DataFiles.new(@options))
+    def installer = (@installer ||= Installer.new(@options))
+    def list_processor = (@list_processor ||= ListProcessor.new(@options))
 
     def execute
-      case @parser.command
-      when /^list$/i
-        execute_list
-      when /^list-?update[sd]$/i
-        execute_list_updates
-      when /^list-?new$/i
-        execute_list_new
-      when /^list-?tags?$/i
-        execute_list_tags
-      when /^info$/i
-        execute_info
-      when /^download$/i
-        execute_download
-      when /^download-?update[ds]$/i
-        execute_download_updates
-      when /^show-?updat(?:e|able)$/i
-        SettingsManager.show_updatable
-      when /^set-?updat(?:e|able)$/i
-        execute_set_updatable
-      when /^unset-?updat(?:e|able)$/i
-        execute_unset_updatable
-      when /^set-?map(?:db)?-?updat(?:e|able)$|^set-?updat(?:e|able)-?map(?:db)?$/i
-        execute_set_mapdb_updatable
-      when /^unset-?map(?:db)?-?updat(?:e|able)$|^unset-?updat(?:e|able)-?map(?:db)?$/i
-        execute_unset_mapdb_updatable
-      when /^upload$/i
-        execute_upload
-      when /^delete$/i
-        execute_delete
-      when /^rate$/i
-        execute_rate
-      when /^(?:new|change)-?password$/i
-        execute_change_password
-      when /^checkout-?map(?:db)?$/i
-        execute_checkout_mapdb
-      when /^release-?map(?:db)?$/i
-        execute_release_mapdb
-      when /^approve-?map(?:db)?$/i
-        execute_approve_mapdb
-      when /^upload-?map(?:db)?$/i
-        execute_upload_mapdb
-      when /^download-?map(?:db)?$/i
-        downloader.download_mapdb
-      when /^mapdb-check$/i
-        downloader.check_mapdb
-      when /^download-?lich$/i
-        echo "Lich is no longer updatable via ;repository"
-        echo "Please see ;lich5-update --help"
-        echo "For info on updating Lich5"
-      when /^gui$/i
-        execute_gui
-      when /^reset-update-settings$/i
-        execute_reset_settings
-      when /^help$/i
-        show_help
-      else
-        echo "error: unrecognized command. Try #{$clean_lich_char}repository help"
-      end
+      run_command
+    rescue Error => e
+      Out.echo "error: #{e.message}"
     end
 
     private
 
-    def execute_list
-      check_no_arguments
-      Connection.set_jinx_context(hints: ['list', 'search NAME'])
-      list = repo_list.fetch_list
-      list = repo_list.add_comments_to_list(list)
-      list = list_processor.filter_list(list)
-      respond "\n#{list_processor.format_list(list)}\n\n"
+    def run_command
+      case @parser.command
+      when /^list$/i then execute_list
+      when /^list-?update[sd]$/i then execute_list_updates
+      when /^list-?new$/i then execute_list_new
+      when /^list-?tags?$/i then execute_list_tags
+      when /^info$/i then execute_info
+      when /^download$/i then execute_download
+      when /^download-?update[ds]$/i then execute_download_updates
+      when /^show-?updat(?:e|able)$/i then SettingsManager.show_updatable
+      when /^set-?updat(?:e|able)$/i then execute_set_updatable
+      when /^unset-?updat(?:e|able)$/i then execute_unset_updatable
+      when /^set-?map(?:db)?-?updat(?:e|able)$|^set-?updat(?:e|able)-?map(?:db)?$/i then execute_set_mapdb_updatable(true)
+      when /^unset-?map(?:db)?-?updat(?:e|able)$|^unset-?updat(?:e|able)-?map(?:db)?$/i then execute_set_mapdb_updatable(false)
+      when /^download-?map(?:db)?$/i then check_no_arguments && mapdb.update
+      when /^mapdb-?check$/i then check_no_arguments && mapdb.check
+      when /^upload$/i, /^delete$/i then execute_publish_moved
+      when /^upload-?map(?:db)?(?:-?images)?$/i then execute_map_publish_moved
+      when /^rate$/i then Out.echo RETIRED['rate']
+      when /^(?:new|change)-?password$/i then Out.echo RETIRED['change-password']
+      when /^checkout-?map(?:db)?$/i then Out.echo RETIRED['checkout-mapdb']
+      when /^release-?map(?:db)?$/i then Out.echo RETIRED['release-mapdb']
+      when /^approve-?map(?:db)?$/i then Out.echo RETIRED['approve-mapdb']
+      when /^download-?lich$/i
+        Out.echo "Lich is no longer updatable via ;repository; see #{$clean_lich_char}lich5-update --help"
+      when /^gui$/i then execute_gui
+      when /^reset-update-settings$/i then execute_reset_settings
+      when /^help$/i, nil then show_help
+      else
+        Out.echo "error: unrecognized command. Try #{$clean_lich_char}repository help"
+      end
     end
 
+    def default_hidden_columns
+      @options.hide_downloads = true
+      @options.hide_rating = true
+    end
+
+    def filtered_table
+      default_hidden_columns
+      list_processor.filter_list(index.table)
+    end
+
+    def show_table(list)
+      Out.respond "\n#{list_processor.format_list(list)}\n\n"
+    end
+
+    def execute_list
+      check_no_arguments
+      show_table(filtered_table)
+    end
+
+    # Scripts you have whose content differs from the registry's
     def execute_list_updates
       check_no_arguments
-      list = list_processor.filter_list(repo_list.fetch_list)
+      by_file = index.entries.group_by(&:file)
+      list = filtered_table
       headers = list.shift
-
-      unless (lui = headers.index('last update')) && (fi = headers.index('file'))
-        echo 'error: list is missing headers'
-        exit
+      fi = headers.index('file')
+      si = headers.index('source')
+      list.select! do |row|
+        path = EORepository.local_path(row[fi])
+        entry = by_file[row[fi]]&.find { |e| e.source == row[si] }
+        File.exist?(path) && entry && EORepository.sha256_file(path) != entry.sha256
       end
-
-      list.delete_if do |row|
-        file_path = if row[fi] =~ /\.(?:ui|xml|json|yaml|yml)$/i &&
-                       LICH_VERSION.split('.').map { |n| n.rjust(5, '0') }.join('.') >= '00004.00006.00000'
-                      File.join(DATA_DIR, row[fi])
-                    else
-                      File.join(SCRIPT_DIR, row[fi])
-                    end
-
-        !File.exist?(file_path) || (File.mtime(file_path).to_i + 15) > row[lui].to_i
-      end
-
-      list.unshift(headers)
-      respond "\n#{list_processor.format_list(list)}\n\n"
+      show_table([headers, *list])
     end
 
     def execute_list_new
       check_no_arguments
-      list = list_processor.filter_list(repo_list.fetch_list)
+      list = filtered_table
       headers = list.shift
-
-      unless (fi = headers.index('file'))
-        echo 'error: list is missing headers'
-        exit
-      end
-
-      list.delete_if do |row|
-        file_path = if row[fi] =~ /\.(?:ui|xml|json|yaml|yml)$/i &&
-                       LICH_VERSION.split('.').map { |n| n.rjust(5, '0') }.join('.') >= '00004.00006.00000'
-                      File.join(DATA_DIR, row[fi])
-                    else
-                      File.join(SCRIPT_DIR, row[fi])
-                    end
-
-        File.exist?(file_path)
-      end
-
-      list.unshift(headers)
-      respond "\n#{list_processor.format_list(list)}\n\n"
+      fi = headers.index('file')
+      list.reject! { |row| File.exist?(EORepository.local_path(row[fi])) }
+      show_table([headers, *list])
     end
 
     def execute_list_tags
       check_no_arguments
-      list = list_processor.filter_list(repo_list.fetch_list)
+      list = filtered_table
       headers = list.shift
-
-      unless (ti = headers.index('tags'))
-        echo 'error: list is missing headers'
-        exit
-      end
-
+      ti = headers.index('tags')
       tags = {}
-      list.each do |row|
-        row[ti].split(',').each do |t|
-          normalized = t.downcase.gsub(/[^a-z]+/, '')
-          tags[normalized] = t
-        end
-      end
-
-      if tags.empty?
-        respond "\ntags: (none)\n\n"
-      else
-        respond "\ntags: #{tags.values.join(', ')}\n\n"
-      end
+      list.each { |row| row[ti].split(',').each { |t| tags[t.downcase.gsub(/[^a-z]+/, '')] = t } }
+      Out.respond tags.empty? ? "\ntags: (none)\n\n" : "\ntags: #{tags.values.sort_by(&:downcase).join(', ')}\n\n"
     end
 
     def execute_info
-      unless @parser.arguments[0]
-        echo 'error: missing script name on command line'
-        exit
+      name = single_argument
+      entry = resolve(name) or return
+      lines = ["#{entry.file} (#{entry.source}, #{entry.trust})"]
+      lines << "  game:        #{entry.game}"
+      lines << "  version:     #{entry.version}" unless entry.version.empty?
+      lines << "  author:      #{entry.author}" unless entry.author.empty?
+      lines << "  owners:      #{entry.owners.join(', ')}" unless entry.owners.empty?
+      lines << "  tags:        #{entry.tags.join(', ')}" unless entry.tags.empty?
+      lines << "  size:        #{(entry.size / 1024.0).round(1)}k"
+      lines << "  updated:     #{Time.at(entry.last_commit).strftime('%Y-%m-%d')}" if entry.last_commit.positive?
+      lines << "  sha256:      #{entry.sha256}"
+      lines << "  source file: #{entry.url}"
+      if (managed = LichManaged.reason(entry.file, source: entry.source))
+        lines << "  note:        #{managed} (#{$clean_lich_char}lich5-update)"
       end
-
-      check_single_argument
-
-      # Set JINX context early, before any connection attempts
-      # We'll update with the actual filename after we find the match
-      Connection.set_jinx_context(command: 'info', filename: @parser.arguments[0])
-
-      list = find_matching_files(@parser.arguments[0])
-      original_headers = list.shift
-      fi = original_headers.index('file')
-      gi = original_headers.index('game')
-
-      file = list[0][fi]
-      game = list[0][gi]
-
-      # Update with actual resolved filename
-      Connection.set_jinx_context(command: 'info', filename: file)
-
-      ssl_socket, socket = Connection.connect
-
-      begin
-        ssl_socket.puth({
-          'action' => 'inspect',
-          'file'   => file,
-          'game'   => game,
-          'client' => RepositoryTillmen.client_version
-        })
-
-        response = ssl_socket.geth
-
-        echo "warning: server says: #{response['warning']}" if response['warning']
-
-        if response['error']
-          echo "error: server says: #{response['error']}"
-          exit
-        end
-
-        unless response['size'] =~ /^[0-9]+$/
-          echo 'error: out of cheese 4'
-          exit
-        end
-
-        data = ssl_socket.read_exactly(response['size'].to_i)
-
-        list.unshift(original_headers)
-        output = "\n#{list_processor.format_list(list)}\n\n"
-
-        if response['versions']
-          sorted_versions = sort_versions(response['versions'])
-          output << "available versions: #{sorted_versions}\n\n"
-        end
-
-        output << "#{data}\n\n"
-        respond output
-      ensure
-        Connection.clear_jinx_context
-        ssl_socket.close rescue nil
-        socket.close rescue nil
-      end
+      header = Array(CommentParser.extract_comments(Http.get(entry.url)[0, 20_000].to_s)).join("\n")
+      Out.respond "\n#{lines.join("\n")}\n\n#{header}\n\n"
     end
 
     def execute_download
-      unless @parser.arguments[0]
-        echo 'error: missing script name on command line'
-        exit
-      end
-
-      check_single_argument
-
-      # Set JINX context early, before any connection attempts
-      Connection.set_jinx_context(command: 'update', filename: @parser.arguments[0])
-
-      list = find_matching_files(@parser.arguments[0])
-      headers = list.shift
-      fi = headers.index('file')
-      gi = headers.index('game')
-      file = list[0][fi]
-      game = list[0][gi]
-
-      if file =~ /^(infomon|waggle|x?narost)\.lic$/i
-        Connection.clear_jinx_context
-        echo "#{file} no longer updatable via ;repository."
-        case file
-        when /infomon/
-          echo "Please use ;lich5-update --script=infomon.lic"
-        when /waggle/
-          echo "Please use ;repository download ewaggle.lic --game=gs"
-        when /narost/
-          echo "Please use ;repository download map.lic --game=gs"
-        end
+      name = single_argument
+      if name =~ /^(infomon|waggle|x?narost)(?:\.lic)?$/i
+        Out.echo({ 'infomon' => "infomon is part of Lich now; see #{$clean_lich_char}lich5-update --help",
+                   'waggle'  => "use #{$clean_lich_char}repository download ewaggle.lic",
+                   'narost'  => "use #{$clean_lich_char}repository download map.lic" }.find { |k, _| name.downcase.include?(k) }&.last)
         return
       end
+      if @options.version
+        Out.echo 'error: --version is not available: the registry lists only the current version of each script'
+        return
+      end
+      return download_data_file(name) if name =~ DATA_FILE
 
-      # Update with actual resolved filename
-      Connection.set_jinx_context(command: 'update', filename: file)
-
-      echo "downloading #{file} in 3 seconds... (;k repository to cancel)"
+      entry = resolve(name) or return
+      if entry.source == 'dr-scripts'
+        Out.echo "#{entry.file} is part of dr-scripts, which Lich keeps up to date; #{$clean_lich_char}lich5-update --sync installs it"
+        return
+      end
+      if (managed = LichManaged.reason(entry.file, source: entry.source))
+        Out.echo "note: #{managed}; downloading it anyway"
+      end
+      Out.echo "downloading #{entry.file} from #{entry.source} in 3 seconds... (#{$clean_lich_char}k repository to cancel)"
       sleep 3
+      Out.echo 'done' if installer.install(entry)
+    end
 
-      begin
-        if downloader.download_file(file, game, @options.version)
-          echo 'done'
-        end
-      ensure
-        Connection.clear_jinx_context
+    def download_data_file(name)
+      asset = data_files.find(name)
+      unless asset
+        Out.echo "error: #{name} not found"
+        return
+      end
+      if data_files.up_to_date?(asset) && !@options.force
+        Out.echo "#{name} is up to date"
+      elsif data_files.install(asset)
+        Out.echo 'done'
       end
     end
 
     def execute_download_updates
       check_no_arguments
+      settings = Settings['updatable'] ||= {}
+      settings[:scripts] ||= []
+      settings[:mapdb] ||= {}
 
-      if Settings['updatable'].nil?
-        echo "error: download-updates has not been set up; look for set-updatable and unset-updatable commands"
-        exit
-      end
-
-      Settings['updatable'][:scripts] ||= []
-      Settings['updatable'][:mapdb] ||= {}
-
-      hints = []
-      hints << ['map database', 'update mapdb.json'] if Settings['updatable'][:mapdb][XMLData.game]
-      hints << ["each script in #{$clean_lich_char}repository show-updatable", 'update SCRIPTNAME'] unless Settings['updatable'][:scripts].empty?
-      Connection.set_jinx_context(hints: hints)
-
-      if Settings['updatable'][:mapdb][XMLData.game]
-        downloader.download_mapdb
-      end
-
-      return if Settings['updatable'][:scripts].empty?
-
-      list = repo_list.fetch_list
-      headers = list.shift
-
-      unless (fi = headers.index('file')) && (gi = headers.index('game')) &&
-             (lui = headers.index('last update')) && (ai = headers.index('author'))
-        echo 'error: list is missing headers'
-        return
-      end
-
-      no_updates = true
-
-      Settings['updatable'][:scripts].each do |local_info|
-        next if should_skip_update?(local_info[:filename])
-
-        remote_info = list.find { |r| r[fi] == local_info[:filename] && r[gi] == local_info[:game] }
-        next unless remote_info
-
-        if file_needs_update?(local_info[:filename], remote_info[lui])
-          if remote_info[ai] != local_info[:author] && !@options.force
-            echo "warning: author of #{local_info[:filename]} changed from #{local_info[:author]} to #{remote_info[ai]}: skipping"
-          else
-            if remote_info[ai] != local_info[:author]
-              echo "warning: author of #{local_info[:filename]} changed from #{local_info[:author]} to #{remote_info[ai]}: downloading anyway"
-            end
-
-            echo "downloading #{local_info[:filename].sub(/\.lic$/, '')}..."
-            start = Time.now.to_f
-            downloader.download_file(local_info[:filename], local_info[:game], nil)
-            sleep [[1.5 - (Time.now.to_f - start), 0].max, 0].max
-            no_updates = false
-          end
+      if settings[:mapdb][XMLData.game]
+        begin
+          mapdb.update(auto: true)
+        rescue Error => e
+          Out.echo "map database: #{e.message}"
         end
       end
 
-      echo no_updates ? 'scripts are up-to-date' : 'done'
+      updated = 0
+      settings[:scripts].each do |item|
+        filename = item[:filename].to_s
+        next if LichManaged.reason(filename, source: item[:source])
+
+        begin
+          updated += 1 if update_one(item)
+        rescue Error => e
+          Out.echo "#{filename}: #{e.message}"
+        end
+      end
+      Out.echo updated.zero? ? 'scripts are up to date' : 'done'
+    end
+
+    # @return [Boolean] true when it installed something
+    def update_one(item)
+      filename = item[:filename].to_s
+      if filename =~ DATA_FILE
+        asset = data_files.find(filename)
+        return false if asset.nil? || data_files.up_to_date?(asset)
+
+        Out.echo "downloading #{filename}..."
+        return data_files.install(asset)
+      end
+
+      entry = index.lookup(filename, EORepository.game_codes).first
+      unless entry
+        Out.echo "#{filename} is not in the script registry; skipping it"
+        return false
+      end
+      return false if entry.source == 'dr-scripts'
+
+      path = EORepository.local_path(entry.file)
+      return install_update(entry) unless File.exist?(path)
+
+      local = EORepository.sha256_file(path)
+      if local == entry.sha256
+        Installed.record(entry.file, entry)
+        return false
+      end
+
+      rec = Installed[entry.file]
+      unmodified = if rec&.key?('sha256')
+                     rec['sha256'] == local
+                   else
+                     # Installed before 3.00: v2's rule, by file time
+                     entry.last_commit.positive? && File.mtime(path).to_i < entry.last_commit
+                   end
+      return install_update(entry) if unmodified || @options.force
+
+      # Local changes: say so once per local copy and registry version
+      unless rec && rec['skipped_local'] == local && rec['skipped_index'] == entry.sha256
+        Out.echo "#{entry.file} has changes of yours that the registry's version doesn't have; keeping yours. " \
+                 "#{$clean_lich_char}repository download #{entry.name} replaces it"
+        Installed.note_skipped(entry.file, local, entry.sha256)
+      end
+      false
+    end
+
+    def install_update(entry)
+      Out.echo "downloading #{entry.file.sub(/\.lic\z/, '')}..."
+      installer.install(entry)
     end
 
     def execute_set_updatable
-      unless @parser.arguments[0]
-        echo 'error: missing script name on command line'
-        exit
+      name = single_argument
+      entry = resolve(name) or return
+      if (managed = LichManaged.reason(entry.file, source: entry.source))
+        Out.echo "#{managed}; there's no need to set it updatable here"
+        return
       end
-
-      check_single_argument
-
-      list = find_matching_files(@parser.arguments[0])
-      headers = list.shift
-      fi = headers.index('file')
-      gi = headers.index('game')
-      ai = headers.index('author')
-
-      info = {
-        filename: list[0][fi],
-        game: list[0][gi],
-        author: list[0][ai]
-      }
-
-      Settings['updatable'] ||= {}
-      Settings['updatable'][:scripts] ||= []
-
-      if Settings['updatable'][:scripts].include?(info)
-        echo "#{info[:filename]} is already set as updatable"
+      scripts = (Settings['updatable'] ||= {})[:scripts] ||= []
+      if scripts.any? { |s| s[:filename].to_s.casecmp?(entry.file) }
+        Out.echo "#{entry.file} is already set as updatable"
       else
-        Settings['updatable'][:scripts].push(info)
-        echo "the download-updates command will download #{info[:filename]} when there's an update"
+        scripts.push(filename: entry.file, game: entry.game, author: entry.author, source: entry.source)
+        Out.echo "the download-updates command will download #{entry.file} when there's an update"
       end
     end
 
     def execute_unset_updatable
-      unless @parser.arguments[0]
-        echo 'error: missing script name on command line'
-        exit
-      end
-
-      check_single_argument
-
-      Settings['updatable'] ||= {}
-      Settings['updatable'][:scripts] ||= []
-
-      info = Settings['updatable'][:scripts].find do |i|
-        i[:filename] == @parser.arguments[0] || i[:filename] =~ /^#{@parser.arguments[0]}/i
-      end
-
-      if info
-        echo "the download-updates command will ignore updates for #{info[:filename]}"
-        Settings['updatable'][:scripts].delete(info)
+      name = single_argument
+      scripts = (Settings['updatable'] ||= {})[:scripts] ||= []
+      want = name.downcase.sub(/\.lic\z/, '')
+      item = scripts.find { |s| s[:filename].to_s.downcase.sub(/\.lic\z/, '') == want } ||
+             scripts.find { |s| s[:filename].to_s.downcase.start_with?(want) }
+      if item
+        scripts.delete(item)
+        Out.echo "the download-updates command will ignore updates for #{item[:filename]}"
       else
-        echo "could not find #{@parser.arguments[0]} in the updatable list"
+        Out.echo "could not find #{name} in the updatable list"
       end
     end
 
-    def execute_set_mapdb_updatable
+    def execute_set_mapdb_updatable(value)
       game = determine_game_from_args || XMLData.game
-
-      Settings['updatable'] ||= {}
-      Settings['updatable'][:mapdb] ||= {}
-      Settings['updatable'][:mapdb][game] = true
-
-      echo "the download-updates command will download the #{game} map database when there's an update"
+      ((Settings['updatable'] ||= {})[:mapdb] ||= {})[game] = value
+      Out.echo(value ? "the download-updates command will download the #{game} map database when there's an update"
+                     : "the download-updates command will ignore updates for the #{game} map database")
     end
 
-    def execute_unset_mapdb_updatable
-      game = determine_game_from_args || XMLData.game
+    def execute_publish_moved
+      Out.echo 'Publishing scripts from inside Lich is not available yet.'
+      Out.echo "For now, add or update a script on GitHub: #{COMMUNITY_URL} (Add file, then Upload files)."
+      Out.echo "To remove a script of yours, open an issue there: #{COMMUNITY_URL}/issues/new/choose"
+    end
 
-      Settings['updatable'] ||= {}
-      Settings['updatable'][:mapdb] ||= {}
-      Settings['updatable'][:mapdb][game] = false
-
-      echo "the download-updates command will ignore updates for the #{game} map database"
+    def execute_map_publish_moved
+      Out.echo 'Uploading map changes from inside Lich is not available yet.'
+      Out.echo "Map fixes are pull requests to #{MAPDB_URL}; its README explains the room files."
     end
 
     def execute_gui
-      unless defined?(Gtk)
-        echo "error: no gtk"
-        exit
+      unless defined?(RepositoryGUI)
+        Out.echo "error: the repository window needs GTK; use #{$clean_lich_char}repository list and info instead"
+        return
       end
-
-      Connection.set_jinx_context(hints: ['list', 'search NAME'])
-      list = repo_list.fetch_list
-      list = repo_list.add_comments_to_list(list)
-      RepositoryGUI::Setup.new(list)
-    end
-
-    def execute_upload
-      unless @parser.arguments[0]
-        echo 'error: missing script name on command line'
-        exit
+      rows = index.table.drop(1).map do |r|
+        file, game, size, last, author, tags, _source, comments = r
+        [file, game, size, last, author, '', '', '0', tags, comments]
       end
-
-      check_single_argument
-
-      uploader = FileUploader.new(@options)
-      uploader.upload_file(@parser.arguments[0])
-    end
-
-    def execute_delete
-      unless @parser.arguments[0]
-        echo 'error: missing script name on command line'
-        exit
-      end
-
-      check_single_argument
-
-      file_manager = FileManager.new(@options)
-      file_manager.delete_file(@parser.arguments[0], list_processor, repo_list)
-    end
-
-    def execute_rate
-      unless @parser.arguments[0]
-        echo 'error: missing script name on command line'
-        exit
-      end
-
-      unless @parser.arguments[1]
-        echo 'error: missing rating on command line'
-        exit
-      end
-
-      if @parser.arguments[2]
-        echo "error: extra words on command line: #{@parser.arguments[2..-1].join(' ')}"
-        exit
-      end
-
-      file_manager = FileManager.new(@options)
-      file_manager.rate_file(@parser.arguments[0], @parser.arguments[1], list_processor, repo_list)
-    end
-
-    def execute_change_password
-      unless @parser.arguments[0]
-        echo 'error: missing new password on command line'
-        exit
-      end
-
-      check_single_argument
-
-      file_manager = FileManager.new(@options)
-      file_manager.change_password(@parser.arguments[0])
-    end
-
-    def execute_checkout_mapdb
-      check_no_arguments
-
-      uploader = FileUploader.new(@options)
-      if uploader.checkout_mapdb
-        downloader.download_mapdb
-        Map.reload unless @mapdb_reloaded
-        echo "edit your map database and ;repository upload-mapdb within 12 hours."
-      end
-    end
-
-    def execute_release_mapdb
-      check_no_arguments
-
-      uploader = FileUploader.new(@options)
-      uploader.release_mapdb
-    end
-
-    def execute_approve_mapdb
-      unless @parser.arguments[0] && @parser.arguments[1]
-        echo 'error: missing game and timestamp on command line'
-        exit
-      end
-
-      if @parser.arguments[2]
-        echo "error: extra words on command line: #{@parser.arguments[2..-1].join(' ')}"
-        exit
-      end
-
-      uploader = FileUploader.new(@options)
-      uploader.approve_mapdb(@parser.arguments[0], @parser.arguments[1])
-    end
-
-    def execute_upload_mapdb
-      check_no_arguments
-
-      uploader = FileUploader.new(@options)
-      uploader.upload_mapdb
+      RepositoryGUI::Setup.new([[], *rows])
     end
 
     def execute_reset_settings
       Settings['updatable'] = nil
       Settings.save
-      echo "Update settings have been reset"
+      Out.echo 'Update settings have been reset'
+    end
+
+    # The one entry name refers to, or nil after saying why
+    def resolve(name)
+      games = EORepository.game_codes(@options.game)
+      found = index.lookup(name, games)
+      found = index.prefix(name, games) if found.empty?
+      if found.empty?
+        Out.echo "error: #{name} not found"
+        return nil
+      end
+      best = found.first
+      same = found.select { |e| e.file.casecmp?(best.file) }
+      if same.length == found.length
+        others = same.drop(1).map(&:source).uniq - [best.source]
+        Out.echo "note: #{best.file} is also in #{others.join(', ')}; using #{best.source} (use SOURCE:NAME to pick)" unless others.empty?
+        return best
+      end
+      list = [Index::HEADERS.dup, *found.map { |e| index.table.find { |r| r[0] == e.file && r[6] == e.source } }.compact]
+      Out.respond "\nMultiple files match: be more specific\n\n#{list_processor.format_list(list)}\n\n"
+      nil
     end
 
     def check_no_arguments
-      return if @parser.arguments.empty?
+      return true if @parser.arguments.empty?
 
-      echo "error: extra words on command line: #{@parser.arguments.join(' ')}"
+      Out.echo "error: extra words on command line: #{@parser.arguments.join(' ')}"
       exit
     end
 
-    def check_single_argument
-      return if @parser.arguments.length == 1
-
-      echo "error: extra words on command line: #{@parser.arguments[1..-1].join(' ')}"
-      exit
-    end
-
-    def find_matching_files(name)
-      list = list_processor.filter_list(repo_list.fetch_list)
-      headers = list.shift
-
-      unless (fi = headers.index('file')) && (headers.index('game'))
-        echo 'error: list is missing headers'
+    def single_argument
+      if @parser.arguments.empty?
+        Out.echo 'error: missing script name on command line'
+        exit
+      elsif @parser.arguments.length > 1
+        Out.echo "error: extra words on command line: #{@parser.arguments[1..].join(' ')}"
         exit
       end
-
-      exact_matches = list.select { |row| row[fi].downcase == name.downcase }
-      list = exact_matches.empty? ? list.select { |row| row[fi] =~ /^#{name}/i } : exact_matches
-
-      if list.empty?
-        echo "error: file not found"
-        exit
-      elsif list.length > 1
-        list.unshift(headers)
-        respond "\nMultiple files match: be more specific\n\n#{list_processor.format_list(list)}\n\n"
-        exit
-      end
-
-      list.unshift(headers)
-      list
-    end
-
-    def sort_versions(versions_string)
-      begin
-        versions_string.split(';')
-                       .sort_by { |v| Gem::Version.new(v) }
-                       .join(', ')
-      rescue StandardError
-        versions_string.split(';')
-                       .sort_by { |v| v }
-                       .join(', ')
-      end
-    end
-
-    def should_skip_update?(filename)
-      (LICH_VERSION =~ /^4\.4/ && filename =~ /^(alias|vars|autostart|infomon)\.lic$/i) ||
-        (LICH_VERSION =~ /^5\./ && filename =~ /^(infomon|waggle|xnarost)\.lic$/i)
-    end
-
-    def file_needs_update?(filename, remote_timestamp)
-      file_path = if filename =~ /\.(?:xml|json|yaml|yml)$/i &&
-                     LICH_VERSION.split('.').map { |n| n.rjust(5, '0') }.join('.') >= '00004.00006.00000'
-                    File.join(DATA_DIR, filename)
-                  else
-                    File.join(SCRIPT_DIR, filename)
-                  end
-
-      !File.exist?(file_path) || File.mtime(file_path).to_i < remote_timestamp.to_i
+      @parser.arguments[0]
     end
 
     def determine_game_from_args
@@ -3049,106 +1788,80 @@ module RepositoryTillmen
 
       game = @parser.arguments[0].upcase
       case game
-      when "DR", "DRX", "DRT", "DRF", "GSIV", "GSF", "GST"
-        game
-      when "GSPLAT"
-        "GSPlat"
+      when 'DR', 'DRX', 'DRT', 'DRF', 'GSIV', 'GSF', 'GST' then game
+      when 'GSPLAT' then 'GSPlat'
       else
-        echo "error: invalid game: #{@parser.arguments[0]}"
+        Out.echo "error: invalid game: #{@parser.arguments[0]}"
         exit
       end
     end
 
     def show_help
-      script_name = Script.current.name
-      output = <<~HELP
+      c = "#{$clean_lich_char}#{Script.current.name}"
+      Out.respond <<~HELP
 
         usage:
 
-           #{$clean_lich_char}#{script_name} gui
-           #{$clean_lich_char}#{script_name} COMMAND OPTIONS
+           #{c} COMMAND OPTIONS
+
+        Scripts come from the Elanthia Online script registry: EO's curated
+        repositories and the community repository. Maps come from mapdb releases.
 
         commands:
 
-           list                      show files you can download
-           list-updates              show files that you have and there's an update for
-           list-new                  show files that you don't have
-           list-tags                 show all the tags currently in use
-           info FILENAME             show information about a file
-           download FILENAME         download a file
-           rate FILENAME NUMBER      rate a file (1-10)
-           upload FILENAME           upload a file to the server
-           delete FILENAME           delete a file from the server
-           change-password NEWPASS   change your repository password
-           download-mapdb            download the latest map database
-           mapdb-check               check whether your current mapdb is current or not
-                                     shows last upload date and user that uploaded
-           checkout-mapdb            must be done before editing the map database
-           release-mapdb             if you checkout-mapdb and change your mind
-           upload-mapdb              upload your changes to the map database
-           approve-mapdb GAME TIME   approve a map database upload (admin only)
-           download-updates          downloads any available updates to scripts/mapdb
-                                     if set as updatable with the set-updatable commands
-           show-updatable            shows your current settings for download-updates
-           set-updatable FILENAME    download updates for FILENAME (when using download-updates)
-           set-mapdb-updatable       download updates for the map database (download-updates)
-                                     takes optional game instance (ex: GST or DRT)
-           unset-updatable FILENAME  ignore updates to FILENAME
-           unset-mapdb-updatable     ignore updates to the map database
-                                     takes optional game instance (ex: GST or DRT)
+           list                      show scripts you can download
+           list-updates              show scripts you have that differ from the registry
+           list-new                  show scripts you don't have
+           list-tags                 show all the tags in use
+           info NAME                 show information about a script
+           download NAME             download a script (SOURCE:NAME picks a source)
+           download-updates          update the map and the scripts you set updatable
+           show-updatable            show what download-updates updates
+           set-updatable NAME        have download-updates keep NAME current
+           unset-updatable NAME      stop updating NAME
+           set-mapdb-updatable       have download-updates keep the map current
+                                     takes an optional game instance (ex: GST or DRT)
+           unset-mapdb-updatable     stop updating the map
+           download-mapdb            download the latest map database and missing map images
+           mapdb-check               check whether your map database is the latest release
            reset-update-settings     reset script and map update settings
+           gui                       browse the list in a window (needs GTK)
+
+        Lich keeps its core scripts and, on DragonRealms, all of dr-scripts up to
+        date itself (#{$clean_lich_char}lich5-update); repository leaves those alone.
+
+        To publish a script: #{COMMUNITY_URL}
+        To fix the map: #{MAPDB_URL}
 
         options:
 
-           --name=TEXT[,TEXT]        only list files whose name contain TEXT
-           --game=CODE[,CODE]        filter by game code
-           --search=TEXT             search list by TEXT given
-           --sort=TEXT               sort list by name,age,size,downloads,rating
+           --name=TEXT[,TEXT]        only list files whose name contains TEXT
+           --game=CODE[,CODE]        filter by game code (gs, dr, any)
+           --search=TEXT             search every column for TEXT
+           --sort=TEXT               sort by name, age, size or author
            --reverse                 show the list in reverse order
-           --limit=NUMBER            show at most NUMBER files in the list
-           --limit=OFFSET,NUMBER     show at most NUMBER files after skipping OFFSET files
-           --author=TEXT             specify the author of the file for uploading or listing
-           --password=TEXT           specify the password for the author for uploading
-           --size>NUMBER[k|m|g]      only list files larger than NUMBER bytes (or specified unit)
-           --size<NUMBER[k|m|g]      only list files smaller than NUMBER bytes (or specified unit)
-           --age>NUMBER[m|h|d|w|y]   only list files updated less than NUMBER seconds (or specified unit) ago
-           --age<NUMBER[m|h|d|w|y]   only list files updated more than NUMBER seconds (or specified unit) ago
-           --downloads>NUMBER        only list files with more than NUMBER downloads
-           --downloads<NUMBER        only list files with less than NUMBER downloads
-           --downloads=NUMBER        only list files with exactly NUMBER downloads
-           --rating>NUMBER           only list files with a rating higher than NUMBER
-           --rating<NUMBER           only list files with a rating lower than NUMBER
-           --rating=NUMBER           only list files with a rating equal to NUMBER
-           --tags=TEXT[,TEXT]        only list files with the specified tags
-           --version=<version>       download a specific version
-           --force                   ignore md5sum checks and script requirements
-
+           --limit=NUMBER            show at most NUMBER files
+           --limit=OFFSET,NUMBER     show at most NUMBER files after skipping OFFSET
+           --author=TEXT             only list files by this author
+           --size>NUMBER[k|m|g]      only list files larger than NUMBER bytes
+           --size<NUMBER[k|m|g]      only list files smaller than NUMBER bytes
+           --age>NUMBER[m|h|d|w|y]   only list files updated less than NUMBER ago
+           --age<NUMBER[m|h|d|w|y]   only list files updated more than NUMBER ago
+           --tags=TEXT[,TEXT]        only list files with these tags
+           --force                   replace local changes, and ignore Lich version requirements
            --show-tags               show tags in the list
            --hide-last-update        hide last update in the list
            --hide-size               hide file size in the list
            --hide-author             hide author in the list
-           --hide-downloads          hide downloads in the list
-           --hide-rating             hide rating in the list
 
       HELP
-
-      respond output
     end
   end
 end
 
-# Main execution
 before_dying do
-  RepositoryTillmen::SettingsManager.cleanup_cached_settings
-  Settings["updatable"]
+  Settings['updatable']
 end
 
-RepositoryTillmen::SettingsManager.initialize_settings
-
-tillmen_repository_parser = RepositoryTillmen::CommandParser.new(script.vars[1..-1])
-tillmen_repository_executor = RepositoryTillmen::CommandExecutor.new(tillmen_repository_parser)
-begin
-  tillmen_repository_executor.execute
-rescue *RepositoryTillmen.network_errors => e
-  RepositoryTillmen::Connection.report_lost(e)
-end
+EORepository::SettingsManager.initialize_settings
+EORepository::CommandExecutor.new(EORepository::CommandParser.new(script.vars[1..-1])).execute
