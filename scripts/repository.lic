@@ -23,9 +23,11 @@
       list, info, download and download-updates use the new script registry; your updatable scripts and autostart keep working
       download-updates no longer overwrites a script you changed yourself (use --force to replace it)
       Scripts Lich already keeps up to date (the core scripts, and all of dr-scripts on DragonRealms) are left to Lich
-      download-mapdb, mapdb-check and map auto-update use the mapdb releases; missing map images download on their own
+      download-mapdb, mapdb-check and map auto-update use the mapdb releases; missing map images download on their own,
+        and download-mapdb tries again for any that failed
       At login, a map you saved yourself that is newer than the release is kept; download-mapdb replaces it and keeps yours as .bak
-      Setting an EO script updatable hands it to Lich's own updater (;lich5-update), which keeps EO's scripts current
+      Setting an EO script updatable hands it to Lich's own updater (;lich5-update), which keeps EO's scripts current;
+        a copy you changed stays with repository, so your changes are kept
       Upload, delete and map editing move to GitHub; those commands now say where to go
       Ratings, comments and download counts are gone with the old server
     2.78 (2026-12-06):
@@ -199,6 +201,22 @@ module EORepository
   end
 
   def self.sha256_file(path) = Digest::SHA256.file(path).hexdigest
+
+  # Lich's Settings saves a copy of what is assigned, so `Settings[k] ||= {}`
+  # hands back a hash Settings doesn't hold, and writes into it are lost.
+  # Create the container first, then read it again and write through that.
+  def self.setting(key, default)
+    Settings[key] = default if Settings[key].nil?
+    Settings[key]
+  end
+
+  # Settings['updatable'] with v2's :scripts list and :mapdb hash in place
+  def self.updatable
+    setting('updatable', {})
+    Settings['updatable'][:scripts] = [] if Settings['updatable'][:scripts].nil?
+    Settings['updatable'][:mapdb] = {} if Settings['updatable'][:mapdb].nil?
+    Settings['updatable']
+  end
 
   def self.temp_path(name)
     dir = defined?(TEMP_DIR) ? TEMP_DIR : Dir.tmpdir
@@ -389,9 +407,7 @@ module EORepository
 
   # What repository installed, so an update never replaces a file someone edited
   module Installed
-    def self.all
-      Settings['installed'] ||= {}
-    end
+    def self.all = EORepository.setting('installed', {})
 
     def self.[](filename) = all[filename]
 
@@ -400,7 +416,25 @@ module EORepository
     end
 
     def self.note_skipped(filename, local_sha, index_sha)
-      (all[filename] ||= {}).merge!('skipped_local' => local_sha, 'skipped_index' => index_sha)
+      current = all[filename]
+      all[filename] = (current ? current.to_h : {}).merge('skipped_local' => local_sha, 'skipped_index' => index_sha)
+    end
+
+    # True when the file at path is still what repository (or, before 3.00,
+    # the old server) put there, so replacing it loses nothing
+    def self.unmodified?(entry, path)
+      return true unless File.exist?(path)
+
+      local = EORepository.sha256_file(path)
+      return true if local == entry.sha256
+
+      rec = self[entry.file]
+      if rec && rec['sha256']
+        rec['sha256'] == local
+      else
+        # Installed before 3.00: v2's rule, by file time
+        entry.last_commit.positive? && File.mtime(path).to_i < entry.last_commit
+      end
     end
   end
 
@@ -518,7 +552,7 @@ module EORepository
     end
 
     def installed
-      (Settings['mapdb'] ||= {})[XMLData.game]
+      Settings['mapdb']&.[](XMLData.game)
     end
 
     # :current, :outdated, or :local_newer (a map saved locally is newer than
@@ -540,13 +574,13 @@ module EORepository
     # @return [Boolean] true when a new map was installed
     def update(auto: false)
       if unchanged_since_install?
-        Out.echo "map database is up to date (#{latest_tag})" unless auto
+        up_to_date(latest_tag, auto)
         return false
       end
 
       case status
       when :current
-        Out.echo "map database is up to date (#{release[:tag]})" unless auto
+        up_to_date(release[:tag], auto)
         return false
       when :local_newer
         # At login, never hide a map the player saved; asked for by name,
@@ -559,6 +593,15 @@ module EORepository
         back_up_newer
       end
       install
+    end
+
+    # Asked for by name, an up-to-date map still fetches images an earlier
+    # install couldn't (the login update only fetches them after installing)
+    def up_to_date(tag, auto)
+      return if auto
+
+      Out.echo "map database is up to date (#{tag})"
+      download_images(tag)
     end
 
     def check
@@ -594,12 +637,12 @@ module EORepository
         return false
       end
       EORepository.move_into_place(temp, target)
-      (Settings['mapdb'] ||= {})[XMLData.game] =
+      EORepository.setting('mapdb', {})[XMLData.game] =
         { 'tag' => release[:tag], 'sha256' => release[:sha256], 'file' => File.basename(target), 'published' => release[:published] }
       prune(target)
       Out.echo 'loading map database...'
       Map.reload
-      download_images
+      download_images(release[:tag])
       true
     ensure
       File.delete(temp) if temp && File.exist?(temp)
@@ -627,7 +670,7 @@ module EORepository
     end
 
     # Map images rooms name that aren't in MAP_DIR yet, at the release's tag
-    def download_images
+    def download_images(tag)
       names = Map.list.map(&:image).compact.uniq.select { |n| safe_name?(n) }
       FileUtils.mkdir_p(MAP_DIR)
       missing = names.reject { |n| File.exist?(File.join(MAP_DIR, n)) }
@@ -636,7 +679,7 @@ module EORepository
       Out.echo "downloading #{missing.length} missing map image#{'s' unless missing.length == 1}..."
       failed = 0
       missing.each do |name|
-        url = "https://raw.githubusercontent.com/#{MAPDB_REPO}/#{URI.encode_www_form_component(release[:tag])}/" \
+        url = "https://raw.githubusercontent.com/#{MAPDB_REPO}/#{URI.encode_www_form_component(tag)}/" \
               "#{images_dir}/images/#{URI.encode_www_form_component(name).gsub('+', '%20')}"
         temp = EORepository.temp_path(name)
         begin
@@ -648,7 +691,10 @@ module EORepository
           File.delete(temp) if File.exist?(temp)
         end
       end
-      Out.echo "#{failed} map image#{'s' unless failed == 1} could not be downloaded" if failed.positive?
+      return unless failed.positive?
+
+      Out.echo "#{failed} map image#{'s' unless failed == 1} could not be downloaded; " \
+               "#{$clean_lich_char}repository download-mapdb tries again"
     end
 
     def safe_name?(name)
@@ -1383,9 +1429,7 @@ module EORepository
   # so players' existing choices carry over
   class SettingsManager
     def self.initialize_settings
-      Settings['updatable'] ||= {}
-      Settings['updatable'][:scripts] ||= []
-      Settings['updatable'][:mapdb] ||= {}
+      EORepository.updatable
 
       setup_default_settings if Settings['updatable'][:mapdb].empty?
       migrate_old_settings
@@ -1609,9 +1653,7 @@ module EORepository
 
     def execute_download_updates
       check_no_arguments
-      settings = Settings['updatable'] ||= {}
-      settings[:scripts] ||= []
-      settings[:mapdb] ||= {}
+      settings = EORepository.updatable
 
       if settings[:mapdb][XMLData.game]
         begin
@@ -1621,10 +1663,10 @@ module EORepository
         end
       end
 
-      hand_scripts_to_lich(settings[:scripts])
+      hand_scripts_to_lich
 
       updated = 0
-      settings[:scripts].each do |item|
+      Settings['updatable'][:scripts].each do |item|
         filename = item[:filename].to_s
         next if LichManaged.reason(filename, source: item[:source])
 
@@ -1638,23 +1680,35 @@ module EORepository
     end
 
     # Updatable entries for elanthia-online/scripts move to ;lich5-update,
-    # once. One Lich refuses stays here, and repository keeps updating it.
-    def hand_scripts_to_lich(scripts)
-      scripts.dup.each do |item|
+    # once, unless the player edited the file: Lich's sync would replace it.
+    # Edited and refused ones stay here, and repository keeps updating them.
+    # The list is rebuilt and assigned back, so the changes are saved.
+    def hand_scripts_to_lich
+      kept = Settings['updatable'][:scripts].to_a.map(&:to_h)
+      changed = false
+      kept.reject! do |item|
         filename = item[:filename].to_s
-        next if item[:lich_refused] || filename =~ DATA_FILE
-        next if LichManaged.reason(filename, source: item[:source])
+        next false if item[:lich_refused] || item[:lich_edited] || filename =~ DATA_FILE
+        next false if LichManaged.reason(filename, source: item[:source])
 
         entry = index.lookup(filename, EORepository.game_codes).first
-        next unless entry&.source == 'scripts'
+        next false unless entry&.source == 'scripts'
 
-        if LichManaged.track(entry.file)
-          scripts.delete(item)
+        changed = true
+        if !Installed.unmodified?(entry, EORepository.local_path(entry.file))
+          item[:lich_edited] = true
+          Out.echo "#{entry.file} has changes of yours, so repository keeps updating it instead of " \
+                   "#{$clean_lich_char}lich5-update, which would replace them"
+          false
+        elsif LichManaged.track(entry.file)
           Out.echo "#{entry.file} is now kept up to date by Lich (#{$clean_lich_char}lich5-update)"
+          true
         else
           item[:lich_refused] = true
+          false
         end
       end
+      Settings['updatable'][:scripts] = kept if changed
     end
 
     # @return [Boolean] true when it installed something
@@ -1680,18 +1734,12 @@ module EORepository
 
       local = EORepository.sha256_file(path)
       if local == entry.sha256
-        Installed.record(entry.file, entry)
+        Installed.record(entry.file, entry) unless Installed[entry.file]&.[]('sha256') == local
         return false
       end
+      return install_update(entry) if Installed.unmodified?(entry, path) || @options.force
 
       rec = Installed[entry.file]
-      unmodified = if rec&.key?('sha256')
-                     rec['sha256'] == local
-                   else
-                     # Installed before 3.00: v2's rule, by file time
-                     entry.last_commit.positive? && File.mtime(path).to_i < entry.last_commit
-                   end
-      return install_update(entry) if unmodified || @options.force
 
       # Local changes: say so once per local copy and registry version
       unless rec && rec['skipped_local'] == local && rec['skipped_index'] == entry.sha256
@@ -1714,21 +1762,28 @@ module EORepository
         Out.echo "#{managed}; there's no need to set it updatable here"
         return
       end
-      scripts = (Settings['updatable'] ||= {})[:scripts] ||= []
+      scripts = EORepository.updatable[:scripts]
+      edited = entry.source == 'scripts' && !Installed.unmodified?(entry, EORepository.local_path(entry.file))
       if scripts.any? { |s| s[:filename].to_s.casecmp?(entry.file) }
         Out.echo "#{entry.file} is already set as updatable"
-      elsif entry.source == 'scripts' && LichManaged.track(entry.file)
+      elsif entry.source == 'scripts' && !edited && LichManaged.track(entry.file)
         # EO's curated scripts are kept current by Lich itself
         Out.echo "Lich (#{$clean_lich_char}lich5-update) will keep #{entry.file} up to date"
       else
-        scripts.push(filename: entry.file, game: entry.game, author: entry.author, source: entry.source)
+        if edited
+          Out.echo "#{entry.file} has changes of yours, so repository will update it instead of " \
+                   "#{$clean_lich_char}lich5-update, which would replace them"
+        end
+        item = { filename: entry.file, game: entry.game, author: entry.author, source: entry.source }
+        item[:lich_edited] = true if edited
+        scripts.push(item)
         Out.echo "the download-updates command will download #{entry.file} when there's an update"
       end
     end
 
     def execute_unset_updatable
       name = single_argument
-      scripts = (Settings['updatable'] ||= {})[:scripts] ||= []
+      scripts = EORepository.updatable[:scripts]
       want = name.downcase.sub(/\.lic\z/, '')
       item = scripts.find { |s| s[:filename].to_s.downcase.sub(/\.lic\z/, '') == want } ||
              scripts.find { |s| s[:filename].to_s.downcase.start_with?(want) }
@@ -1742,7 +1797,7 @@ module EORepository
 
     def execute_set_mapdb_updatable(value)
       game = determine_game_from_args || XMLData.game
-      ((Settings['updatable'] ||= {})[:mapdb] ||= {})[game] = value
+      EORepository.updatable[:mapdb][game] = value
       Out.echo(value ? "the download-updates command will download the #{game} map database when there's an update"
                      : "the download-updates command will ignore updates for the #{game} map database")
     end

@@ -15,8 +15,14 @@ module RepositorySpecSupport
   MODULE_BODY = File.read(File.expand_path('../../scripts/repository.lic', __dir__))[/^module EORepository\n.*?^end\n/m] or
     raise 'EORepository not found'
 
-  # Settings in Lich is a per-script hash that also answers #save
+  # Settings in Lich is a per-script hash that also answers #save. Like Lich's,
+  # it stores a copy of what is assigned, so `Settings[k] ||= {}` returns a
+  # hash it doesn't hold; reads return what it holds, which writes go through.
   class FakeSettings < Hash
+    def []=(key, value)
+      super(key, Marshal.load(Marshal.dump(value)))
+    end
+
     def save = nil
   end
 end
@@ -324,6 +330,28 @@ RSpec.describe 'repository.lic' do
       expect(settings['updatable'][:scripts].map { |s| s[:filename] }).to eq(['foo.lic'])
     end
 
+    it 'keeps an edited EO script with repository instead of letting Lich overwrite it' do
+      File.write(script_path('bigshot.lic'), 'my edits')
+      settings['installed'] = { 'bigshot.lic' => { 'sha256' => Digest::SHA256.hexdigest('old') } }
+      settings['updatable'][:mapdb].clear
+      settings['updatable'][:scripts] = [{ filename: 'bigshot.lic', game: 'gs', author: 'x' }]
+      run('download-updates')
+      run('download-updates')
+      expect(asked).to be_empty
+      expect(File.read(script_path('bigshot.lic'))).to eq('my edits')
+      expect(settings['updatable'][:scripts].map { |s| s[:filename] }).to eq(['bigshot.lic'])
+      expect(said.grep(/changes of yours, so repository keeps/).length).to eq(1)
+    end
+
+    it 'set-updatable on an edited EO script keeps it here, and says why' do
+      File.write(script_path('bigshot.lic'), 'my edits')
+      File.utime(Time.at(1_795_000_000), Time.at(1_795_000_000), script_path('bigshot.lic'))
+      run('set-updatable', 'bigshot')
+      expect(asked).to be_empty
+      expect(settings['updatable'][:scripts].map { |s| s[:filename] }).to eq(['bigshot.lic'])
+      expect(said.join).to include('changes of yours')
+    end
+
     it 'a plain download stays with repository' do
       run('download', 'bigshot')
       expect(tracked).to be_empty
@@ -414,6 +442,16 @@ RSpec.describe 'repository.lic' do
       run('download-updates')
       expect(downloads).to be_empty
       expect(said.join).to include('map database:')
+    end
+
+    it 'download-mapdb fetches images a failed install missed, even when the map is current' do
+      serve_release
+      map_list << Struct.new(:image).new('town.png')
+      run('download-mapdb')
+      expect(said.join).to include('could not be downloaded; ;repository download-mapdb tries again')
+      files['https://raw.githubusercontent.com/elanthia-online/mapdb/v1.1.0/gs/images/town.png'] = 'PNG'
+      run('download-mapdb')
+      expect(File.read(File.join(root, 'maps', 'town.png'))).to eq('PNG')
     end
 
     it 'does nothing when the newest map is the release' do
