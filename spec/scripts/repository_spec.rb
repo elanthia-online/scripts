@@ -30,6 +30,7 @@ end
 RSpec.describe 'repository.lic' do
   let(:root) { Dir.mktmpdir }
   let(:game) { 'GSIV' }
+  let(:character) { 'Alice' }
   let(:settings) { RepositorySpecSupport::FakeSettings.new }
   let(:said) { [] }
   let(:downloads) { [] }
@@ -68,8 +69,9 @@ RSpec.describe 'repository.lic' do
     stub_const('MAP_DIR', File.join(root, 'maps'))
     stub_const('LICH_VERSION', '5.20.0')
     stub_const('Settings', settings)
-    stub_const('XMLData', Class.new { def self.game = nil })
+    stub_const('XMLData', Class.new { def self.game = nil; def self.name = nil })
     allow(XMLData).to receive(:game) { game }
+    allow(XMLData).to receive(:name) { character }
     stub_const('UserVars', Class.new { def self.tracked_scripts = nil })
     stub_const('Map', Class.new)
     allow(Map).to receive(:reload)
@@ -293,41 +295,85 @@ RSpec.describe 'repository.lic' do
   end
 
   describe "handing EO's scripts to ;lich5-update" do
-    let(:tracked) { [] }
-    let(:refuse) { [] }
+    # ;lich5-update's tracked list is per character (UserVars), keyed here by name
+    let(:tracked) { Hash.new { |h, k| h[k] = [] } }
+    let(:refuse) { Hash.new { |h, k| h[k] = [] } }
     let(:asked) { [] }
 
     before do
-      list = tracked
+      lists = tracked
       refused = refuse
       calls = asked
+      who = -> { XMLData.name }
       stub_const('Lich::Util::Update::SCRIPT_REPOS',
                  'scripts' => { default_tracked: %w[go2.lic], script_prefix: 'scripts', subdirs: {} })
       stub_const('Lich::Util::Update::TrackedScripts', Class.new do
-        define_method(:track_script) { |_key, name| (calls << name) && (list << name unless refused.include?(name)) }
+        define_method(:track_script) do |_key, name|
+          calls << [who.call, name]
+          lists[who.call] << name unless refused[who.call].include?(name)
+        end
+        define_method(:untrack_script) { |_key, name| lists[who.call].delete(name) }
       end)
-      allow(UserVars).to receive(:tracked_scripts) { { 'scripts' => list } }
+      allow(UserVars).to receive(:tracked_scripts) { { 'scripts' => lists[XMLData.name] } }
       serve_index(entry('bigshot', source: 'scripts', body: 'b'), entry('eloot', source: 'scripts', body: 'e'),
                   entry('foo', source: 'community', body: 'f'))
     end
 
-    it 'set-updatable on an EO script tracks it in Lich instead of here' do
+    def as(name)
+      allow(XMLData).to receive(:name).and_return(name)
+    end
+
+    def entries = settings['updatable'][:scripts].map { |s| s[:filename] }
+
+    it 'set-updatable on an EO script tracks it in Lich, and keeps the entry for other characters' do
       run('set-updatable', 'bigshot')
-      expect(tracked).to eq(['bigshot.lic'])
-      expect(settings['updatable'][:scripts]).to be_empty
+      expect(tracked['Alice']).to eq(['bigshot.lic'])
+      expect(settings['updatable'][:scripts]).to eq([{ filename: 'bigshot.lic', game: 'gs', author: '', source: 'scripts', lich: true }])
       expect(said.join).to include('lich5-update')
     end
 
-    it 'keeps it here when Lich refuses it' do
-      refuse << 'bigshot.lic'
+    it 'each character asks Lich at its own login, so a second character keeps getting updates' do
+      settings['updatable'][:mapdb].clear
+      settings['updatable'][:scripts] = [{ filename: 'bigshot.lic', game: 'gs', author: 'x' }]
+      run('download-updates')
+      as('Bob')
+      run('download-updates')
+      expect(tracked['Alice']).to eq(['bigshot.lic'])
+      expect(tracked['Bob']).to eq(['bigshot.lic'])
+      expect(entries).to eq(['bigshot.lic'])
+    end
+
+    it 'a refusal on one character does not stop another, and repository updates the refused one' do
+      refuse['Alice'] << 'eloot.lic'
+      settings['updatable'][:mapdb].clear
+      settings['updatable'][:scripts] = [{ filename: 'eloot.lic', game: 'gs', author: 'x' }]
+      run('download-updates')
+      run('download-updates')
+      as('Bob')
+      run('download-updates')
+      expect(asked).to eq([%w[Alice eloot.lic], %w[Bob eloot.lic]])
+      expect(tracked['Bob']).to eq(['eloot.lic'])
+      expect(File.read(script_path('eloot.lic'))).to eq('e')
+    end
+
+    it 'unset-updatable after the hand-off finds it, untracks it here and says how on other characters' do
       run('set-updatable', 'bigshot')
-      expect(settings['updatable'][:scripts].map { |s| s[:filename] }).to eq(['bigshot.lic'])
+      run('unset-updatable', 'bigshot')
+      expect(entries).to be_empty
+      expect(tracked['Alice']).to be_empty
+      expect(said.join).to include('--untrack=scripts:bigshot.lic')
+    end
+
+    it 'keeps it here when Lich refuses it' do
+      refuse['Alice'] << 'bigshot.lic'
+      run('set-updatable', 'bigshot')
+      expect(entries).to eq(['bigshot.lic'])
     end
 
     it 'community scripts stay with repository' do
       run('set-updatable', 'foo')
-      expect(tracked).to be_empty
-      expect(settings['updatable'][:scripts].map { |s| s[:filename] }).to eq(['foo.lic'])
+      expect(asked).to be_empty
+      expect(entries).to eq(['foo.lic'])
     end
 
     it 'keeps an edited EO script with repository instead of letting Lich overwrite it' do
@@ -339,7 +385,7 @@ RSpec.describe 'repository.lic' do
       run('download-updates')
       expect(asked).to be_empty
       expect(File.read(script_path('bigshot.lic'))).to eq('my edits')
-      expect(settings['updatable'][:scripts].map { |s| s[:filename] }).to eq(['bigshot.lic'])
+      expect(entries).to eq(['bigshot.lic'])
       expect(said.grep(/changes of yours, so repository keeps/).length).to eq(1)
     end
 
@@ -348,27 +394,33 @@ RSpec.describe 'repository.lic' do
       File.utime(Time.at(1_795_000_000), Time.at(1_795_000_000), script_path('bigshot.lic'))
       run('set-updatable', 'bigshot')
       expect(asked).to be_empty
-      expect(settings['updatable'][:scripts].map { |s| s[:filename] }).to eq(['bigshot.lic'])
+      expect(entries).to eq(['bigshot.lic'])
       expect(said.join).to include('changes of yours')
     end
 
     it 'a plain download stays with repository' do
       run('download', 'bigshot')
-      expect(tracked).to be_empty
+      expect(asked).to be_empty
       expect(File.read(script_path('bigshot.lic'))).to eq('b')
     end
+  end
 
-    it "moves existing EO entries to Lich at download-updates, and updates the refused ones itself, asking once" do
-      refuse << 'eloot.lic'
-      settings['updatable'][:mapdb].clear
-      settings['updatable'][:scripts] = %w[bigshot.lic eloot.lic foo.lic].map { |f| { filename: f, game: 'gs', author: 'x' } }
-      run('download-updates')
-      run('download-updates')
-      expect(tracked).to eq(['bigshot.lic'])
-      expect(asked).to eq(%w[bigshot.lic eloot.lic])
-      expect(settings['updatable'][:scripts].map { |s| s[:filename] }).to eq(%w[eloot.lic foo.lic])
-      expect(File.read(script_path('eloot.lic'))).to eq('e')
-      expect(File.exist?(script_path('bigshot.lic'))).to be(false)
+  describe 'the GTK Download button' do
+    it 'installs scripts whose registry author is empty or has spaces' do
+      serve_index(entry('foo', source: 'community', body: 'f', author: ''),
+                  entry('bar', source: 'community', body: 'r', author: 'Some One (a@b.c)'))
+      %w[foo.lic bar.lic].each do |file|
+        # Script.start splits the string on spaces, as a typed command
+        run(*mod.gui_download_args(file, 'gs', 'community').split(' '))
+      end
+      expect(File.read(script_path('foo.lic'))).to eq('f')
+      expect(File.read(script_path('bar.lic'))).to eq('r')
+    end
+
+    it 'fetches the row that was clicked when two sources share a name' do
+      serve_index(entry('alchemy', source: 'community', body: 'community'), entry('alchemy', source: 'scripts', body: 'curated'))
+      run(*mod.gui_download_args('alchemy.lic', 'gs', 'community').split(' '))
+      expect(File.read(script_path('alchemy.lic'))).to eq('community')
     end
   end
 
@@ -476,7 +528,29 @@ RSpec.describe 'repository.lic' do
       run('download-updates')
       expect(downloads).to be_empty
       expect(File.exist?(local)).to be(true)
-      expect(said.grep(/local changes newer/).length).to eq(1)
+      expect(said.grep(/is newer than mapdb/).length).to eq(1)
+    end
+
+    it 'says so once, with no further API call, while the kept map and the release stay the same' do
+      serve_release
+      local_map(published + 60, '[{"id":1}]')
+      settings['updatable'][:mapdb][game] = true
+      3.times { run('download-updates') }
+      expect(said.grep(/is newer than mapdb/).length).to eq(1)
+      expect(mod::Http).to have_received(:get_json).with(%r{api\.github\.com/.*releases/latest}).once
+    end
+
+    it 'a file error in the map step does not stop the script updates' do
+      serve_release
+      allow(Map).to receive(:reload).and_raise(Errno::EACCES, 'map-1.json')
+      settings['updatable'][:mapdb][game] = true
+      File.write(script_path('foo.lic'), 'v1')
+      settings['installed'] = { 'foo.lic' => { 'sha256' => Digest::SHA256.hexdigest('v1') } }
+      serve_index(entry('foo', source: 'community', body: 'v2'))
+      settings['updatable'][:scripts] = [{ filename: 'foo.lic', game: 'gs', author: 'x' }]
+      run('download-updates')
+      expect(said.join).to include('map database: Permission denied')
+      expect(File.read(script_path('foo.lic'))).to eq('v2')
     end
 
     it 'download-mapdb replaces it as v2 did, keeping it as .bak' do

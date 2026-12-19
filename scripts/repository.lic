@@ -210,6 +210,18 @@ module EORepository
     Settings[key]
   end
 
+  # Who ;lich5-update's tracked list belongs to: UserVars are kept per
+  # game and character, while Settings is shared by every character
+  def self.character = "#{XMLData.game}:#{XMLData.name}"
+
+  # The arguments the GTK window's Download button passes to repository.
+  # SOURCE:NAME picks the row that was clicked; no author, because many
+  # registry authors are empty or contain spaces, and download doesn't use it.
+  def self.gui_download_args(file, game, source)
+    name = source.to_s.empty? ? file : "#{source}:#{file}"
+    "download #{name} --game=#{game}"
+  end
+
   # Settings['updatable'] with v2's :scripts list and :mapdb hash in place
   def self.updatable
     setting('updatable', {})
@@ -352,6 +364,17 @@ module EORepository
       Array(UserVars.tracked_scripts&.dig(key))
     rescue StandardError
       []
+    end
+
+    # Stops ;lich5-update tracking a script for this character, if it does
+    # @return [Boolean] true when Lich was tracking it
+    def self.untrack(filename)
+      return false unless defined?(Lich::Util::Update::TrackedScripts) && user_tracked('scripts').include?(filename)
+
+      Lich::Util::Update::TrackedScripts.new.untrack_script('scripts', filename)
+      true
+    rescue StandardError
+      false
     end
 
     # Asks ;lich5-update to keep a script from elanthia-online/scripts current
@@ -577,6 +600,7 @@ module EORepository
         up_to_date(latest_tag, auto)
         return false
       end
+      return false if auto && kept_unchanged?
 
       case status
       when :current
@@ -586,13 +610,30 @@ module EORepository
         # At login, never hide a map the player saved; asked for by name,
         # replace it as v2 did, keeping their copy as .bak
         if auto
-          Out.echo "your #{XMLData.game} map has local changes newer than mapdb #{release[:tag]}; keeping yours. " \
-                   "#{$clean_lich_char}repository download-mapdb replaces it (your copy is kept as .bak)"
+          Out.echo "your #{XMLData.game} map is newer than mapdb #{release[:tag]} (a map you saved, or one from the old " \
+                   "repository server); keeping yours. #{$clean_lich_char}repository download-mapdb replaces it (yours is kept as .bak)"
+          remember_kept
           return false
         end
         back_up_newer
       end
       install
+    end
+
+    # At login, a newer local map that was kept once is kept quietly, with no
+    # API call, until that map file or the latest release changes
+    def kept_unchanged?
+      kept = Settings['mapdb_kept']&.[](XMLData.game)
+      newest = local_maps.first
+      return false unless kept && newest && File.basename(newest[1]) == kept['file']
+
+      kept['tag'] == latest_tag && EORepository.sha256_file(newest[1]) == kept['sha256']
+    end
+
+    def remember_kept
+      newest = local_maps.first or return
+      EORepository.setting('mapdb_kept', {})[XMLData.game] =
+        { 'file' => File.basename(newest[1]), 'sha256' => EORepository.sha256_file(newest[1]), 'tag' => release[:tag] }
     end
 
     # Asked for by name, an up-to-date map still fetches images an earlier
@@ -685,7 +726,7 @@ module EORepository
         begin
           @fetcher.download(url, temp)
           EORepository.move_into_place(temp, File.join(MAP_DIR, name))
-        rescue Error
+        rescue StandardError
           failed += 1
         ensure
           File.delete(temp) if File.exist?(temp)
@@ -1384,7 +1425,8 @@ module EORepository
                   iter = self["#{key}_store"].get_iter(path)
                   self['comments'].text = iter[13]
                   self['download_link'].label = iter[0]
-                  self['link_data'].text = "download #{iter[0]} --author=#{iter[5]} --game=#{iter[1]}"
+                  row = @data_without_header.find { |r| r[0] == iter[0] && r[1] == iter[1] }
+                  self['link_data'].text = EORepository.gui_download_args(iter[0], iter[1], row&.[](10))
                   # Stay disabled if this is the script that was just downloaded
                   self['download_link'].sensitive = self['link_data'].text != @pending_link
                 end
@@ -1468,7 +1510,7 @@ module EORepository
         rows << [{ value: 'No Scripts Updatable', colspan: 3 }]
       else
         Settings['updatable'][:scripts].sort_by { |s| s[:filename].to_s }.each do |s|
-          managed = LichManaged.reason(s[:filename], source: s[:source])
+          managed = s[:lich] || LichManaged.reason(s[:filename], source: s[:source])
           rows << [s[:filename], s[:game], managed ? 'Lich' : 'repository']
         end
       end
@@ -1658,7 +1700,7 @@ module EORepository
       if settings[:mapdb][XMLData.game]
         begin
           mapdb.update(auto: true)
-        rescue Error => e
+        rescue StandardError => e # a file error in the map step must not stop the scripts' updates
           Out.echo "map database: #{e.message}"
         end
       end
@@ -1672,40 +1714,42 @@ module EORepository
 
         begin
           updated += 1 if update_one(item)
-        rescue Error => e
+        rescue StandardError => e
           Out.echo "#{filename}: #{e.message}"
         end
       end
       Out.echo updated.zero? ? 'scripts are up to date' : 'done'
     end
 
-    # Updatable entries for elanthia-online/scripts move to ;lich5-update,
-    # once, unless the player edited the file: Lich's sync would replace it.
-    # Edited and refused ones stay here, and repository keeps updating them.
+    # Updatable entries for elanthia-online/scripts are kept current by
+    # ;lich5-update, unless the player edited the file (Lich's sync would
+    # replace it). Lich's tracked list is per character and this list is
+    # shared, so the entry stays here marked lich: true, and each character
+    # asks Lich to track it at its own login. A refusal is per character too;
+    # repository keeps updating the file for that character.
     # The list is rebuilt and assigned back, so the changes are saved.
     def hand_scripts_to_lich
+      me = EORepository.character
       kept = Settings['updatable'][:scripts].to_a.map(&:to_h)
       changed = false
-      kept.reject! do |item|
+      kept.each do |item|
         filename = item[:filename].to_s
-        next false if item[:lich_refused] || item[:lich_edited] || filename =~ DATA_FILE
-        next false if LichManaged.reason(filename, source: item[:source])
+        next if item[:lich_edited] || filename =~ DATA_FILE || Array(item[:lich_refused_by]).include?(me)
+        next if LichManaged.reason(filename, source: item[:source])
 
         entry = index.lookup(filename, EORepository.game_codes).first
-        next false unless entry&.source == 'scripts'
+        next unless entry&.source == 'scripts'
 
         changed = true
         if !Installed.unmodified?(entry, EORepository.local_path(entry.file))
           item[:lich_edited] = true
           Out.echo "#{entry.file} has changes of yours, so repository keeps updating it instead of " \
                    "#{$clean_lich_char}lich5-update, which would replace them"
-          false
         elsif LichManaged.track(entry.file)
-          Out.echo "#{entry.file} is now kept up to date by Lich (#{$clean_lich_char}lich5-update)"
-          true
+          item[:lich] = true
+          Out.echo "#{entry.file} is now kept up to date by Lich (#{$clean_lich_char}lich5-update) for this character"
         else
-          item[:lich_refused] = true
-          false
+          item[:lich_refused_by] = Array(item[:lich_refused_by]) | [me]
         end
       end
       Settings['updatable'][:scripts] = kept if changed
@@ -1767,7 +1811,9 @@ module EORepository
       if scripts.any? { |s| s[:filename].to_s.casecmp?(entry.file) }
         Out.echo "#{entry.file} is already set as updatable"
       elsif entry.source == 'scripts' && !edited && LichManaged.track(entry.file)
-        # EO's curated scripts are kept current by Lich itself
+        # EO's curated scripts are kept current by Lich itself; the entry stays
+        # here so each other character asks Lich at its own login
+        scripts.push(filename: entry.file, game: entry.game, author: entry.author, source: entry.source, lich: true)
         Out.echo "Lich (#{$clean_lich_char}lich5-update) will keep #{entry.file} up to date"
       else
         if edited
@@ -1790,6 +1836,11 @@ module EORepository
       if item
         scripts.delete(item)
         Out.echo "the download-updates command will ignore updates for #{item[:filename]}"
+        if item[:lich]
+          LichManaged.untrack(item[:filename].to_s)
+          Out.echo "#{item[:filename]} is no longer tracked by #{$clean_lich_char}lich5-update for this character; on each other " \
+                   "character that tracked it: #{$clean_lich_char}lich5-update --untrack=scripts:#{item[:filename]}"
+        end
       else
         Out.echo "could not find #{name} in the updatable list"
       end
@@ -1819,8 +1870,8 @@ module EORepository
         return
       end
       rows = index.table.drop(1).map do |r|
-        file, game, size, last, author, tags, _source, comments = r
-        [file, game, size, last, author, '', '', '0', tags, comments]
+        file, game, size, last, author, tags, source, comments = r
+        [file, game, size, last, author, '', '', '0', tags, comments, source]
       end
       RepositoryGUI::Setup.new([[], *rows])
     end
@@ -1934,8 +1985,8 @@ module EORepository
            --author=TEXT             only list files by this author
            --size>NUMBER[k|m|g]      only list files larger than NUMBER bytes
            --size<NUMBER[k|m|g]      only list files smaller than NUMBER bytes
-           --age>NUMBER[m|h|d|w|y]   only list files updated less than NUMBER ago
-           --age<NUMBER[m|h|d|w|y]   only list files updated more than NUMBER ago
+           --age>NUMBER[m|h|d|w|y]   only list files last updated more than NUMBER ago
+           --age<NUMBER[m|h|d|w|y]   only list files last updated less than NUMBER ago
            --tags=TEXT[,TEXT]        only list files with these tags
            --force                   replace a script you changed, and ignore Lich version requirements
            --show-tags               show tags in the list
