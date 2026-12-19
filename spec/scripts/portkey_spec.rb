@@ -22,6 +22,8 @@ module PortkeySpec
   SOURCE = File.read(SOURCE_PATH).gsub("\r\n", "\n")
   WORLD_SRC = extract_from_source(SOURCE, /^module Portkey\n  module World\n.*?^  end\nend\n/m,
                                   label: 'Portkey::World', source_path: SOURCE_PATH)
+  PASS_SRC = [extract_lic_module(SOURCE, 'Outcomes', source_path: SOURCE_PATH),
+              extract_lic_module(SOURCE, 'Pass', kind: 'class', source_path: SOURCE_PATH)].join("\n")
   MAIN_SRC = %w[find_pass buy_pass main].map { |name| extract_lic_method(SOURCE, name, source_path: SOURCE_PATH) }.join("\n")
 
   module Sandbox; end
@@ -79,6 +81,52 @@ module PortkeySpec
       it 'goes by the room of this run, not the room of the run before' do
         expect(in_region_from(1)).to be(true)
         expect(in_region_from(7)).to be_falsey
+      end
+    end
+
+    describe 'World.in_region with no map loaded' do
+      # Inside Lich a method call on nil returns nil (lib/common/class_exts/nilclass.rb).
+      around do |example|
+        NilClass.send(:define_method, :method_missing) { |*| nil }
+        example.run
+      ensure
+        NilClass.send(:remove_method, :method_missing)
+      end
+
+      it 'is out of region, so the script stops before it looks for a pass' do
+        stub_const('Map', double('Map', list: []))
+        stub_const('Room', double('Room', current: nil, :[] => nil))
+        world = Object.new.instance_eval("#{WORLD_SRC}\nPortkey", SOURCE_PATH)::World
+        expect(world.in_region).to be_falsey
+      end
+    end
+
+    describe 'Pass#use' do
+      let(:log) { [] }
+
+      def pass_for(reply)
+        log = self.log
+        stub_const('GameObj', double('GameObj', left_hand: double(id: '1'), right_hand: double(id: '2')))
+        scope = Module.new { module_eval(PASS_SRC, SOURCE_PATH) }
+        scope::Pass.class_eval do
+          define_method(:dothistimeout) do |command, _seconds, _pattern|
+            log << command
+            command.start_with?('raise') ? reply : 'As you let go'
+          end
+          %i[empty_hands empty_right_hand fill_hands].each { |name| define_method(name) { log << name.to_s } }
+          define_method(:fput) { |command| log << command }
+        end
+        scope::Pass.new(Struct.new(:id).new('100'))
+      end
+
+      it 'drops an expired pass, asks for a new one, and puts your things back' do
+        expect(pass_for('The pass is expired.').use).to eq(:buy)
+        expect(log).to eq(['empty_hands', 'get #100', 'raise #100', 'drop #100', 'empty_right_hand', 'fill_hands'])
+      end
+
+      it 'asks for nothing after a good pass' do
+        expect(pass_for('the whirlwind of color subsides').use).not_to eq(:buy)
+        expect(log.last(2)).to eq(%w[empty_right_hand fill_hands])
       end
     end
 
