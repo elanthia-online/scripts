@@ -26,8 +26,16 @@ module PilepullDatabaseSpec
     end
 
     def helper_returns(*connections)
+      stub_const('Lich::SQLiteBusyWait', Module.new)
       Lich.define_singleton_method(:open_sequel_sqlite) { |_file| nil }
       allow(Lich).to receive(:open_sequel_sqlite).with('shared.db').and_return(*connections)
+    end
+
+    # Lich 5.17.3 to 5.22: the helper exists, but it is plain Sequel with a
+    # busy timeout and has none of the 5.23.0 protection.
+    def unprotected_helper
+      Lich.define_singleton_method(:open_sequel_sqlite) { |_file| nil }
+      allow(Lich).to receive(:open_sequel_sqlite)
     end
 
     def run_twice
@@ -52,9 +60,15 @@ module PilepullDatabaseSpec
     end
 
     it 'keeps the first connection on a Lich without the helper' do
-      stub_const('Lich', Module.new)
       expect(Sequel).to receive(:sqlite).once.and_return(plain)
       expect(run_twice).to eq([plain, plain])
+    end
+
+    it 'does the same on a Lich whose helper has no protection yet (5.17.3 to 5.22)' do
+      unprotected_helper
+      expect(Sequel).to receive(:sqlite).once.and_return(plain)
+      expect(run_twice).to eq([plain, plain])
+      expect(Lich).not_to have_received(:open_sequel_sqlite)
     end
 
     it 'rebuilds the dataset when the connection is replaced' do

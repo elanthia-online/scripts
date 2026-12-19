@@ -25,8 +25,16 @@ module GemtrackerDatabaseSpec
     end
 
     def helper_returns(*connections)
+      stub_const('Lich::SQLiteBusyWait', Module.new)
       Lich.define_singleton_method(:open_sequel_sqlite) { |_file| nil }
       allow(Lich).to receive(:open_sequel_sqlite).with('shared.db').and_return(*connections)
+    end
+
+    # Lich 5.17.3 to 5.22: the helper exists, but it is plain Sequel with a
+    # busy timeout and has none of the 5.23.0 protection.
+    def unprotected_helper
+      Lich.define_singleton_method(:open_sequel_sqlite) { |_file| nil }
+      allow(Lich).to receive(:open_sequel_sqlite)
     end
 
     def run_twice
@@ -51,10 +59,17 @@ module GemtrackerDatabaseSpec
     end
 
     it 'opens a connection on each run on a Lich without the helper, as before' do
-      stub_const('Lich', Module.new)
       second = double('second plain connection')
       expect(Sequel).to receive(:sqlite).twice.and_return(plain, second)
       expect(run_twice).to eq([plain, second])
+    end
+
+    it 'does the same on a Lich whose helper has no protection yet (5.17.3 to 5.22)' do
+      unprotected_helper
+      second = double('second plain connection')
+      expect(Sequel).to receive(:sqlite).twice.and_return(plain, second)
+      expect(run_twice).to eq([plain, second])
+      expect(Lich).not_to have_received(:open_sequel_sqlite)
     end
 
     def silence_warnings
