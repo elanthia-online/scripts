@@ -1393,15 +1393,8 @@ module LogSpecHarness::Env
       expect(File.file?(File.join(scripts_dir, 'log.lic'))).to be(true)
     end
 
-    # repository.lic 3.00 leaves the core scripts to ;lich5-update; CORE_SCRIPTS
-    # is its fallback list of them when Lich can't say what it tracks.
-    it 'is not among the core scripts repository.lic leaves to Lich, while log.lic is' do
-      core = repository[/CORE_SCRIPTS = %w\[([^\]]*)\]/, 1]
-
-      expect(core.to_s.split).to include('log.lic')
-      expect(core.to_s.split).not_to include('logxml.lic')
-    end
-
+    # repository.lic 3.00 keeps no list of core scripts: it reads the one in
+    # lich-5's lib/update.rb, so logxml.lic can only come back there.
     it 'is not named anywhere in repository.lic outside its changelog' do
       expect(repository.sub(/\A=begin.*?^=end/m, '')).not_to include('logxml')
     end

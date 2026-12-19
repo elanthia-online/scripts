@@ -73,6 +73,14 @@ RSpec.describe 'repository.lic' do
     stub_const('GameObj', Class.new { def self.load_data = nil })
     allow(GameObj).to receive(:load_data)
     $clean_lich_char = ';'
+    # Shaped like lich-5's lib/update.rb, which repository.lic reads
+    stub_const('Lich::Util::Update::SCRIPT_REPOS', {
+      'dr-scripts' => { tracking_mode: :all, game_filter: /^DR/, subdirs: {} },
+      'scripts'    => { tracking_mode: :explicit, script_prefix: 'scripts', game_filter: nil, subdirs: {},
+                     default_tracked: %w[alias.lic autostart.lic go2.lic jinx.lic log.lic map.lic repository.lic vars.lic version.lic] },
+      'gs-scripts' => { tracking_mode: :explicit, script_prefix: 'scripts', game_filter: /^GS/, default_tracked: %w[ewaggle.lic],
+                        subdirs: { 'data' => { pattern: %r{^scripts/(gameobj-data|effect-list)\.xml$} } } }
+    })
 
     hide_const('EORepository') if Object.const_defined?(:EORepository)
     Object.class_eval(RepositorySpecSupport::MODULE_BODY, 'repository.lic', 1)
@@ -236,9 +244,13 @@ RSpec.describe 'repository.lic' do
     it 'leaves the scripts Lich keeps current alone' do
       serve_index(entry('go2', source: 'scripts', body: 'go', game: 'any'),
                   entry('dependency', source: 'dr-scripts', body: 'd', game: 'dr'))
+      json['https://extras.repo.elanthia.online/manifest.json'] = { 'available' => %w[effect-list.xml gameobj-data.xml].map do |f|
+        { 'file' => "/assets/#{f}", 'type' => 'data', 'md5' => 'stale' }
+      end }
       updatable('go2.lic', 'effect-list.xml', 'gameobj-data.xml', 'dependency.lic')
       run('download-updates')
       expect(downloads).to be_empty
+      expect(mod::Http).not_to have_received(:get_json).with(/extras/)
       expect(said.last).to eq('scripts are up to date')
     end
 
