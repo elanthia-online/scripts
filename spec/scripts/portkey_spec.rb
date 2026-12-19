@@ -1,52 +1,172 @@
 # frozen_string_literal: true
 
-require 'rspec'
+# Spec for portkey.lic: the region check, and what main does with an expired
+# day pass.
+#
+# The .lic file is not loaded (it needs a running Lich and a game). The real
+# World module and the real find_pass / buy_pass / main bodies are extracted
+# from it. The region check runs against lich-5's own map code (path_to,
+# find_nearest_by_tag) from the local or CI-pinned checkout, see
+# load_lich5_map in spec_helper.rb; those examples are skipped without one.
+#
+# Region graph (every step takes 1 second, both ways):
+#
+#   3 (chronomage) - 1 (Landing, town) - 1014 (boundary) - 2 (Vaalor, town) - 4 (chronomage)
+#   5 - 1                 a room in the western region
+#   7 - 6274 (boundary) - 1,  7 - 991 (boundary) - 2     outside both regions
 
-RSpec.describe 'portkey.lic' do
-  # Stand-in for a map room: +paths+ maps a destination id to the path there.
-  def fake_room(*fields)
-    @fake_room ||= Struct.new(:id, :location, :tags, :paths, :nearest) do
-      def path_to(room) = paths[room.id]
-      def find_nearest_by_tag(_tag) = nearest
+require_relative '../spec_helper'
+
+module PortkeySpec
+  SOURCE_PATH = find_lic_source('portkey.lic', from: __dir__)
+  SOURCE = File.read(SOURCE_PATH).gsub("\r\n", "\n")
+  WORLD_SRC = extract_from_source(SOURCE, /^module Portkey\n  module World\n.*?^  end\nend\n/m,
+                                  label: 'Portkey::World', source_path: SOURCE_PATH)
+  MAIN_SRC = %w[find_pass buy_pass main].map { |name| extract_lic_method(SOURCE, name, source_path: SOURCE_PATH) }.join("\n")
+
+  module Sandbox; end
+  MAP = load_lich5_map(Sandbox)
+
+  if MAP
+    add_room = lambda do |id, location, links, tags|
+      MAP.new(id, ["[Room #{id}]"], ["Room #{id}."], ['Obvious paths: none.'], [], location, nil, nil,
+              links.to_h { |to| [to.to_s, 'go'] }, links.to_h { |to| [to.to_s, 1.0] }, nil, nil, tags)
     end
-    @fake_room.new(*fields)
+    add_room.call(1, "the town of Wehnimer's Landing", [3, 5, 1014, 6274], ['town'])
+    add_room.call(2, "the city of Ta'Vaalor", [4, 1014, 991], ['town'])
+    add_room.call(3, "Wehnimer's Landing", [1], ['chronomage'])
+    add_room.call(4, 'Victory Road', [2], ['chronomage'])
+    add_room.call(5, 'the Upper Trollfang', [1], [])
+    add_room.call(7, 'somewhere else', [6274, 991], [])
+    add_room.call(1014, 'the cart', [1, 2], [])
+    add_room.call(6274, 'the boot', [1, 7], [])
+    add_room.call(991, 'the other cart', [2, 7], [])
+    # Older Lich keeps rooms in an Array indexed by id and calls nil.tags on
+    # the unused ids; fill them with unconnected rooms (see go2_spec.rb).
+    (0..6274).each { |id| add_room.call(id, nil, [], []) unless MAP[id] }
   end
 
-  let(:landing) { fake_room(228, "Wehnimer's Landing", ['town'], {}, 8634) }
-  let(:vaalor) { fake_room(3519, "Ta'Vaalor", ['town'], {}, 5883) }
-  let(:rooms) { { 8634 => fake_room(8634), 5883 => fake_room(5883) } }
+  RSpec.describe 'portkey.lic' do
+    describe 'World.in_region' do
+      before do
+        skip 'no lich-5 checkout with the map code' unless MAP
+        room = double('Room')
+        allow(room).to receive(:[]) { |id| MAP[id] }
+        allow(room).to receive(:current) { MAP[@here] }
+        stub_const('Map', MAP)
+        stub_const('Room', room)
+        stub_const('Portkey', Object.new.instance_eval("#{WORLD_SRC}\nPortkey", SOURCE_PATH))
+      end
 
-  before do
-    source = File.read(File.expand_path('../../scripts/portkey.lic', __dir__))
-    # The World module only: the rest needs a running Lich and a game.
-    body = source[/^module Portkey\n  module World\n.*?^  end\nend\n/m] or raise 'Portkey::World not found'
-    map = double('Map', list: [landing, vaalor])
-    room = double('Room')
-    allow(room).to receive(:[]) { |id| rooms.fetch(id) }
-    allow(room).to receive(:current) { @here }
-    stub_const('Map', map)
-    stub_const('Room', room)
-    stub_const('Portkey', Object.new.instance_eval("#{body}\nPortkey", 'portkey.lic', 1))
-  end
+      def in_region_from(id)
+        @here = id
+        Portkey::World.in_region
+      end
 
-  def standing_in(paths)
-    @here = fake_room(1, 'somewhere', [], paths)
-  end
+      it 'is in region in a town and in a room that reaches one without a boundary' do
+        expect([1, 2, 5].map { |id| in_region_from(id) }).to all(be(true))
+      end
 
-  it 'is in region when a chronomage is reachable without a boundary crossing' do
-    standing_in(8634 => [1, 2, 3], 5883 => [1, 1014, 4])
-    expect(Portkey::World.in_region).to be(true)
-  end
+      it "is in region in a chronomage's own room, where the path to it is nil" do
+        expect(MAP[3].path_to(MAP[3])).to be_nil
+        expect([3, 4].map { |id| in_region_from(id) }).to all(be(true))
+      end
 
-  it 'is out of region when every path crosses a boundary or does not exist' do
-    standing_in(8634 => [1, 10119, 3], 5883 => nil)
-    expect(Portkey::World.in_region).to be_falsey
-  end
+      it 'is out of region when every route to a chronomage crosses a boundary' do
+        expect(in_region_from(7)).to be_falsey
+      end
 
-  it 'checks from the room of this run, not the room of the run before' do
-    standing_in(8634 => [1, 2, 3], 5883 => nil)
-    expect(Portkey::World.in_region).to be(true)
-    standing_in(8634 => [9, 6274, 3], 5883 => [9, 991, 4])
-    expect(Portkey::World.in_region).to be_falsey
+      it 'goes by the room of this run, not the room of the run before' do
+        expect(in_region_from(1)).to be(true)
+        expect(in_region_from(7)).to be_falsey
+      end
+    end
+
+    describe 'main with an expired day pass' do
+      let(:item) { Struct.new(:id, :name) }
+      let(:log) { [] }
+      let(:old_pass) { item.new('100', 'Chronomage day pass') }
+      let(:new_pass) { item.new('200', 'Chronomage day pass') }
+      let(:sack) { double('sack', id: '9', contents: [item.new('50', 'a rock'), old_pass]) }
+
+      # A Portkey holding the real find_pass, buy_pass and main, with the game
+      # around them replaced. +outcomes+ is what using each pass returns, in
+      # order; +restock+ is what buying a pass puts in the sack.
+      def portkey(outcomes:, restock:)
+        log = self.log
+        sack = self.sack
+        asked = 0
+        stub_const('GameObj', double('GameObj', containers: { '9' => true }, npcs: [double('clerk', id: '7', name: 'a clerk')]))
+        stub_const('Script', double('Script', running?: false, current: double('script', vars: [])))
+        stub_const('Lich', Module.new)
+        stub_const('Lich::Util', double('Util', silver_count: 9_999))
+        Module.new do
+          const_set(:PASS_NAME, 'Chronomage day pass')
+          const_set(:World, Module.new { def self.in_region = true })
+          const_set(:ContainerCache, Module.new { const_set(:Query, Module.new { const_set(:MatchAttrs, ->(thing, attrs) { attrs.all? { |k, v| thing.send(k).eql?(v) } }) }) })
+          self::ContainerCache.define_singleton_method(:fetch) { [sack] }
+          # Only the script before this fix calls it; kept so this spec can be run against that version.
+          self::ContainerCache.define_singleton_method(:find_container_of) { |**attrs| sack if sack.contents.any? { |i| attrs.all? { |k, v| i.send(k).eql?(v) } } }
+          const_set(:Pass, Class.new do
+            define_method(:initialize) { |pass| @pass = pass }
+            define_method(:use) do
+              log << "use #{@pass.id}"
+              outcomes.shift
+            end
+          end)
+          place = Object.new.tap { |o| o.define_singleton_method(:go2) { log << 'walk' } }
+          define_singleton_method(:find_nearest_annex) { place }
+          define_singleton_method(:find_nearest_chronomage) { place }
+          define_singleton_method(:opposite) { 'icemule' }
+          define_singleton_method(:wait_while) { nil }
+          define_singleton_method(:hidden?) { false }
+          define_singleton_method(:empty_hands) { nil }
+          define_singleton_method(:respond) { |line| log << "say: #{line}" }
+          define_singleton_method(:exit) { throw :script_exit }
+          define_singleton_method(:fput) do |command, *|
+            log << command
+            next unless command.start_with?('ask #7')
+
+            # buy_pass asks the clerk twice; the pass arrives on the first ask.
+            asked += 1
+            sack.contents.push(*restock.shift) if asked.odd?
+          end
+          # The top-level run Lich defines: it walks through random exits.
+          define_singleton_method(:run) { log << 'random walk' }
+          module_eval(MAIN_SRC, SOURCE_PATH)
+        end
+      end
+
+      def run_main(**setup)
+        catch(:script_exit) { portkey(**setup).main }
+        log
+      end
+
+      it 'buys one new pass and uses it, though the sack still lists the old one' do
+        run_main(outcomes: [:buy, nil], restock: [[new_pass]])
+        expect(log.grep(/^use /)).to eq(['use 100', 'use 200'])
+        expect(log.grep(/^ask #7/).size).to eq(2)
+        expect(log).not_to include('random walk')
+      end
+
+      it 'stops with a message when the new pass is refused too' do
+        run_main(outcomes: [:buy, :buy], restock: [[new_pass]])
+        expect(log.grep(/^use /)).to eq(['use 100', 'use 200'])
+        expect(log.last).to match(/^say: The new day pass was refused as well/)
+        expect(log).not_to include('random walk')
+      end
+
+      it 'stops with a message when no new pass could be bought' do
+        run_main(outcomes: [:buy], restock: [[]])
+        expect(log.grep(/^use /)).to eq(['use 100'])
+        expect(log.last).to eq('say: Could not find or buy a Chronomage day pass.')
+      end
+
+      it 'uses a good pass once and buys nothing' do
+        run_main(outcomes: [nil], restock: [])
+        expect(log.grep(/^use /)).to eq(['use 100'])
+        expect(log.grep(/^ask /)).to be_empty
+      end
+    end
   end
 end
