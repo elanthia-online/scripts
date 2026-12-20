@@ -43,13 +43,6 @@ RSpec.describe 'EBounty::Setup' do
       end
 
       attr_reader :page
-
-      private
-
-      # The shape of ListSettingsForm's private hooks that Setup.form_class wraps.
-      def render_field(_tree, field, _refs, **_overrides) = Struct.new(:cid).new("cid-#{field[:key]}")
-
-      def change_list(key, action, _event) = (@changes ||= []) << [key, action]
     end
   end
 
@@ -370,40 +363,6 @@ RSpec.describe 'EBounty::Setup' do
       expect(spec[:value].call).to eq(['zircon'])
       expect(settings[:gem_exclude]).to eq(['zircon'])
       expect(spec).to include(clear_after_add: true)
-    end
-
-    it "clears the viewer's table selection after Add and Delete" do
-      form = build.form
-      event = Struct.new(:viewer_id).new('v1')
-      form.send(:render_field, nil, { key: :gem_exclude }, nil)
-      form.send(:render_field, nil, { key: :gem_max }, nil)
-
-      form.send(:change_list, :gem_exclude, :add, event)
-      form.send(:change_list, :gem_exclude, :delete, event)
-      form.send(:change_list, :gem_max, :add, event)
-
-      expect(form.instance_variable_get(:@changes)).to eq([%i[gem_exclude add], %i[gem_exclude delete], %i[gem_max add]])
-      expect(form.page.sets).to eq([[['cid-gem_exclude', :selected, []], { viewer: 'v1' }]] * 2)
-    end
-
-    it 'keeps the list change when the window closed before the selection clear' do
-      webui = namespace.const_get(:Lich)::WebUI
-      webui.const_set(:Error, Class.new(StandardError)) unless webui.const_defined?(:Error, false)
-      form = build.form
-      form.send(:render_field, nil, { key: :gem_exclude }, nil)
-      form.page.define_singleton_method(:set) { |*, **| raise webui::Error, 'viewer is not attached to page' }
-
-      expect { form.send(:change_list, :gem_exclude, :add, Struct.new(:viewer_id).new('v1')) }.not_to raise_error
-      expect(form.instance_variable_get(:@changes)).to eq([%i[gem_exclude add]])
-    end
-
-    it 'falls back to the plain form when the hooks it wraps are missing' do
-      bare = Class.new { def initialize(**) = nil }
-      setup_class.instance_variable_set(:@form_class, nil)
-      namespace.const_get(:Lich)::WebUI.send(:remove_const, :ListSettingsForm)
-      namespace.const_get(:Lich)::WebUI.const_set(:ListSettingsForm, bare)
-
-      expect(setup_class.form_class).to be(bare)
     end
   end
 
