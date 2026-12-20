@@ -96,6 +96,14 @@ module ::Lich
             File.binwrite(go2, before)
           end
 
+          # Lich 5.16 to 5.22 sync jinx without reading its floor, and 0.9.x updates
+          # jinx on any Lich, so 1.0.0 can run on a Lich older than ScriptFloor (5.25.1).
+          it "installs unchecked, as 0.9.x did, on a Lich without ScriptFloor" do
+            hide_const("Lich::Util::Update::ScriptFloor")
+            Service.run("script install go2")
+            expect(File.exist?(go2)).to be(true)
+          end
+
           it "does not ask about data files" do
             floor_answer("99.0.0")
             stub_const("Spell", Class.new { def self.load; end }) # spell-list.xml reloads spells after install
