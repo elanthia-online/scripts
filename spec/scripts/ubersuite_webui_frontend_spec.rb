@@ -1023,6 +1023,43 @@ RSpec.describe 'ubersuite_webui_frontend.lic' do
     end
   end
 
+  describe 'a link whose command holds an apostrophe' do
+    def link_commands(line)
+      shown = []
+      suite::StoryParser.new(game: :auto) { |segs, *| shown.concat(segs) }.feed("#{line}\r\n")
+      shown.filter_map { |seg| seg[2] if seg.is_a?(Array) }.uniq.map { |link| suite.story_link_command(link) }.reject(&:empty?)
+    end
+
+    it 'sends the whole command for every town an attendant offers' do
+      towns = ["Wehnimer's Landing", 'Solhaven', "River's Rest", "Ta'Illistim", "Ta'Vaalor", "Kraken's Fall"]
+      links = towns.map { |town| %(<d cmd="ask #8640871 about #{town}">#{town}</d>) }.join(', ')
+      line = %(<pushBold/>A <a exist="8640871" noun="attendant">silk-robed attendant</a><popBold/> says, "I sell tickets to #{links}.")
+
+      expect(link_commands(line)).to eq(towns.map { |town| "ask #8640871 about #{town}" })
+    end
+
+    it 'ends a value at the kind of quote it began with' do
+      {
+        %(cmd="a 'b' c" x="1")                     => "a 'b' c",
+        %(cmd='ask about Ta'Vaalor' noun='x')      => "ask about Ta'Vaalor",
+        %(cmd='say "hi"')                          => 'say "hi"',
+        %(cmd='go' noun='x')                       => 'go',
+        %(cmd='go'/)                               => 'go',
+        %(cmd="")                                  => '',
+        %(cmd='')                                  => '',
+        %(cmd="look &quot;x&quot; &amp; y&apos;s") => %(look "x" & y's),
+        %(noun="x")                                => nil
+      }.each do |attrs, want|
+        expect(suite::StoryParser.attr(attrs, 'cmd')).to eq(want), attrs
+      end
+    end
+
+    it 'still reads each attribute of a tag that mixes both quotes' do
+      attrs = %(exist='5' coord='1,2' noun="o'lantern")
+      expect(%w[exist coord noun].map { |key| suite::StoryParser.attr(attrs, key) }).to eq(['5', '1,2', "o'lantern"])
+    end
+  end
+
   describe 'a trigger fired by a line another player wrote' do
     let(:sent) { [] }
     let(:whisper) { /^(\w+) whispers, "(.*)"$/ }
