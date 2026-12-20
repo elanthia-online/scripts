@@ -162,6 +162,7 @@ module PortkeySpec
         log = self.log
         sack = self.sack
         asked = 0
+        free_hand = false
         stub_const('GameObj', double('GameObj', containers: { '9' => true }, npcs: [double('clerk', id: '7', name: 'a clerk')]))
         stub_const('Script', double('Script', running?: false, current: double('script', vars: [])))
         stub_const('Lich', Module.new)
@@ -186,16 +187,26 @@ module PortkeySpec
           define_singleton_method(:opposite) { 'icemule' }
           define_singleton_method(:wait_while) { nil }
           define_singleton_method(:hidden?) { false }
-          define_singleton_method(:empty_hands) { nil }
+          define_singleton_method(:empty_hands) do
+            log << 'empty_hands'
+            free_hand = true
+          end
+          define_singleton_method(:empty_right_hand) { log << 'empty_right_hand' }
+          define_singleton_method(:fill_hands) do
+            log << 'fill_hands'
+            free_hand = false
+          end
           define_singleton_method(:respond) { |line| log << "say: #{line}" }
           define_singleton_method(:exit) { throw :script_exit }
           define_singleton_method(:fput) do |command, *|
             log << command
             next unless command.start_with?('ask #7')
 
-            # buy_pass asks the clerk twice; the pass arrives on the first ask.
+            # buy_pass asks the clerk twice; the pass arrives on the first ask,
+            # and only into a free hand ("You need a free hand in order for me
+            # to give it to you.").
             asked += 1
-            sack.contents.push(*restock.shift) if asked.odd?
+            sack.contents.push(*restock.shift) if asked.odd? && free_hand
           end
           # The top-level run Lich defines: it walks through random exits.
           define_singleton_method(:run) { log << 'random walk' }
@@ -213,6 +224,12 @@ module PortkeySpec
         expect(log.grep(/^use /)).to eq(['use 100', 'use 200'])
         expect(log.grep(/^ask #7/).size).to eq(2)
         expect(log).not_to include('random walk')
+      end
+
+      it 'frees your hands before asking for a pass and fills them again after' do
+        run_main(outcomes: [:buy, nil], restock: [[new_pass]])
+        bought = log[log.index('use 100')..log.index('use 200')]
+        expect(bought.grep(/^(ask #7|empty|fill)/).map { |line| line[/^\w+/] }).to eq(%w[empty_hands ask ask empty_right_hand fill_hands])
       end
 
       it 'stops with a message when the new pass is refused too' do
