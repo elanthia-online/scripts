@@ -38,9 +38,18 @@ RSpec.describe 'EBounty::Setup' do
 
       def initialize(**options)
         @options = options
+        @lists = options[:lists] || {}
+        @page = Struct.new(:sets) { def set(*args, **kw) = sets << [args, kw] }.new([])
       end
 
-      def page = @page ||= Struct.new(:sets) { def set(*args, **kw) = sets << [args, kw] }.new([])
+      attr_reader :page
+
+      private
+
+      # The shape of ListSettingsForm's private hooks that Setup.form_class wraps.
+      def render_field(_tree, field, _refs, **_overrides) = Struct.new(:cid).new("cid-#{field[:key]}")
+
+      def change_list(key, action, _event) = (@changes ||= []) << [key, action]
     end
   end
 
@@ -68,7 +77,7 @@ RSpec.describe 'EBounty::Setup' do
       ns.const_set(:XMLData, Module.new { define_singleton_method(:game) { game_name } })
       ns.const_set(:Char, Module.new { define_singleton_method(:name) { 'Harness' } })
       ns.const_set(:EBounty, Module.new {
-        define_singleton_method(:get_script_version) { '1.13.0' }
+        define_singleton_method(:get_script_version) { '2.0.0' }
         define_singleton_method(:save_profile) { |settings| saves << settings }
         define_singleton_method(:msg) { |*| nil }
       })
