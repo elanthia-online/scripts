@@ -17,13 +17,15 @@
  required: Lich >= 5.28.0
 
   Changelog:
-  1.0.0 (2026-12-19)
+  1.0.0 (2026-12-20)
+    jinx no longer installs or updates a script that needs a newer Lich than yours (its "required: Lich" line); it says which Lich it needs
     search now finds scripts by their tags as well as their names, ignoring case
     add ;jinx repo default to choose a repo that commands use unless you pass --repo or --all
     ;jinx auto-update follows the default repo too; add --all to update each asset from the repo it came from
     GUI now opens in Lich's WebUI window instead of GTK (the GTK GUI is removed)
     the GUI needs Lich 5.28.0 or later; on older Lich ;jinx gui says to update, and every command still works
     the GUI no longer closes on notes that contain accented or curly characters
+    the GUI no longer closes when a repo lists a file name, or reports an error, with characters it can't show
     ;force jinx commands run while the GUI is open print in the game window instead of the GUI log
   0.9.0 (2026-12-16)
     click a script in ;jinx gui to see its notes right away (no more Info button)
@@ -87,6 +89,16 @@ module ::Lich
     module Jinx
       # our app specific error that we can catch for Jinx errors
       class Error < StandardError; end
+
+      # a script whose required: Lich floor the running Lich does not meet
+      class LichTooOld < Error
+        attr_reader :required
+
+        def initialize(name, required)
+          @required = required
+          super("#{name} needs Lich #{required} or later and this is Lich #{LICH_VERSION}, so it was not installed. Update Lich, then try again.")
+        end
+      end
 
       def self.urnon?()
         defined?(Urnon)
@@ -1033,13 +1045,14 @@ module ::Lich
           return Kernel::open(resource, &block)
         end
 
-        def self.download(repo, asset, local_location)
-          remote_location = repo[:url] + asset[:file]
-          self.open(remote_location) { |remote|
-            File.open(local_location, "wb") { |local|
-              local.write(remote.read)
-            }
-          }
+        def self.fetch(repo, asset)
+          self.open(repo[:url] + asset[:file]) { |remote| remote.read }
+        end
+
+        # +content+ is the asset's body when the caller already fetched it
+        def self.download(repo, asset, local_location, content = nil)
+          content ||= fetch(repo, asset)
+          File.open(local_location, "wb") { |local| local.write(content) }
           Log.out("file downloaded to %s" % local_location,
                   label: %i(install download))
         end
@@ -1195,6 +1208,10 @@ module ::Lich
               end
               successful << update[:name]
               progress_parts[-1] += "+"
+            rescue Jinx::LichTooOld => e
+              # --force cannot help here, so the hint names the fix
+              failed << { name: update[:name], error: "needs Lich #{e.required} or later", hint: "update Lich first" }
+              progress_parts[-1] += "-"
             rescue => e
               # Clean up the error message - remove escaped newlines and excessive detail
               clean_error = e.message.gsub("\\n", " ").gsub("\n", " ").strip
@@ -1216,7 +1233,7 @@ module ::Lich
           elsif failed.any? && successful.empty?
             _respond "- Failed to update all #{failed.size} assets"
             failed.each do |f|
-              _respond "- <b>#{f[:name]}</b>: #{f[:error]} - try `;jinx update #{f[:name]} --force`"
+              _respond "- <b>#{f[:name]}</b>: #{f[:error]} - #{f[:hint] || "try `;jinx update #{f[:name]} --force`"}"
             end
           elsif successful.any? || failed.any?
             parts = []
@@ -1230,7 +1247,7 @@ module ::Lich
 
             if failed.any?
               failed.each do |f|
-                _respond "- <b>#{f[:name]}</b>: #{f[:error]} - try `;jinx update #{f[:name]} --force`"
+                _respond "- <b>#{f[:name]}</b>: #{f[:error]} - #{f[:hint] || "try `;jinx update #{f[:name]} --force`"}"
               end
             end
           end
@@ -1369,9 +1386,16 @@ module ::Lich
               end
             end
           end
+          content = Installer.fetch(repo, asset)
+          # Like Lich's login sync (ScriptFloor), never install a script whose floor this Lich
+          # does not meet. Checked before writing, so the installed file stays as it was.
+          # --force overwrites local changes; it does not skip this.
+          if asset[:type] == "script" && !Jinx.urnon? && (required = ::Lich::Util::Update::ScriptFloor.unmet(content))
+            fail Jinx::LichTooOld.new(remote_name, required)
+          end
           Log.out("installing %s from repo:%s with md5(%s)" % [remote_name, repo[:name], asset[:md5]],
                   label: %i(install env lich))
-          Installer.download(repo, asset, local_asset)
+          Installer.download(repo, asset, local_asset, content)
           PostInstall.run(repo, asset, local_asset)
         end
       end
@@ -2327,7 +2351,7 @@ module ::Lich
         end
 
         def busy(message)
-          @busy = message
+          @busy = utf8(message)
           append_log("[jinx.gui] #{message}")
           publish!(force: true)
         end
@@ -2351,7 +2375,7 @@ module ::Lich
               end
             end
             manifest = @manifests[name]
-            status = "error: #{manifest[:err]}" if manifest[:err]
+            status = "error: #{utf8(manifest[:err])}" if manifest[:err]
             { name: name, url: repo[:url].to_s, status: status, default: Repo.default?(repo) }
           end
           @repo_rows = rows.sort_by { |row| row[:name] }
@@ -2385,7 +2409,8 @@ module ::Lich
                 next if file.empty?
 
                 row = {
-                  key: asset_key(repo_name, file), file: file, repo: repo_name,
+                  # file is the manifest name the install commands need; label is safe to show
+                  key: asset_key(repo_name, file), file: file, label: utf8(file), repo: repo_name,
                   tags: Lookup.tags_of(asset), asset: asset,
                   version: utf8(Details.field(asset, :version)), author: utf8(Details.field(asset, :author)),
                   installed: installed_status(kind, file),
@@ -2408,7 +2433,7 @@ module ::Lich
           return @assets[kind] if text.empty?
 
           pattern = Regexp.new(Regexp.escape(text), Regexp::IGNORECASE)
-          @assets[kind].select { |row| row[:file] =~ pattern || row[:tags].any? { |tag| tag =~ pattern } }
+          @assets[kind].select { |row| row[:label] =~ pattern || row[:tags].any? { |tag| tag =~ pattern } }
         end
 
         # Clear always gets a new input key, even with no filter applied, so text typed
@@ -2468,7 +2493,7 @@ module ::Lich
 
           manifest = @manifests[row[:repo]]
           unless Details.ready?(manifest, row[:asset])
-            @info[kind] = "Loading notes for #{row[:file]}..."
+            @info[kind] = "Loading notes for #{row[:label]}..."
             busy("Loading notes for #{row[:file]}...")
           end
           utf8(Details.text(manifest, row[:asset]))
@@ -2655,7 +2680,7 @@ module ::Lich
 
         def GUI.asset_rows(rows, kind)
           rows.map do |row|
-            cells = { "name" => row[:file], "repo" => row[:repo], "installed" => row[:installed],
+            cells = { "name" => row[:label], "repo" => row[:repo], "installed" => row[:installed],
                       "modified" => row[:modified], "updated" => row[:updated], "tags" => row[:tags].join(", ") }
             if kind == :script
               # data files never carry a version or author in any repo

@@ -10,6 +10,7 @@ module XMLData
 end
 
 load "scripts/jinx.lic"
+require_relative "lich_updater_stub"
 
 $fake_game_output = ""
 
@@ -176,7 +177,7 @@ module ::Lich
 
           describe "asset actions" do
             def gui_row(file, tags = [])
-              { key: "elanthia-online/#{file}", file: file, repo: "elanthia-online", tags: tags }
+              { key: "elanthia-online/#{file}", file: file, label: file, repo: "elanthia-online", tags: tags }
             end
 
             before(:each) do

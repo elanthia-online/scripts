@@ -10,6 +10,7 @@ module XMLData
 end
 
 load "scripts/jinx.lic"
+require_relative "lich_updater_stub"
 
 $fake_game_output = ""
 
