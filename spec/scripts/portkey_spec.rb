@@ -14,6 +14,9 @@
 #   3 (chronomage) - 1 (Landing, town) - 1014 (boundary) - 2 (Vaalor, town) - 4 (chronomage)
 #   5 - 1                 a room in the western region
 #   7 - 6274 (boundary) - 1,  7 - 991 (boundary) - 2     outside both regions
+#   9 (chronomage) - 8 (Ta'Illistim, town) - 10119 (ferry, boundary) - 2
+#   10 - 8                a room near Ta'Illistim
+#   12 (chronomage) - 11 (Icemule, town) - 1
 
 require_relative '../spec_helper'
 
@@ -34,18 +37,24 @@ module PortkeySpec
       MAP.new(id, ["[Room #{id}]"], ["Room #{id}."], ['Obvious paths: none.'], [], location, nil, nil,
               links.to_h { |to| [to.to_s, 'go'] }, links.to_h { |to| [to.to_s, 1.0] }, nil, nil, tags)
     end
-    add_room.call(1, "the town of Wehnimer's Landing", [3, 5, 1014, 6274], ['town'])
-    add_room.call(2, "the city of Ta'Vaalor", [4, 1014, 991], ['town'])
+    add_room.call(1, "the town of Wehnimer's Landing", [3, 5, 11, 1014, 6274], ['town'])
+    add_room.call(2, "the city of Ta'Vaalor", [4, 1014, 991, 10_119], ['town'])
     add_room.call(3, "Wehnimer's Landing", [1], ['chronomage'])
     add_room.call(4, 'Victory Road', [2], ['chronomage'])
     add_room.call(5, 'the Upper Trollfang', [1], [])
     add_room.call(7, 'somewhere else', [6274, 991], [])
+    add_room.call(8, "Ta'Illistim", [9, 10, 10_119], ['town'])
+    add_room.call(9, 'the Lost Home', [8], ['chronomage'])
+    add_room.call(10, "the Lower Dragonspine", [8], [])
+    add_room.call(11, 'Icemule Trace', [12, 1], ['town'])
+    add_room.call(12, 'Icemule Trace', [11], ['chronomage'])
+    add_room.call(10_119, 'the ferry', [2, 8], [])
     add_room.call(1014, 'the cart', [1, 2], [])
     add_room.call(6274, 'the boot', [1, 7], [])
     add_room.call(991, 'the other cart', [2, 7], [])
     # Older Lich keeps rooms in an Array indexed by id and calls nil.tags on
     # the unused ids; fill them with unconnected rooms (see go2_spec.rb).
-    (0..6274).each { |id| add_room.call(id, nil, [], []) unless MAP[id] }
+    (0..10_119).each { |id| add_room.call(id, nil, [], []) unless MAP[id] }
   end
 
   RSpec.describe 'portkey.lic' do
@@ -72,6 +81,15 @@ module PortkeySpec
       it "is in region in a chronomage's own room, where the path to it is nil" do
         expect(MAP[3].path_to(MAP[3])).to be_nil
         expect([3, 4].map { |id| in_region_from(id) }).to all(be(true))
+      end
+
+      it "is in region in and near Ta'Illistim, whose route to Ta'Vaalor crosses the ferry" do
+        expect(MAP[8].path_to(MAP[4])).to include(10_119)
+        expect([8, 9, 10].map { |id| in_region_from(id) }).to all(be(true))
+      end
+
+      it 'is in region in Icemule, at its own chronomage and in town' do
+        expect([11, 12].map { |id| in_region_from(id) }).to all(be(true))
       end
 
       it 'is out of region when every route to a chronomage crosses a boundary' do
