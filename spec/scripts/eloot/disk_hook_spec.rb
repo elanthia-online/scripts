@@ -24,7 +24,7 @@ RSpec.describe 'ELoot disk hook' do
 
   let(:installed) { {} } # hooks already registered with Lich, by name
 
-  let(:hook) do
+  let(:eloot) do
     listed = room
     state = data
     installed = self.installed
@@ -38,7 +38,12 @@ RSpec.describe 'ELoot disk hook' do
     end)
     eloot.define_singleton_method(:data) { state }
     eloot.module_eval(extract_lic_method(source, 'disk_usage', source_path: eloot_path))
-    eloot.disk_usage
+    eloot
+  end
+
+  # The hook registered now; each disk_usage call (one per eloot run) replaces it.
+  def hook
+    eloot.disk_usage unless installed.key?('eloot_diskintegration')
     installed.fetch('eloot_diskintegration').first
   end
 
@@ -49,6 +54,16 @@ RSpec.describe 'ELoot disk hook' do
   it 'returns at once when the message comes before the disk is listed, then picks the disk up' do
     expect(feed(new_disk_message)).to eq(new_disk_message)
     expect(feed(prompt)).to eq(prompt)
+    expect(data.disk).to be_nil
+
+    room << new_disk
+    feed("<component id='room objs'>  You also see the Testchar disk.</component>\r\n")
+    expect(data.disk).to equal(new_disk)
+  end
+
+  it 'picks the disk up when a run starts between the message and the listing' do
+    feed(new_disk_message)
+    eloot.disk_usage # a looting run starts before the room lists the disk
     expect(data.disk).to be_nil
 
     room << new_disk
@@ -82,6 +97,7 @@ RSpec.describe 'ELoot disk hook' do
     old_hook = proc { |server| server }
     installed['eloot_diskintegration'] = [old_hook, true]
 
+    eloot.disk_usage
     expect(hook).not_to equal(old_hook)
     expect(installed['eloot_diskintegration'].last).to be(true)
   end
