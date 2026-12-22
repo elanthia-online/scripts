@@ -1393,18 +1393,10 @@ module LogSpecHarness::Env
       expect(File.file?(File.join(scripts_dir, 'log.lic'))).to be(true)
     end
 
-    it 'is not among the default scripts repository.lic makes updatable, while log.lic is' do
-      defaults = repository.scan(/^\s*add_default_script\('([^']+)'/).flatten
-
-      expect(defaults).to include('log.lic')
-      expect(defaults).not_to include('logxml.lic')
-    end
-
-    it 'is not among the core scripts whose owner repository.lic sets to elanthia-online' do
-      core = repository[/%w\[(repository\.lic [^\]]*)\]/, 1]
-
-      expect(core.to_s.split).to include('log.lic')
-      expect(core.to_s.split).not_to include('logxml.lic')
+    # repository.lic 3.00 keeps no list of core scripts: it reads the one in
+    # lich-5's lib/update.rb, so logxml.lic can only come back there.
+    it 'is not named anywhere in repository.lic outside its changelog' do
+      expect(repository.sub(/\A=begin.*?^=end/m, '')).not_to include('logxml')
     end
   end
 end
