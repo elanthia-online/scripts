@@ -567,6 +567,7 @@ RSpec.describe 'ELoot disk-backed box routing' do
 
     downstream_hook = Module.new
     downstream_hook.define_singleton_method(:list) { ['eloot_diskintegration'] }
+    downstream_hook.define_singleton_method(:add) { |_name, _action, persist: false| persist }
 
     eloot = Module.new
     eloot.const_set(:ELoot, eloot)
