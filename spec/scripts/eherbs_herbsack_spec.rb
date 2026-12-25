@@ -130,6 +130,12 @@ RSpec.describe 'eherbs.lic herb container lookup' do
   end
 
   describe 'set herbsack' do
+    it 'accepts words that carry punctuation' do
+      wear([['pack', 'small, battered leather pack']])
+      utility.settings_herbsack(%w[x set herbsack small, battered])
+      expect(harness::UserVars.herbsack).to eq('small, battered')
+    end
+
     it 'refuses a name two containers match, and saves nothing' do
       wear([['cloak', 'grey cloak'], ['cloak', 'blue cloak']])
       utility.settings_herbsack(%w[cloak set herbsack cloak])
@@ -152,6 +158,18 @@ RSpec.describe 'eherbs.lic herb container lookup' do
   end
 
   describe 'when eherbs runs' do
+    it 'still finds a setting whose words carry punctuation' do
+      wear([['pack', 'small, battered leather pack']])
+      data[:herb_container] = 'small, battered'
+      expect(utility.find_herbsack.name).to eq('small, battered leather pack')
+    end
+
+    it 'still refuses the start of a word next to punctuation' do
+      wear([['backpack', 'small, battered leather backpack']])
+      data[:herb_container] = 'battered, back'
+      expect { utility.find_herbsack }.to raise_error(EherbsHerbsackSpec::Exited)
+    end
+
     it 'still finds a setting that is one word from the middle of the name' do
       wear([['pouch', 'small herb pouch']])
       data[:herb_container] = 'herb'
