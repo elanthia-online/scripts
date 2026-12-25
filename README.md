@@ -25,7 +25,7 @@ under the author `elanthia-online` using the `util/repo` tool
 
 `scripts/gameobj-data.xml`, the item and creature data Lich uses for GameObj types, is **generated**
 from the migrations in `type_data/migrations/`. Only a GitHub Action writes it: after a pull request
-merges, `.github/workflows/gameobj-data.yaml` rebuilds it and commits it here, so Lich can fetch it
+merges, `.github/workflows/publish.yaml` rebuilds it and commits it here, so Lich can fetch it
 from GitHub.
 
 - To change it, add a migration under `type_data/migrations/` and commit only the migration (and its

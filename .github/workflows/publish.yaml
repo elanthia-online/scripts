@@ -1,3 +1,13 @@
+# Runs on every merge to master: uploads changed scripts and type data to
+# Tillmen's repository, and commits the rebuilt scripts/gameobj-data.xml here.
+# Nothing else writes that file: contributors commit migrations, and CI fails a
+# pull request that changes the XML.
+#
+# The commit is pushed as eo-review-bot, which needs contents: write on this
+# repository and an "always" bypass on the "main" ruleset. A push made with
+# GITHUB_TOKEN would not start pages.yaml, so the new data would not reach the
+# jinx repo. The push starts this workflow once more, which finds nothing to
+# commit. If the push fails, fix the cause and re-run the job.
 name: Publish - Repository Updates
 on:
   push:
@@ -5,6 +15,10 @@ on:
 
 permissions:
   contents: read
+
+env:
+  # eo-review-bot's Client ID, which is public (see pages.yaml).
+  REVIEW_BOT_CLIENT_ID: "Iv23liM3GMlsfs53vJ6l"
 
 jobs:
   publish:
@@ -16,6 +30,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: '20'
+          # The stored read-only token would be sent instead of the bot's.
+          persist-credentials: false
       - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
           bundler-cache: true
@@ -25,7 +41,13 @@ jobs:
           packages: libxml2-utils
           version: 1.0
       - name: Run type data migrations to create gameobj-data.xml
-        run: bin/migrate
+        id: build
+        run: |
+          bin/migrate --publish
+          # Porcelain rather than `git diff`, so a deleted file counts too.
+          if [ -n "$(git status --porcelain -- scripts/gameobj-data.xml)" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Release updates to Tillmen's Lich repository
         env:
           AUTHOR: ${{ secrets.repo_author }}
@@ -33,3 +55,42 @@ jobs:
           TRAVIS_COMMIT: ${{ github.sha }}
           TRAVIS_COMMIT_RANGE: ${{ github.event.before }}..${{ github.sha }}
         run: bin/repo
+      # Still runs if the upload above failed. The token is minted only when
+      # there is something to push, and after the build, so the build can't read it.
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app-token
+        if: ${{ !cancelled() && steps.build.outputs.changed == 'true' }}
+        with:
+          client-id: ${{ env.REVIEW_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: elanthia-online
+          repositories: scripts
+          permission-contents: write
+      - name: Commit gameobj-data.xml to master
+        if: ${{ !cancelled() && steps.app-token.outputs.token != '' }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          git config user.name 'eo-review-bot[bot]'
+          git config user.email '370439141+eo-review-bot[bot]@users.noreply.github.com'
+          gh auth setup-git
+          git add scripts/gameobj-data.xml
+          git commit -m 'chore(gameobj-data): rebuild gameobj-data.xml from the migrations'
+          # If something else merged since this run started, rebuild on top of it.
+          for attempt in 1 2 3; do
+            if git push origin HEAD:master; then
+              exit 0
+            fi
+            echo "Push attempt $attempt failed; rebuilding on the current master."
+            git fetch origin master
+            git reset --hard FETCH_HEAD
+            bin/migrate --publish
+            git add scripts/gameobj-data.xml
+            if git diff --cached --quiet; then
+              echo "master already has this build."
+              exit 0
+            fi
+            git commit -m 'chore(gameobj-data): rebuild gameobj-data.xml from the migrations'
+          done
+          echo "::error::Could not push scripts/gameobj-data.xml to master. Check eo-review-bot's bypass on the main ruleset, then re-run this job."
+          exit 1

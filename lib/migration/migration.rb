@@ -40,7 +40,7 @@ module Migration
   # Written at the top of gameobj-data.xml. The published copy lives in this
   # repository (scripts/gameobj-data.xml) so Lich's updater and ;jinx can
   # fetch it from GitHub (and ;repository will, once it moves there;
-  # lich-5#1678). Only .github/workflows/gameobj-data.yaml writes that copy.
+  # lich-5#1678). Only .github/workflows/publish.yaml writes that copy.
   HEADER = <<~XML.freeze
     <!--
       GENERATED FILE: do not edit by hand.
