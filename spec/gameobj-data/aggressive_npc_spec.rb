@@ -995,6 +995,27 @@ SOS creatures don't have boons.
       end
     end
 
+    describe "Crystalhall and Northwatch creatures" do
+      {
+        "cowled twilight alchemist" => [],
+        "faceless dark-swathed myling" => %w[undead noncorporeal],
+        "beguiling sleek-scaled lamia" => [],
+        "unearthly emerald-eyed mawhound" => %w[undead],
+        "sinewy umbral behemoth" => [],
+        "rawboned veteran duskblade" => [],
+        "titanic stygian roc" => [],
+      }.each do |full_name, traits|
+        [full_name, full_name.split(" ", 2).last].each do |name|
+          it "classifies #{name}" do
+            types = GameObjFactory.npc_from_name(name).type.to_s.split(",")
+            expect(types).to include("aggressive npc")
+            expect(types & %w[undead noncorporeal]).to match_array(traits)
+            expect(types).not_to include("passive npc")
+          end
+        end
+      end
+    end
+
     describe "Ebon Gate's Arena of the Abyss creatures" do
       [
         %{ancient ghoul horror},
