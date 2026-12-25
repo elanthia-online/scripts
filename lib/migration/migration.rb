@@ -40,19 +40,18 @@ module Migration
   # Written at the top of gameobj-data.xml. The published copy lives in this
   # repository (scripts/gameobj-data.xml) so Lich's updater and ;jinx can
   # fetch it from GitHub (and ;repository will, once it moves there;
-  # lich-5#1678); it must stay exactly what the migrations produce.
+  # lich-5#1678). Only .github/workflows/gameobj-data.yaml writes that copy.
   HEADER = <<~XML.freeze
     <!--
       GENERATED FILE: do not edit by hand.
 
       This file is built by bin/migrate from the migrations in
       type_data/migrations/ (https://github.com/elanthia-online/scripts).
-      Pull requests that edit it directly are not accepted: CI rebuilds it
-      and fails if the committed copy differs.
+      Only a GitHub Action writes the published copy, after a pull request
+      merges. Pull requests that change scripts/gameobj-data.xml fail CI.
 
-      To change it, add a migration under type_data/migrations/, run
-      bin/migrate, and commit both the migration and the regenerated
-      scripts/gameobj-data.xml.
+      To change it, add a migration under type_data/migrations/ and commit
+      only the migration (and its specs).
 
       For local overrides that should not be published, use
       data/gameobj-custom/gameobj-data.xml in your Lich folder.
