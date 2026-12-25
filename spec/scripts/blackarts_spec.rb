@@ -178,14 +178,15 @@ RSpec.describe 'BlackArts No Alchemy setting' do
   end
 
   describe 'which runs it applies to' do
-    ['make flask of pure water', 'prepare tincture of acantha x5', 'check tincture of acantha', 'MAKE flask'].each do |typed|
+    ['make flask of pure water', 'prepare tincture of acantha x5', 'check tincture of acantha', 'MAKE flask',
+     'forage acantha leaf x5', 'clean', 'cleanup'].each do |typed|
       it "does not apply to ;blackarts #{typed}" do
         run_as(typed)
         expect(ns::Util.skip_alchemy?).to be(false)
       end
     end
 
-    ['', 'forage acantha leaf x5', 'buy', 'clean', 'suggest', 'remove alchemy'].each do |typed|
+    ['', 'buy', 'suggest', 'setup', 'load', 'remove alchemy'].each do |typed|
       it "applies to ;blackarts #{typed}".strip do
         run_as(typed)
         expect(ns::Util.skip_alchemy?).to be(true)
@@ -212,6 +213,14 @@ RSpec.describe 'BlackArts No Alchemy setting' do
       run_as('make flask of pure water')
       ns::Util.set_variables
       expect(loaded_sacks['cauldron']).to be(cauldron)
+    end
+
+    ['clean', 'forage acantha leaf x5'].each do |typed|
+      it "finds the containers but not the cauldron for ;blackarts #{typed}" do
+        run_as(typed)
+        ns::Util.set_variables(false)
+        expect(loaded_sacks.keys).to contain_exactly('default', 'reagent', 'herb')
+      end
     end
 
     it 'still skips both for a guild task run' do
