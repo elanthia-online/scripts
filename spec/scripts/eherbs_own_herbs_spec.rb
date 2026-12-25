@@ -15,7 +15,8 @@ module EherbsOwnHerbsSpec
   SOURCE = File.read(SOURCE_PATH)
 
   ACTIONS_SRC = %w[use_herbs find_herb track_missing].map { |name| extract_lic_method(SOURCE, name, source_path: SOURCE_PATH) }.join("\n")
-  INVENTORY_SRC = %w[herb_container_contents_load stow_herb drag_to_hand drag_to_container own_herbs find_own_herb stow_place].map { |name| extract_lic_method(SOURCE, name, source_path: SOURCE_PATH) }.join("\n")
+  INVENTORY_SRC = %w[herb_container_contents_load stow_herb drag_to_hand drag_to_container own_herbs find_own_herb own_kit? stow_place survival_contents].map { |name| extract_lic_method(SOURCE, name, source_path: SOURCE_PATH) }.join("\n")
+  KIT_SRC = extract_lic_method(SOURCE, 'determine_survival_kit', source_path: SOURCE_PATH)
   CLOSE_SRC = extract_from_source(SOURCE, /^  dothistimeout "close .*\n(?:  dothistimeout "close .*\n)*(?=  Actions\.deposit if)/, label: 'closing lines', source_path: SOURCE_PATH)
 
   HERBS = [
@@ -28,7 +29,7 @@ module EherbsOwnHerbsSpec
 
   module Harness
     class << self
-      attr_accessor :things, :worn, :room, :needs, :sent, :trips, :bought, :said, :closed_sacks
+      attr_accessor :things, :worn, :room, :needs, :sent, :trips, :bought, :said, :closed_sacks, :kits
     end
 
     # A herb or a container. `at` is where it is: a container's id, :right, :left, or :eaten.
@@ -53,6 +54,7 @@ module EherbsOwnHerbsSpec
       def self.right_hand = Harness.hand(:right)
       def self.left_hand = Harness.hand(:left)
       def self.new_inv(id, _noun, _name, _container) = Harness.things.find { |thing| thing.id == id }
+      def self.[](id) = (Harness.room + Harness.worn).find { |obj| obj.id == id }
     end
 
     EMPTY_HAND = GameObj.new(nil, nil, 'Empty')
@@ -71,8 +73,16 @@ module EherbsOwnHerbsSpec
       case command
       when /^look (in|on) #(\d+)$/
         sack = (room + worn).find { |obj| obj.id == Regexp.last_match(2) }
-        links = sack.contents.map { |herb| %(<a exist="#{herb.id}" noun="#{herb.noun}">#{herb.name}</a>) }
-        %(#{Regexp.last_match(1).capitalize} the <a exist="#{sack.id}" noun="#{sack.noun}">#{sack.name}</a> you see #{links.join(', ')}.)
+        link = %(<a exist="#{sack.id}" noun="#{sack.noun}">#{sack.name}</a>)
+        if kits.key?(sack.id)
+          doses = things.select { |thing| thing.at == "dose:#{sack.id}" }.map { |herb| %( <a exist="#{herb.id}" noun="#{herb.noun}">#{herb.name}</a> (5)) }
+          %(In the #{link}: The #{link} contains DOSEs of:#{doses.join(',')}.)
+        else
+          links = sack.contents.map { |herb| %(<a exist="#{herb.id}" noun="#{herb.noun}">#{herb.name}</a>) }
+          %(#{Regexp.last_match(1).capitalize} the #{link} you see #{links.join(', ')}.)
+        end
+      when /^analyze #(\d+)$/
+        kits.fetch(Regexp.last_match(1), 'You analyze it and learn nothing of note.')
       when /^_drag #(\d+) (right|left)$/
         things.find { |thing| thing.id == Regexp.last_match(1) }.at = Regexp.last_match(2).to_sym
         'You pick up the herb.'
@@ -112,8 +122,13 @@ module EherbsOwnHerbsSpec
       def self.data = (@data ||= {})
       def self.known_herbs = HERBS
 
+      class << self
+        attr_accessor :survival_kit, :min_stock_doses
+      end
+
       module Msg
         def self.monsterbold(msg) = msg
+        def self.debug_msg(_msg) = nil
       end
 
       module Utility
@@ -127,7 +142,6 @@ module EherbsOwnHerbsSpec
         def self.get_lines(command, _pattern) = [Harness.game(command)]
         def self.wait_rt = nil
         def self.check_silver = 5000
-        def self.determine_survival_kit(_sack) = nil
       end
     end
 
@@ -144,6 +158,10 @@ module EherbsOwnHerbsSpec
             Harness.put('herb', HERBS.find { |known| known[:type] == herb_type }[:name], :right)
           end
           #{ACTIONS_SRC}
+        end
+
+        module Utility
+          #{KIT_SRC}
         end
 
         module Inventory
@@ -188,6 +206,9 @@ RSpec.describe 'eherbs.lic healing from a container named on the command line' d
     harness.bought = []
     harness.said = []
     harness.closed_sacks = []
+    harness.kits = {}
+    harness::EHerbs.survival_kit = nil
+    harness::EHerbs.min_stock_doses = {}
     data.clear
     data.merge!(buy_missing: true, blood_only: false, herb_container: 'cloak', herb_sack: bin, preposition: 'in',
                 return_to_stow: true, start_room: Struct.new(:id).new(228), used_herbs: [], skippable: [],
@@ -298,6 +319,89 @@ RSpec.describe 'eherbs.lic healing from a container named on the command line' d
       heal
       expect(harness.sent).to include("_drag ##{lichen.id} right")
       expect(harness.sent).not_to include("_drag ##{spare.id} right")
+    end
+  end
+
+  context 'when the container named is worn too' do
+    let(:backpack) { harness::GameObj.new('600', 'backpack', 'leather backpack') }
+    let!(:lichen) { harness.put('lichen', 'some wolifrew lichen', backpack.id) }
+    let!(:leaf) { harness.put('leaf', 'some acantha leaf', cloak.id) }
+
+    before do
+      harness.worn = [cloak, backpack]
+      data[:herb_sack] = backpack
+      data[:return_to_stow] = false
+      harness.needs = ['blood']
+    end
+
+    { 'both' => %w[800 600], 'only the herbsack' => %w[800], 'only the named container' => %w[600], 'neither' => [] }.each do |which, closed|
+      it "closes #{which} when it had to open #{which}" do
+        harness.closed_sacks = closed.dup
+        heal
+        expect(harness.bought).to be_empty
+        expect(harness.sent.grep(/^close/)).to match_array(closed.map { |id| "close ##{id}" })
+      end
+    end
+  end
+
+  context 'when the herbsack is a survival kit and no kit check has run yet' do
+    let(:kit) { harness::GameObj.new('700', 'kit', 'survival kit') }
+    let(:backpack) { harness::GameObj.new('600', 'backpack', 'leather backpack') }
+    let!(:dose) { harness.put('leaf', 'some acantha leaf', "dose:#{kit.id}") }
+
+    before do
+      harness.kits[kit.id] = "You analyze the kit. It is a Survivalist's Kit, which is a specialized container. Capacity: 3/5 doses. It has the Liquid Extractor unlock."
+      data.merge!(herb_container: 'kit', survival_kit: nil, stock: '50', min_stock_doses: { 'blood' => 10 })
+      harness::EHerbs.min_stock_doses = { 'blood' => 10 }
+      harness.needs = ['blood']
+    end
+
+    context 'with a worn container that is not a kit named on the command line' do
+      before do
+        harness.worn = [kit, backpack]
+        data[:herb_sack] = backpack
+        data[:return_to_stow] = false
+      end
+
+      it 'uses the dose from the kit instead of buying' do
+        heal
+        expect(harness.needs).to be_empty
+        expect(harness.bought).to be_empty
+        expect(harness.sent).to include("_drag ##{dose.id} right")
+      end
+
+      it 'keeps what it learned about the named container' do
+        heal
+        expect(data[:survival_kit]).to be(false)
+        expect(data[:distiller]).to be(false)
+        expect(data[:herb_sack]).to equal(backpack)
+      end
+
+      it 'asks the kit what it is once, however many herbs are missing' do
+        harness.needs = ['blood', 'minor nerve wound', 'minor limb wound']
+        heal
+        expect(harness.sent.count("analyze ##{kit.id}")).to eq(1)
+        expect(harness.bought).to eq(['minor nerve wound', 'minor limb wound'])
+      end
+    end
+
+    context 'with the bin named on the command line' do
+      before { harness.worn = [kit] }
+
+      it 'uses the dose from the kit instead of buying' do
+        heal
+        expect(harness.needs).to be_empty
+        expect(harness.bought).to be_empty
+      end
+
+      it 'leaves the kit, distiller and stock settings as they were, so the bin is not treated as a kit afterwards' do
+        heal
+        expect(data[:survival_kit]).to be_nil
+        expect(data[:distiller]).to be_nil
+        expect(data[:min_stock_doses]).to eq('blood' => 10)
+        expect(harness::EHerbs.survival_kit).to be_nil
+        expect(data[:herb_sack]).to equal(bin)
+      end
     end
   end
 
