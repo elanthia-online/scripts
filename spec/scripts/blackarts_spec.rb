@@ -263,6 +263,18 @@ RSpec.describe 'BlackArts No Alchemy setting' do
       expect(ns::BlackArts.data.cauldron).to be_nil
     end
 
+    [true, false].each do |no_alchemy|
+      it "picks nothing up for ;blackarts clean when no cauldron was looked for (No Alchemy #{no_alchemy ? 'on' : 'off'}, reagent buying on)" do
+        settings[:no_alchemy] = no_alchemy
+        settings[:buy_reagents] = true
+        loaded_sacks.delete('cauldron')
+        run_as('clean')
+        expect { ns::Guild.get_cauldron }.not_to raise_error
+        expect(ns.stored).to be_empty
+        expect(ns.sent).to be_empty
+      end
+    end
+
     it 'still leaves the cauldron alone on a guild task run' do
       satchel.contents.delete(cauldron)
       run_as('')
