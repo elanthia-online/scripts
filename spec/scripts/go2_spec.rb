@@ -385,7 +385,7 @@ RSpec.describe 'go2 setup on a Lich that cannot open the window' do
     expect(go2.setup_unavailable_reason).to include('needs Lich 5.28.0 or later').and include('Please update Lich')
   end
 
-  it 'tells a Lich whose API has no WebUI (5.25 and older) to update, even if Lich::WebUI was loaded' do
+  it 'tells a Lich whose API has no WebUI (older than 5.28.0) to update, even if Lich::WebUI was loaded' do
     stub_const('Lich::API', Module.new)
     stub_const('Lich::WebUI', Module.new { def self.presentation_enabled? = false })
     expect(go2.setup_unavailable_reason).to include('Please update Lich')
