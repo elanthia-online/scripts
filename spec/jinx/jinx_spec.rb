@@ -305,6 +305,16 @@ module ::Lich
             expect(search_output).to include("found 1 match")
             expect(search_output).to include("archive>")
           end
+
+          # One message per match used to flood the frontend on broad patterns.
+          it "script search sends all matches as a single block" do
+            allow(Log).to receive(:mono).and_call_original
+            Service.run("script search .")
+            expect(Log).to have_received(:mono).once
+            search_output = game_output
+            expect(search_output).to include("go2.lic")
+            expect(search_output).to match(/found \d+ matches/)
+          end
         end
 
         describe "data" do

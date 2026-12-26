@@ -13,9 +13,16 @@
 
    author: elanthia-online
      tags: utility, util, repository, repo, update, upgrade, meta, ruby, development
-  version: 0.8.1
+  version: 0.9.0
 
   Changelog:
+  0.9.0 (2026-12-16)
+    click a script in ;jinx gui to see its notes right away (no more Info button)
+    ;jinx gui shows each script's author and version, and opens on the Scripts tab
+    ;jinx info, list and search show the author and version
+    ;jinx info shows text in angle brackets in a script's notes instead of dropping it
+  0.8.2 (2026-12-13)
+    fix ;jinx list, ;jinx search and ;jinx script search disconnecting you when listing large repositories
   0.8.1 (2026-02-07)
     fix constant redefinition on subsequent launches
   0.8.0 (2026-01-08)
@@ -355,13 +362,11 @@ module ::Lich
             Folder.atomic(FILE) { |repos| yield(repos) }
           end
 
+          # the asset's header text, or why it couldn't be fetched
           def header(repo, script)
-            uri = URI(repo[:url] + script[:header])
-            begin
-              Net::HTTP.get(uri)
-            rescue => err
-              return err.message
-            end
+            Details.header(repo, script)
+          rescue Jinx::Error => err
+            err.message
           end
 
           def manifest(repo)
@@ -444,37 +449,43 @@ module ::Lich
             assets_in(repo).select { |f| f[:type] == "engine" }
           end
 
-          def print_info(script, i)
-            Log.mono("%s&gt; %s %s" % [
+          def format_info(script, i)
+            "%s&gt; %s %s%s" % [
               (i + 1).to_s.rjust(4),
               File.basename(script[:file]).ljust(20),
-              "(modified: %s ago)" % Util.ago(script[:last_commit])
-            ])
+              "(modified: %s ago)" % Util.ago(script[:last_commit]),
+              Details.listing(script)
+            ]
           end
 
-          def print_numbered_list(entries)
+          def numbered_list(entries)
             entries
               .sort { |a, b| b[:last_commit] - a[:last_commit] }
-              .each_with_index(&method(:print_info))
+              .each_with_index.map { |entry, i| format_info(entry, i) }
           end
 
+          # Builds the whole listing first and sends it as one block. A repo can
+          # hold over a thousand scripts, and one message per line floods the
+          # frontend faster than it can keep up.
           def dump(repo, scripts: false, data: false, engines: false)
-            Log.mono "<b>%s:</b>" % repo[:name]
-            Log.mono "url=".rjust(10) + repo[:url]
-            Log.mono "error=".rjust(10) + repo[:err] if repo[:err]
-            Log.mono "updated=".rjust(10) + "%s ago" % Util.ago(repo[:last_updated]) if repo[:last_updated]
+            lines = []
+            lines << "<b>%s:</b>" % repo[:name]
+            lines << "url=".rjust(10) + repo[:url]
+            lines << "error=".rjust(10) + repo[:err] if repo[:err]
+            lines << "updated=".rjust(10) + "%s ago" % Util.ago(repo[:last_updated]) if repo[:last_updated]
             if engines && self.engines(repo).any?
-              Log.mono "engines:".rjust(10)
-              print_numbered_list engines(repo)
+              lines << "engines:".rjust(10)
+              lines.concat numbered_list(engines(repo))
             end
             if scripts && self.scripts(repo).any?
-              Log.mono "scripts:".rjust(10)
-              print_numbered_list scripts(repo)
+              lines << "scripts:".rjust(10)
+              lines.concat numbered_list(scripts(repo))
             end
             if data && self.data(repo).any?
-              Log.mono "data:".rjust(7)
-              print_numbered_list data(repo)
+              lines << "data:".rjust(7)
+              lines.concat numbered_list(data(repo))
             end
+            Log.mono lines.join("\n")
           end
         end
       end
@@ -520,6 +531,202 @@ module ::Lich
 
             # Multiple types found
             :ambiguous
+          end
+        end
+      end
+    end
+  end
+end
+
+module ::Lich
+  module Common
+    module Jinx
+      # What ;jinx info and the GUI's notes panel show for one asset: the
+      # manifest's optional author/version/tags, plus the asset's header (its
+      # =begin notes) fetched from the repo. Every repo, old or new, may leave
+      # any of those out, so each one is shown only when present.
+      module Details
+        TIMEOUT = 8.0 unless defined?(TIMEOUT) # seconds for one whole header, redirects included
+        MAX_REDIRECTS = 3 unless defined?(MAX_REDIRECTS)
+        CACHE_LIMIT = 500 unless defined?(CACHE_LIMIT)
+        LOCK = Mutex.new unless defined?(LOCK)
+        @cache = {} unless defined?(@cache)
+
+        class << self
+          # a manifest string field, or nil when it is missing, not a string or blank
+          def field(asset, key)
+            value = asset[key]
+            return nil unless value.is_a?(String)
+
+            value = value.strip
+            value.empty? ? nil : value
+          end
+
+          def tags(asset)
+            Array(asset[:tags]).map { |tag| tag.to_s.strip }.reject(&:empty?)
+          end
+
+          # cuts long values (some authors list emails and credits) for one-line use
+          def short(text, max = 30)
+            text = text.to_s
+            text.length > max ? text[0, max - 3].rstrip + "..." : text
+          end
+
+          def version_label(version)
+            version =~ /\A\d/ ? "v#{version}" : version
+          end
+
+          # for text sent to the game window, which is an XML stream
+          def escape(text)
+            text.to_s.gsub("&", "&amp;").gsub("<", "&lt;").gsub(">", "&gt;")
+          end
+
+          def utf8(text)
+            text.to_s.dup.force_encoding(Encoding::UTF_8).scrub("?").gsub("\r\n", "\n")
+          end
+
+          # version and author for one line of ;jinx list/search, already escaped
+          def listing(asset)
+            version = field(asset, :version)
+            author = field(asset, :author)
+            parts = []
+            parts << version_label(short(version, 20)) if version
+            parts << "by #{short(author)}" if author
+            parts.empty? ? "" : "  " + escape(parts.join("  "))
+          end
+
+          def summary(asset)
+            lines = []
+            version = field(asset, :version)
+            author = field(asset, :author)
+            tags = tags(asset)
+            lines << "version: #{version}" if version
+            lines << "author: #{author}" if author
+            lines << "tags: #{tags.join(', ')}" if tags.any?
+            lines
+          end
+
+          def heading(name, repo, asset)
+            "%s (repo: %s, type: %s, modified: %s ago)" % [
+              name, repo[:name], asset[:type] || "script", Util.ago(asset[:last_commit])
+            ]
+          end
+
+          # plain text (not escaped); title defaults to the asset's own name
+          def text(repo, asset, title: nil)
+            title ||= heading(File.basename(CGI.unescape(asset[:file].to_s)), repo, asset)
+            [utf8(title), *summary(asset).map { |line| utf8(line) }, "", notes(repo, asset)].join("\n")
+          end
+
+          def notes(repo, asset)
+            return "no notes" unless field(asset, :header)
+
+            text = header(repo, asset).sub(/\A\s*\n/, "").rstrip
+            text.empty? ? "no notes" : text
+          rescue Jinx::Error => e
+            "couldn't load the notes (#{e.message})"
+          end
+
+          # true when text(repo, asset) won't need the network
+          def ready?(repo, asset)
+            return true unless field(asset, :header)
+
+            LOCK.synchronize { @cache.key?(cache_key(repo, asset)) }
+          end
+
+          # md5 is part of the key, so a script that changed upstream is fetched again
+          def cache_key(repo, asset)
+            [repo[:name].to_s, asset[:file].to_s, asset[:md5].to_s]
+          end
+
+          # the asset's header text; raises Jinx::Error when it can't be fetched
+          def header(repo, asset)
+            key = cache_key(repo, asset)
+            cached = LOCK.synchronize { @cache[key] }
+            return cached if cached
+
+            text = utf8(fetch(URI(repo[:url].to_s + asset[:header].to_s)))
+            LOCK.synchronize do
+              @cache.delete(key)
+              @cache[key] = text
+              @cache.shift while @cache.size > CACHE_LIMIT
+            end
+            text
+          rescue URI::Error
+            raise Jinx::Error, "bad address"
+          end
+
+          def clear_cache!
+            LOCK.synchronize { @cache.clear }
+          end
+
+          private
+
+          # The whole fetch runs in its own thread so it can be stopped at the
+          # deadline: Net::HTTP reads the status line, headers and chunk sizes
+          # with no hook, so a host trickling those would reset each per-read
+          # wait forever. Killing the thread runs Net::HTTP.start's ensure, so
+          # the socket still closes; the thread joins the caller's thread group,
+          # so ;kill jinx reaches it too.
+          def fetch(uri)
+            worker = Thread.new { fetch_within(uri) }
+            worker.report_on_exception = false
+            return worker.value if worker.join(TIMEOUT)
+
+            worker.kill
+            raise Jinx::Error, "timed out"
+          end
+
+          def fetch_within(uri)
+            deadline = now + TIMEOUT
+            (MAX_REDIRECTS + 1).times do
+              raise Jinx::Error, "timed out" if deadline - now <= 0
+              raise Jinx::Error, "bad address" unless uri.is_a?(URI::HTTP) && uri.host
+
+              response, body = get(uri, deadline)
+              case response
+              when Net::HTTPSuccess
+                return body
+              when Net::HTTPRedirection
+                uri = URI.join(uri.to_s, response["location"].to_s)
+              else
+                raise Jinx::Error, "#{response.code} #{response.message}".strip
+              end
+            end
+            raise Jinx::Error, "too many redirects"
+          end
+
+          def now
+            Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          end
+
+          # Net::HTTP's read_timeout covers one socket read, so each read may wait
+          # only for what is left of the deadline, and body reading stops once it
+          # has passed; fetch's thread bounds the reads with no hook (status line,
+          # headers, chunk sizes). Returns the response and its body.
+          def get(uri, deadline)
+            left = -> { (deadline - now).tap { |seconds| raise Jinx::Error, "timed out" if seconds <= 0 } }
+            body = String.new
+            response = Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme.eql?("https"), open_timeout: left.call) do |http|
+              # Net::HTTP retries a GET once after a read timeout, which would wait
+              # on a silent host twice
+              http.max_retries = 0
+              http.read_timeout = left.call
+              http.write_timeout = left.call
+              http.request(Net::HTTP::Get.new(uri)) do |res|
+                res.read_body do |chunk|
+                  body << chunk
+                  http.read_timeout = left.call
+                end
+              end
+            end
+            [response, body]
+          rescue Net::OpenTimeout, Net::ReadTimeout, Net::WriteTimeout
+            raise Jinx::Error, "timed out"
+          rescue Jinx::Error
+            raise
+          rescue StandardError => e
+            raise Jinx::Error, e.message
           end
         end
       end
@@ -1549,14 +1756,16 @@ module ::Lich
                 .eql?(Installer.normalize_filename(script_name))
           }
 
-          Log.mono("<b>%s (repo: %s, modified: %s)</b>" %
-            [script_name, repo[:name],
-             Util.ago(script_metadata[:last_commit]) + " ago"])
-          if script_metadata[:header]
-            Log.mono Repo.header(repo, script_metadata)
-          else
-            Log.mono "no documentation"
-          end
+          show_details("%s (repo: %s, modified: %s ago)" %
+            [script_name, repo[:name], Util.ago(script_metadata[:last_commit])],
+                       repo, script_metadata)
+        end
+
+        # prints an asset's notes as one block: the title in bold, then version,
+        # author, tags and its header, all escaped for the game window
+        def self.show_details(title, repo, asset)
+          heading, body = Details.text(repo, asset, title: title).split("\n", 2)
+          Log.mono "<b>%s</b>\n%s" % [Details.escape(heading), Details.escape(body)]
         end
 
         def self.script_install(script, repo_name = nil, force: false)
@@ -1581,14 +1790,16 @@ module ::Lich
                     .flatten(1)
                     .select { |script| File.basename(script[:file]) =~ pattern }
 
-          Log.mono "<b>found %s #{matches.size == 1 ? "match" : "matches"}</b>" % matches.size
+          lines = ["<b>found %s #{matches.size == 1 ? "match" : "matches"}</b>" % matches.size]
           matches.each { |script|
-            Log.mono "%s> %s (last updated: %s ago)" % [
+            lines << "%s> %s (last updated: %s ago)%s" % [
               script[:repo].to_s.rjust(15),
               File.basename(script[:file]).rjust(20),
-              Util.ago(script[:last_commit])
+              Util.ago(script[:last_commit]),
+              Details.listing(script)
             ]
           }
+          Log.mono lines.join("\n")
         end
 
         def self.data_list(repo_name = nil)
@@ -1607,14 +1818,9 @@ module ::Lich
                 .eql?(Installer.normalize_filename(datafile_name))
           }
 
-          Log.mono("<b>%s (repo: %s, modified: %s)</b>" %
-            [datafile_name, repo[:name],
-             Util.ago(datafile_metadata[:last_commit]) + " ago"])
-          if datafile_metadata[:header]
-            Log.mono Repo.header(repo, datafile_metadata)
-          else
-            Log.mono "no documentation"
-          end
+          show_details("%s (repo: %s, modified: %s ago)" %
+            [datafile_name, repo[:name], Util.ago(datafile_metadata[:last_commit])],
+                       repo, datafile_metadata)
         end
 
         def self.data_install(datafile, repo_name = nil, force: false)
@@ -1682,17 +1888,7 @@ module ::Lich
           match = matches.first
           asset = match[:asset]
           repo = match[:repo]
-          type_str = asset[:type] || "script"
-
-          Log.mono("<b>%s (repo: %s, type: %s, modified: %s)</b>" %
-            [asset_name, repo[:name], type_str,
-             Util.ago(asset[:last_commit]) + " ago"])
-
-          if asset[:header]
-            Log.mono Repo.header(repo, asset)
-          else
-            Log.mono "no documentation"
-          end
+          show_details(Details.heading(asset_name, repo, asset), repo, asset)
         end
 
         def self.smart_install(asset_name, repo_name = nil, force: false, type: nil)
@@ -1722,7 +1918,8 @@ module ::Lich
                   repo: repo[:name],
                   file: File.basename(asset[:file]),
                   type: type_str,
-                  last_commit: asset[:last_commit]
+                  last_commit: asset[:last_commit],
+                  listing: Details.listing(asset)
                 }
               end
             end
@@ -1736,18 +1933,20 @@ module ::Lich
           # Group by type
           by_type = all_matches.group_by { |m| m[:type] }
 
-          Log.mono "<b>Found #{all_matches.size} #{all_matches.size == 1 ? "match" : "matches"}:</b>"
+          lines = ["<b>Found #{all_matches.size} #{all_matches.size == 1 ? "match" : "matches"}:</b>"]
 
           by_type.each do |type, matches|
-            Log.mono "\n<b>#{type.capitalize}s:</b>"
+            lines << "\n<b>#{type.capitalize}s:</b>"
             matches.sort_by { |m| m[:file] }.each do |match|
-              Log.mono "%s> %s (updated: %s ago)" % [
+              lines << "%s> %s (updated: %s ago)%s" % [
                 match[:repo].to_s.rjust(15),
                 match[:file].ljust(25),
-                Util.ago(match[:last_commit])
+                Util.ago(match[:last_commit]),
+                match[:listing]
               ]
             end
           end
+          Log.mono lines.join("\n")
         end
 
         def self.auto_update(force: false, dry_run: false)
@@ -1778,6 +1977,10 @@ module ::Lich
         @alive = false
         @model_mutex = Mutex.new
         @refresh_threads = {}
+        @asset_index = { script: {}, data: {} }
+        @details_token = { script: 0, data: 0 }
+        @details_queue = Queue.new
+        @details_thread = nil
 
         # =====================
         # Thread/UI helper
@@ -1845,6 +2048,7 @@ module ::Lich
         def start!
           @alive = true
           install_log_bridge!
+          start_details_worker
 
           # Setup cleanup handler
           if defined?(before_dying)
@@ -1854,7 +2058,7 @@ module ::Lich
           ui do
             @win = Gtk::Window.new(Gtk::Window::TOPLEVEL)
             @win.title = 'Jinx - Package Manager'
-            @win.set_default_size(1100, 700)
+            @win.set_default_size(1340, 700)
             @win.signal_connect('destroy') {
               @alive = false
             }
@@ -1876,6 +2080,8 @@ module ::Lich
 
             @win.add(notebook)
             @win.show_all
+            # open on Scripts; loading progress still goes to the Log tab
+            notebook.page = 2
 
             # Show loading message immediately
             append_log("[jinx.gui] Starting up...")
@@ -2073,7 +2279,9 @@ module ::Lich
         # Scripts/Data Tabs (name, repo, installed, modified, updated)
         # =====================
         def build_assets_tab(kind)
-          model = Gtk::ListStore.new(String, String, String, String, String)
+          # 0 name, 1 repo, 2 installed, 3 modified, 4 updated, 5 version, 6 author,
+          # 7 age in seconds (hidden; the Updated column sorts by it, not by its text)
+          model = Gtk::ListStore.new(String, String, String, String, String, String, String, Integer)
           view  = Gtk::TreeView.new(model)
 
           view.selection.mode = :browse
@@ -2093,13 +2301,20 @@ module ::Lich
             false
           end
           view.signal_connect('row-activated') { |w, path, _| w.selection.select_path(path) }
+          # show the notes for whichever row is selected, by click or by keyboard
+          view.selection.signal_connect('changed') { show_selected_details(kind, view) }
           view.enable_grid_lines = :both
 
           add_text_column(view, 'Name',         0, sortable: true)
           add_text_column(view, 'Repo',         1, sortable: true)
+          if kind == :script
+            # data files never carry a version or author in any repo
+            add_text_column(view, 'Version', 5, sortable: true, width: 90)
+            add_text_column(view, 'Author',  6, sortable: true, width: 150)
+          end
+          add_text_column(view, 'Updated (ago)', 4, sortable: true, sort_by: 7)
           add_text_column(view, 'Installed',    2, sortable: true)
           add_text_column(view, 'Modified',     3, sortable: true)
-          add_text_column(view, 'Updated (ago)', 4, sortable: true)
 
           # --- Controls (button-driven search; no auto-run) ---
           search = Gtk::SearchEntry.new
@@ -2107,28 +2322,17 @@ module ::Lich
 
           search_btn  = Gtk::Button.new(label: 'Search')
           clear_btn   = Gtk::Button.new(label: 'Clear')
-          info_btn    = Gtk::Button.new(label: 'Info')
           install_btn = Gtk::Button.new(label: 'Install')
           update_btn  = Gtk::Button.new(label: 'Update')
 
           force_toggle = Gtk::CheckButton.new
           force_toggle.label = 'Force overwrite'
 
-          # Define search action as a proc to avoid duplication
+          # Define search action as a proc to avoid duplication; progress goes to
+          # the Log tab, so the panel beside the table only ever shows notes
           perform_search = proc do
             search_text = search.text.to_s.strip
-
-            # Update info panel
-            ui do
-              t = (kind == :script) ? @script_info_text : @data_info_text
-              if t && !t.destroyed?
-                if search_text.empty?
-                  t.buffer.text = "Showing all #{kind}s..."
-                else
-                  t.buffer.text = "Searching for '#{search_text}'..."
-                end
-              end
-            end
+            append_log(search_text.empty? ? "[jinx.gui] Showing all #{kind}s..." : "[jinx.gui] Searching #{kind}s for '#{search_text}'...")
 
             # Empty search = show all
             filter = search_text.empty? ? nil : search_text
@@ -2143,95 +2347,11 @@ module ::Lich
           # Clear button
           clear_btn.signal_connect('clicked') do
             search.text = ''
-            ui do
-              t = (kind == :script) ? @script_info_text : @data_info_text
-              t.buffer.text = "Showing all #{kind}s..." if t && !t.destroyed?
-            end
+            append_log("[jinx.gui] Showing all #{kind}s...")
             refresh_assets(kind, filter: nil, use_cache: true)
           end
 
-          # Info button - thread-safe capture without global Log.mono override
           local_view = view
-          info_btn.signal_connect('clicked') do
-            iter = selected_iter(local_view)
-            unless iter
-              append_log("[jinx.gui] No item selected ..."); next
-            end
-
-            keep_name = iter[0].to_s
-            keep_repo = iter[1].to_s
-            name      = keep_name
-            repo      = keep_repo
-
-            ui do
-              t = (kind == :script) ? @script_info_text : @data_info_text
-              t.buffer.text = "Fetching info for #{name}..." if t && !t.destroyed?
-            end
-
-            Thread.new do
-              captured = []
-
-              # Create a temporary capturing logger
-              capture_logger = Object.new
-              capture_logger.define_singleton_method(:mono) do |text|
-                clean = text.to_s.gsub(/<[^>]+>/, '')
-                captured << clean
-                nil
-              end
-
-              # Store original logger
-              original_log = ::Lich::Common::Jinx::Log rescue nil
-
-              begin
-                # Temporarily replace the Log module with our capturing version
-                # This is thread-local and won't affect other threads
-                if original_log
-                  ::Lich::Common::Jinx.send(:remove_const, :Log)
-                  ::Lich::Common::Jinx.const_set(:Log, capture_logger)
-                end
-
-                if kind == :script
-                  ::Lich::Common::Jinx::CLI.script_info(name, repo)
-                else
-                  ::Lich::Common::Jinx::CLI.data_info(name, repo)
-                end
-              rescue => e
-                captured << "Error: #{e.message}"
-              ensure
-                # Restore original Log module
-                if original_log
-                  ::Lich::Common::Jinx.send(:remove_const, :Log)
-                  ::Lich::Common::Jinx.const_set(:Log, original_log)
-                end
-              end
-
-              ui do
-                # Update side panel
-                t = (kind == :script) ? @script_info_text : @data_info_text
-                if t && !t.destroyed?
-                  t.buffer.text = (captured.any? ? captured.join("\n") : "No info available")
-                end
-
-                # Restore selection to the same (name, repo) row if still present
-                model = (kind == :script) ? @scripts_model : @data_model
-                view  = (kind == :script) ? @scripts_view  : @data_view
-                if model && view && !view.destroyed?
-                  @model_mutex.synchronize do
-                    it = model.iter_first
-                    while it
-                      if it[0].to_s == keep_name && it[1].to_s == keep_repo
-                        path = it.path
-                        view.selection.select_path(path)
-                        view.set_cursor(path, view.columns.first, false)
-                        break
-                      end
-                      break unless it.next!
-                    end
-                  end
-                end
-              end
-            end
-          end
 
           # Install button
           install_btn.signal_connect('clicked') do
@@ -2293,7 +2413,7 @@ module ::Lich
           info_text = Gtk::TextView.new
           info_text.editable = false
           info_text.wrap_mode = :word
-          info_text.buffer.text = "Select an item and click Info to see details"
+          info_text.buffer.text = "Click a #{kind} to see its notes"
           info_scroller = Gtk::ScrolledWindow.new; info_scroller.add(info_text)
           info_frame.add(info_scroller)
 
@@ -2307,13 +2427,12 @@ module ::Lich
 
           paned.pack1(scroller, true, false)
           paned.pack2(info_frame, false, true)
-          paned.position = 700
+          paned.position = 960 # room for the Version and Author columns
 
           ctrls = Gtk::Box.new(:horizontal, 6)
           ctrls.pack_start(search,       expand: true,  fill: true,  padding: 0)
           ctrls.pack_start(search_btn,   expand: false, fill: false, padding: 0)
           ctrls.pack_start(clear_btn,    expand: false, fill: false, padding: 0)
-          ctrls.pack_start(info_btn,     expand: false, fill: false, padding: 0)
           ctrls.pack_start(install_btn,  expand: false, fill: false, padding: 0)
           ctrls.pack_start(update_btn,   expand: false, fill: false, padding: 0)
           ctrls.pack_start(force_toggle, expand: false, fill: false, padding: 0)
@@ -2371,6 +2490,9 @@ module ::Lich
 
               repos = begin ::Lich::Common::Jinx::Repo.to_a rescue [] end
               successful_repos = 0
+              # [repo name, file name] => [manifest, asset], for the notes panel
+              index = {}
+              now = Time.now.to_i
 
               repos.each do |repo|
                 break unless @alive # Check if still alive
@@ -2415,11 +2537,19 @@ module ::Lich
                   modified  = modified_status(kind, fname, asset)
                   updated   = safe_ago(asset[:last_commit])
 
-                  row = [fname, m[:name].to_s, installed, modified, updated]
+                  version   = ::Lich::Common::Jinx::Details.field(asset, :version).to_s
+                  author    = ::Lich::Common::Jinx::Details.field(asset, :author).to_s
+
+                  age       = [now - asset[:last_commit].to_i, 0].max
+
+                  row = [fname, m[:name].to_s, installed, modified, updated, version, author, age]
                   rows << row
+                  index[[m[:name].to_s, fname]] = [m, asset]
                 end
               end
 
+              # swapped in whole: the GTK thread and the notes worker read it
+              @asset_index = @asset_index.merge(kind => index)
               append_log("[jinx.gui] Successfully loaded #{kind}s from #{successful_repos}/#{repos.size} repositories")
 
               # Cache the full list
@@ -2442,7 +2572,7 @@ module ::Lich
                   model.clear
                   # Sort by Name, then Repo (keeps identical names adjacent but separate by repo)
                   rows.sort_by! { |r| [r[0].to_s, r[1].to_s] }
-                  rows.each { |r| it = model.append; (0..4).each { |i| it[i] = r[i] } }
+                  rows.each { |r| it = model.append; (0..7).each { |i| it[i] = r[i] } }
 
                   # Restore previous selection if possible
                   if prev_name && prev_repo && view && !view.destroyed?
@@ -2455,18 +2585,6 @@ module ::Lich
                         break
                       end
                       break unless it.next!
-                    end
-                  end
-                end
-
-                # Update info panel if search completed
-                if filter
-                  t = (kind == :script) ? @script_info_text : @data_info_text
-                  if t && !t.destroyed?
-                    if rows.empty?
-                      t.buffer.text = "No #{kind}s found matching '#{filter}'"
-                    else
-                      t.buffer.text = "Found #{rows.size} #{kind}(s) matching '#{filter}'\n\nSelect an item and click Info to see details"
                     end
                   end
                 end
@@ -2613,13 +2731,86 @@ module ::Lich
         end
 
         # =====================
+        # Notes panel
+        # =====================
+        def info_view(kind)
+          kind == :script ? @script_info_text : @data_info_text
+        end
+
+        def set_info(kind, text)
+          t = info_view(kind)
+          t.buffer.text = text if t && !t.destroyed?
+        end
+
+        # Runs on the GTK thread for every selection change, including the ones
+        # refresh_assets makes while it holds @model_mutex. So it never takes
+        # @model_mutex, never logs through Log/echo (Script.current is nil on
+        # this thread) and never touches the network: notes that aren't cached
+        # yet go to the notes worker.
+        def show_selected_details(kind, view)
+          @details_token[kind] += 1
+          res = view.selection.selected
+          iter = res.is_a?(Array) ? res[1] : res
+          entry = iter && @asset_index[kind][[iter[1].to_s, iter[0].to_s]]
+          # nothing selected, or a placeholder row such as "Loading..."
+          return set_info(kind, "Click a #{kind} to see its notes") unless entry
+
+          repo, asset = entry
+          if ::Lich::Common::Jinx::Details.ready?(repo, asset)
+            set_info(kind, ::Lich::Common::Jinx::Details.text(repo, asset))
+          else
+            set_info(kind, "Loading notes for #{iter[0]}...")
+            @details_queue << [kind, entry, @details_token[kind]]
+          end
+        rescue => e
+          set_info(kind, "couldn't show the notes (#{e.message})")
+        end
+
+        # One thread fetches notes. Rows selected while it was busy collapse to
+        # the newest one per tab, so arrowing down the list fetches only where
+        # you stop, and a result is shown only if that row is still selected.
+        def start_details_worker
+          @details_thread.kill if @details_thread&.alive?
+          @details_queue = Queue.new
+          @details_thread = Thread.new do
+            while @alive
+              jobs = {}
+              job = @details_queue.pop
+              loop do
+                jobs[job[0]] = job
+                break if @details_queue.empty?
+
+                job = @details_queue.pop
+              end
+              jobs.each_value do |kind, (repo, asset), token|
+                next unless @alive && token == @details_token[kind]
+
+                text = begin
+                  ::Lich::Common::Jinx::Details.text(repo, asset)
+                rescue => e
+                  "couldn't show the notes (#{e.message})"
+                end
+                ui { set_info(kind, text) if token == @details_token[kind] }
+              end
+            end
+          end
+        end
+
+        # =====================
         # Shared widget helpers
         # =====================
-        def add_text_column(view, title, idx, sortable: false)
+        def add_text_column(view, title, idx, sortable: false, width: nil, sort_by: nil)
           renderer = Gtk::CellRendererText.new
+          # a fixed-width column ends long values (authors with emails and
+          # credits) in "..." instead of widening the table
+          renderer.ellipsize = :end if width
           col = Gtk::TreeViewColumn.new(title, renderer, text: idx)
           col.resizable = true
-          col.sort_column_id = idx if sortable
+          if width
+            col.sizing = :fixed
+            col.fixed_width = width
+          end
+          col.sort_column_id = sort_by || idx if sortable
           view.append_column(col)
         end
 
@@ -2663,10 +2854,11 @@ module ::Lich
         def cleanup!
           @alive = false
 
-          # Cancel all refresh threads
+          # Cancel all refresh threads and the notes worker
           @refresh_threads.each_value do |thread|
             thread.kill if thread&.alive?
           end rescue nil
+          @details_thread.kill if @details_thread&.alive?
 
           # Destroy window
           ui {

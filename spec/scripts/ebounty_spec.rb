@@ -11,6 +11,10 @@
 # Also covers forage_not_found_regex: every "herb isn't here" forage reply must
 # match it, or the forage never sees a result, waits out the roundtime and
 # forages again in the same room forever.
+#
+# Also covers check_removal for escorts: "Get new bounty before quitting" only
+# vets a new task through check_removal, so an escort to a city the player did
+# not select must be turned in there, not only once Task.escort runs.
 
 require_relative '../spec_helper'
 
@@ -20,6 +24,9 @@ module EBountySpec
   METHOD_SRC = extract_lic_method(SOURCE, 'open_container', source_path: SOURCE_PATH)
   HERB_METHOD_SRC = extract_lic_method(SOURCE, 'find_herb_stow_list', source_path: SOURCE_PATH)
   NOT_FOUND_METHOD_SRC = extract_lic_method(SOURCE, 'forage_not_found_regex', source_path: SOURCE_PATH)
+  TASK_METHOD_SRCS = %w[check_removal escort_trip escort_allowed?].map do |name|
+    extract_lic_method(SOURCE, name, source_path: SOURCE_PATH)
+  end
 end
 
 Object.send(:remove_const, :EBounty) if defined?(EBounty)
@@ -34,7 +41,22 @@ module EBounty
     def self.stow_list = @stow_list ||= {}
   end
 
-  Data = Struct.new(:close_containers)
+  # Nested so the real top-level Bounty/Effects are never touched.
+  module Bounty
+    Escort = Struct.new(:start, :destination)
+
+    class << self
+      attr_accessor :type, :task
+    end
+  end
+
+  module Effects
+    module Cooldowns
+      def self.active?(_name) = false
+    end
+  end
+
+  Data = Struct.new(:close_containers, :settings, :reject_bounties, :crosswalk)
   Container = Struct.new(:id, :name, :noun, :contents)
   Item = Struct.new(:name)
 
@@ -53,6 +75,22 @@ module EBounty
   module_eval(EBountySpec::METHOD_SRC)
   module_eval(EBountySpec::HERB_METHOD_SRC)
   module_eval(EBountySpec::NOT_FOUND_METHOD_SRC)
+
+  module Task
+    class << self
+      attr_accessor :removed
+
+      def echo(*) = nil
+
+      # Turning a bounty in leaves no task, as in game.
+      def bounty_remove
+        self.removed = true
+        EBounty::Bounty.type = :none
+      end
+    end
+
+    EBountySpec::TASK_METHOD_SRCS.each { |src| module_eval(src) }
+  end
 end
 
 RSpec.describe 'EBounty.open_container' do
@@ -167,5 +205,54 @@ RSpec.describe 'EBounty.forage_not_found_regex' do
 
   it 'does not match a successful forage' do
     expect('You forage briefly and manage to find a strand of seaweed!').not_to match(EBounty.forage_not_found_regex)
+  end
+end
+
+RSpec.describe 'EBounty::Task.check_removal for escorts' do
+  icemule = 'the area just north of the South Gate, past the barbican'
+  let(:all_types) { %w[boss_culling culling heirloom_loot skinning heirloom_search foraging rescue escort kill_bandits gem_collecting] }
+
+  before do
+    EBounty::Task.removed = false
+    EBounty.data.close_containers = []
+  end
+
+  def vet(start, destination, escort_types:, bounty_types: %w[culling escort])
+    EBounty.data.settings = {
+      bounty_types: bounty_types, escort_types: escort_types, once_and_done: false,
+      creature_exclude: [], herb_exclude: [], gem_exclude: [], location_exclude: []
+    }
+    EBounty.data.reject_bounties = all_types - bounty_types
+    EBounty.data.crosswalk = { escort: 'escort' }
+    EBounty::Bounty.type = :escort
+    EBounty::Bounty.task = EBounty::Bounty::Escort.new(start, destination)
+    EBounty::Task.check_removal
+    EBounty::Task.removed
+  end
+
+  it 'turns in an escort to a city that is not a selected route (player report)' do
+    expect(vet(icemule, "Ta'Vaalor", escort_types: %w[icemule_to_landing icemule_to_solhaven icemule_to_zul])).to be(true)
+  end
+
+  it 'keeps an escort on a selected route' do
+    expect(vet(icemule, 'Zul Logoth', escort_types: %w[icemule_to_zul])).to be(false)
+  end
+
+  it 'turns in an escort whose pickup ebounty does not recognize' do
+    expect(vet('somewhere new', "Ta'Vaalor", escort_types: %w[icemule_to_vaalor])).to be(true)
+  end
+
+  it 'turns in any escort when escorts are not a selected bounty type' do
+    expect(vet(icemule, 'Zul Logoth', escort_types: %w[icemule_to_zul], bounty_types: %w[culling])).to be(true)
+  end
+end
+
+RSpec.describe 'EBounty::Task.escort_trip' do
+  it 'names the route the way escort_types does' do
+    expect(EBounty::Task.escort_trip('the area just inside the Amaranth Gate', "Ta'Illistim")).to eq('vaalor_to_illy')
+  end
+
+  it 'is nil when the destination is unknown' do
+    expect(EBounty::Task.escort_trip('the area just inside the Amaranth Gate', 'Kharam-Dzu')).to be_nil
   end
 end

@@ -21,4 +21,14 @@ Successfully checking scripts into this repository requires three steps:
 When you PR is merged it will trigger a build that publishes the newly collaborative script
 under the author `elanthia-online` using the `util/repo` tool
 
+# gameobj-data.xml
 
+`scripts/gameobj-data.xml`, the item and creature data Lich uses for GameObj types, is **generated**.
+It is built by `bin/migrate` from the migrations in `type_data/migrations/`, and is committed so Lich
+can fetch it from GitHub.
+
+- Don't edit it by hand. Pull requests that do fail CI, which rebuilds the file and compares.
+- To change it, add a migration under `type_data/migrations/`, run `bin/migrate` (it needs
+  `xmllint`), and commit both the migration and the regenerated `scripts/gameobj-data.xml`. If you
+  can't run `bin/migrate`, CI's `test` job attaches the regenerated file as an artifact (kept for 7 days).
+- For local, unpublished overrides, use `data/gameobj-custom/gameobj-data.xml` in your Lich folder.
