@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'fileutils'
+require 'tmpdir'
 require_relative '../spec_helper'
 
 # The setup window is a Lich::WebUI::ListSettingsForm. These load the real
@@ -86,6 +88,31 @@ RSpec.describe 'BlackArts::Setup (WebUI)' do
     draft[:guild_pause] = '  45 '
     draft[:shadow_drop_item] = ' gem '
     expect(save(setup, draft).values_at(:guild_pause, :shadow_drop_item)).to eq(%w[45 gem])
+  end
+
+  describe 'bigshot profiles' do
+    # The profile names the window offers when it reads the real folder.
+    def offered(*entries)
+      Dir.mktmpdir do |data|
+        folder = File.join(data, 'GSIV', 'Tester', 'bigshot_profiles')
+        FileUtils.mkdir_p(folder)
+        entries.each { |entry| FileUtils.touch(File.join(folder, entry)) }
+        namespace.const_set(:DATA_DIR, data)
+        namespace.const_set(:XMLData, Module.new { define_singleton_method(:game) { 'GSIV' } })
+        namespace.const_set(:Char, Module.new { define_singleton_method(:name) { 'Tester' } })
+        setup = namespace.const_get(:Setup).new({}, owner: :script, guilds: guilds, availability: availability)
+        setup.form.options[:fields].find { |f| f[:key] == :profile_a }[:options].map { |o| o[:value] }
+      end
+    end
+
+    it 'skips .ini files, not profiles whose name contains "ini"' do
+      expect(offered('hunt.yaml', 'mining.yaml', 'twinings.yaml', 'default.ini')).to contain_exactly('', 'hunt', 'mining', 'twinings')
+    end
+
+    # The window refuses to open on a select with two equal values.
+    it 'offers a name once when two entries share it' do
+      expect(offered('hunt.yaml', 'hunt')).to contain_exactly('', 'hunt')
+    end
   end
 
   describe 'disabled controls' do
