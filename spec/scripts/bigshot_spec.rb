@@ -4406,14 +4406,28 @@ RSpec.describe 'bigshot setup finding its editor' do
     host.ensure_editor
   end
 
-  it 'names an old copy in scripts/custom instead of installing one Lich would not run' do
-    copy = File.join(script_dir, 'custom', 'fork', 'bsprofiles.lic')
+  def custom_copy(*folders)
+    copy = File.join(script_dir, 'custom', *folders, 'bsprofiles.lic')
     FileUtils.mkdir_p(File.dirname(copy))
     File.write(copy, '')
+    copy
+  end
 
-    expect(run_ensure_editor(synced: false)).to be(false)
-    expect(requests).to be_empty
-    expect(messages.join).to include(copy, '2.0.0', 'needs bsprofiles 2.1.0 or newer')
+  [[], ['fork']].each do |folders|
+    it "names an old copy in #{['scripts/custom', *folders].join('/')} instead of installing one Lich would not run" do
+      copy = custom_copy(*folders)
+
+      expect(run_ensure_editor(synced: false)).to be(false)
+      expect(requests).to be_empty
+      expect(messages.join).to include(copy, '2.0.0', 'needs bsprofiles 2.1.0 or newer')
+    end
+  end
+
+  it 'still installs when the only custom copy is deeper than Lich looks' do
+    custom_copy('archive', 'old')
+
+    expect(run_ensure_editor(synced: true)).to be(true)
+    expect(requests).to eq(['--track=gs-scripts:bsprofiles.lic', '--sync=gs-scripts'])
   end
 
   it 'tracks and syncs bsprofiles when there is no custom copy' do
