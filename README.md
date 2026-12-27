@@ -23,12 +23,16 @@ under the author `elanthia-online` using the `util/repo` tool
 
 # gameobj-data.xml
 
-`scripts/gameobj-data.xml`, the item and creature data Lich uses for GameObj types, is **generated**.
-It is built by `bin/migrate` from the migrations in `type_data/migrations/`, and is committed so Lich
-can fetch it from GitHub.
+`scripts/gameobj-data.xml`, the item and creature data Lich uses for GameObj types, is **generated**
+from the migrations in `type_data/migrations/`. Only a GitHub Action writes it: after a pull request
+merges, `.github/workflows/publish.yaml` rebuilds it and commits it here, so Lich can fetch it
+from GitHub.
 
-- Don't edit it by hand. Pull requests that do fail CI, which rebuilds the file and compares.
-- To change it, add a migration under `type_data/migrations/`, run `bin/migrate` (it needs
-  `xmllint`), and commit both the migration and the regenerated `scripts/gameobj-data.xml`. If you
-  can't run `bin/migrate`, CI's `test` job attaches the regenerated file as an artifact (kept for 7 days).
+- To change it, add a migration under `type_data/migrations/` and commit only the migration (and its
+  specs). You can do this in GitHub's web editor; nothing has to be run locally.
+- Don't include `scripts/gameobj-data.xml` in a pull request. CI fails if it changed.
+- CI builds the data from your migration and runs the specs against that build. The `test` job attaches
+  the built file as an artifact (kept for 7 days) if you want to try it in game.
+- To build it locally, run `bin/migrate` (it needs `xmllint`). It writes `dist/gameobj-data.xml`, which
+  git ignores.
 - For local, unpublished overrides, use `data/gameobj-custom/gameobj-data.xml` in your Lich folder.

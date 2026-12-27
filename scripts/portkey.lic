@@ -10,10 +10,22 @@
       author: elanthia-online
         tags: chronomage, day pass, travel, go2
     required: Lich >= 5.7.0
-     version: 1.1.0
+     version: 1.1.1
 
   Changelog:
   Major_change.feature_addition.bugfix
+  v1.1.1  (2026-12-19)
+    - fix: ;portkey stopped with an error every time before doing anything
+    - fix: ;portkey no longer refuses in Ta'Illistim with "You need to be in the eastern or
+      western spine regions". It now checks that you can walk to any of the four
+      chronomages it uses (Landing, Icemule, Ta'Vaalor, Ta'Illistim), not two of them
+    - fix: the region check goes by the room you are in now, not the room of an earlier run,
+      and no longer refuses when you stand in the chronomage's room
+    - fix: with an expired pass, ;portkey buys one new pass and uses it; it used to wander
+      off through random exits
+    - fix: buying a pass with something in both hands failed, because the clerk needs a free
+      hand. Your hands are emptied before asking now, and what you were holding is put back
+      in your hands once the pass is put away
   v1.1.0  (2025-03-05)
     - added support for Ta'Illistim <-> Ta'Vaalor
     - added silver check to only go to bank if not enough funds
@@ -94,10 +106,6 @@ module Portkey
       Hash[Towns.map { |town| [town.location, Room[town.find_nearest_by_tag(tag)]] }]
     end
 
-    def self.tag_for_town(town, tag)
-      self.by_town(tag).find { |k, _v| k.downcase.include?(town.downcase) }.last
-    end
-
     def self.in_region # Determine if the bounty town is within the characters region
       boundaries = [
         10119, # vaalor ferry
@@ -108,13 +116,23 @@ module Portkey
         31074, 31064, 29876, # Hinterwilds transport
       ]
 
-      @west_place ||= self.tag_for_town("Landing", "chronomage").id
-      @west_path ||= Room.current.path_to(Room[west_place])
+      # The four chronomages a day pass works between. The Vaalor ferry is a
+      # boundary, so Ta'Illistim needs its own: its route to Ta'Vaalor crosses it.
+      # The rooms never move, so they are looked up once. The paths start at
+      # the room you are in, so they are worked out on every run.
+      @places ||= begin
+        chronomages = self.by_town("chronomage")
+        ["Landing", "Icemule", "Vaalor", "Illistim"].map do |town|
+          chronomages.find { |k, _v| k.downcase.include?(town.downcase) }.last.id
+        end
+      end
+      paths = @places.map { |place| Room.current.path_to(Room[place]) }
 
-      @east_place ||= self.tag_for_town("Vaalor", "chronomage").id
-      @east_path ||= Room.current.path_to(Room[east_place])
+      # path_to gives nil for the room you are standing in.
+      # With no map loaded there is no current room and every id is nil.
+      return true if Room.current && @places.include?(Room.current.id)
 
-      return true if (@east_path && boundaries.none? { |fence| @east_path.include?(fence) }) || (@west_path && boundaries.none? { |fence| @west_path.include?(fence) })
+      return true if paths.any? { |path| path && boundaries.none? { |fence| path.include?(fence) } }
     end
   end
 end
@@ -159,6 +177,7 @@ module Portkey
     end
 
     def use
+      outcome = nil
       fetch do
         result = run("raise ##{@pass.id}",
                      Regexp.union(Outcomes::TELEPORT, Outcomes::EXPIRED))
@@ -167,11 +186,13 @@ module Portkey
           # silence is golden
         when Outcomes::EXPIRED
           run("drop ##{@pass.id}", Outcomes::TOSSED)
-          return :buy
+          # Not a return: fetch still has to put back what you were holding.
+          outcome = :buy
         else
           raise StandardError.new "unhandled outcome"
         end
       end
+      outcome
     end
   end
   ##
@@ -186,13 +207,17 @@ module Portkey
   ##
   ##
   ##
-  def self.find_pass()
-    container = ContainerCache.find_container_of(name: PASS_NAME)
-    return false if container.nil?
-    return [container,
-            container.contents.to_a.find do |item|
-              ContainerCache::Query::MatchAttrs.(item, name: PASS_NAME)
-            end]
+  # +spent+ is the id of an expired pass that was just dropped. It is skipped,
+  # in case the container it came from still lists it.
+  def self.find_pass(spent = nil)
+    ContainerCache.fetch.each do |container|
+      fput "look in ##{container.id}" if GameObj.containers[container.id].nil?
+      pass = container.contents.to_a.find do |item|
+        item.id != spent && ContainerCache::Query::MatchAttrs.(item, name: PASS_NAME)
+      end
+      return [container, pass] if pass
+    end
+    false
   end
 
   def self.find_nearest_annex
@@ -212,7 +237,7 @@ module Portkey
     raise StandardError.new %{unhandled location\n\t#{location}}
   end
 
-  def self.buy_pass
+  def self.buy_pass(spent = nil)
     if Lich::Util.silver_count < 5000
       :bank.go2
       case (fput "withdraw 5000 silver", 5, Outcomes::WITHDRAW)
@@ -222,22 +247,37 @@ module Portkey
     end
     find_nearest_chronomage.go2
     npc = GameObj.npcs.find do |o| o.name =~ /halfling|clerk|attendant|agent/ end
-    2.times do fput "ask ##{npc.id} for #{opposite}" end
+    # The clerk hands the pass over only to a free hand.
     empty_hands
-    find_pass
+    2.times do fput "ask ##{npc.id} for #{opposite}" end
+    # Put the pass away, then take back what you were holding.
+    empty_right_hand
+    fill_hands
+    find_pass(spent)
   end
 
-  def self.main()
+  # +spent+ is set on the one retry after an expired pass was dropped.
+  def self.main(spent = nil)
     wait_while do Script.running?("go2") end
     unless World.in_region
       respond("You need to be in the eastern or western spine regions to use this.")
       exit
     end
-    (_, pass) = (find_pass or buy_pass)
+    (_, pass) = (find_pass(spent) or buy_pass(spent))
+    if pass.nil?
+      respond("Could not find or buy a Chronomage day pass.")
+      exit
+    end
     fput "unhide" if hidden?
     find_nearest_annex.go2
     result = Pass.new(pass).use
-    return run() if result.eql?(:buy)
+    if result.eql?(:buy)
+      if spent
+        respond("Another day pass was refused as well. Stopping here so no more passes are bought; run ;portkey again to buy a new one.")
+        exit
+      end
+      return main(pass.id)
+    end
     exit if Script.current.vars.empty?
     Script.current.vars.last.go2
   end
