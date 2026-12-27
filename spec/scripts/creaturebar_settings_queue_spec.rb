@@ -62,6 +62,14 @@ RSpec.describe 'creaturebar settings queue' do
     expect(bar.saved).to eq('x' => 2, 'y' => 3)
   end
 
+  it 'saves changes still queued when the bar closes' do
+    bar = dashboard
+    bar.queue('x', 1)
+    bar.queue('y', 2)
+    bar.close
+    expect(bar.saved).to eq('x' => 1, 'y' => 2)
+  end
+
   it 'has nothing to do once the queue is empty' do
     expect(dashboard.apply_next_change).to be(false)
   end
