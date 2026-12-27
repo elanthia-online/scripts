@@ -4032,8 +4032,8 @@ module LogSpecHarness::Env
           end
         end
 
-        # The sweep thread echoes its result after the run's own start-up
-        # echoes, so wait for that message, not for a number of echoes.
+        # Both startup messages can arrive before the sweep result, so wait
+        # for the result itself.
         def wait_for_sweep_echo(io)
           Timeout.timeout(2) { sleep 0.01 until io.echoes.any? { |msg| msg.start_with?('compressed ') } }
         end
