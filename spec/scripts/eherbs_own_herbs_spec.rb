@@ -124,6 +124,8 @@ module EherbsOwnHerbsSpec
 
       class << self
         attr_accessor :survival_kit, :min_stock_doses
+
+        def default_stock_doses = { 'blood' => 10 }
       end
 
       module Msg
@@ -137,6 +139,7 @@ module EherbsOwnHerbsSpec
           gave_up = { 'blood' => /blood/, 'nerves' => /nerve/, 'limbs' => /limb/ }.values_at(*EHerbs.data[:skippable]).compact
           Harness.needs.find { |type| gave_up.none? { |area| type =~ area } }
         end
+
         def self.go2(place) = Harness.trips << place
         def self.get_res(command, _pattern) = Harness.game(command)
         def self.get_lines(command, _pattern) = [Harness.game(command)]
