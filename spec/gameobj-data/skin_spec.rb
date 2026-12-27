@@ -3,6 +3,21 @@ require 'spec/factories'
 
 describe GameObj do
   describe "skins" do
+    describe "Crystalhall and Northwatch skins" do
+      [
+        "iridescent lamia scale", "bundle of lamia scales",
+        "sulfurous mawhound eye", "bundle of mawhound eyes",
+        "umbral behemoth whisker", "bundle of behemoth whiskers",
+        "pure black roc feather", "bundle of roc feathers", "bundle of black roc feathers",
+      ].each do |name|
+        it "recognizes #{name} as a furrier skin" do
+          item = GameObjFactory.item_from_name(name)
+          expect(item.type.to_s.split(",")).to include("skin")
+          expect(item.sellable.to_s.split(",")).to include("furrier")
+        end
+      end
+    end
+
     describe "with singular base nouns" do
       [
         %{Agresh bear claw},
