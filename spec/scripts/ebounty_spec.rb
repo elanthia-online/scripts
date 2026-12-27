@@ -256,3 +256,106 @@ RSpec.describe 'EBounty::Task.escort_trip' do
     expect(EBounty::Task.escort_trip('the area just inside the Amaranth Gate', 'Kharam-Dzu')).to be_nil
   end
 end
+
+RSpec.describe 'EBounty XML hand matching for forage turn-in and return' do
+  let(:source) { EBountySpec::SOURCE }
+  let(:get_regex) { eval(source[/^\s*@get_regex\s*=\s*(.+)$/, 1]) } # rubocop:disable Security/Eval
+  let(:put_regex) { eval(source[/^\s*@put_regex\s*=\s*(.+)$/, 1]) } # rubocop:disable Security/Eval
+
+  it 'matches XML hand tags in @get_regex and @put_regex' do
+    expect(get_regex).to match('<right exist="525488225" noun="mushroom">white hook mushroom</right>')
+    expect(get_regex).to match('<left exist="525488225" noun="mushroom">white hook mushroom</left>')
+    expect(put_regex).to match('<right>Empty</right>')
+    expect(put_regex).to match('<left>Empty</left>')
+  end
+
+  describe 'Task.forage_turnin and Task.forage_return' do
+    let(:herb_obj) { Struct.new(:id, :name).new('525488225', 'white hook mushroom') }
+    let(:herbalist) { Struct.new(:id, :name).new('-34850', 'Mirtag') }
+    let(:get_commands) { [] }
+    let(:get_res_calls) { [] }
+    let(:task_mod) { Module.new }
+
+    before do
+      gcmds = get_commands
+      gres = get_res_calls
+      herb = herb_obj
+      npc = herbalist
+      get_rx = get_regex
+      put_rx = put_regex
+
+      room_obj = Struct.new(:id) do
+        def find_nearest(_rooms) = 3370
+        def dijkstra = [nil, { 3370 => 1 }]
+      end.new(3365)
+
+      data = Struct.new(:bounty_towns_uid, :herbalist_rooms, :herbalist_names, :get_regex, :put_regex)
+                   .new({ 'Icemule Trace' => 'u4042150' }, [3370], /Mirtag/i, get_rx, put_rx)
+
+      stub_const('Room', Module.new do
+        define_singleton_method(:[]) { |_| room_obj }
+        define_singleton_method(:current) { room_obj }
+      end)
+      stub_const('Bounty', Module.new do
+        define_singleton_method(:task) { Struct.new(:town).new('Icemule Trace') }
+      end)
+      stub_const('StowList', Module.new do
+        define_singleton_method(:stow_list) { { default: Struct.new(:id).new('522136426') } }
+      end)
+      stub_const('Hunting', Module.new do
+        define_singleton_method(:post_hunt) { |_| nil }
+      end)
+      stub_const('EBounty', Module.new do
+        define_singleton_method(:data) { data }
+        define_singleton_method(:msg) { |*| nil }
+        define_singleton_method(:open_container) { |_| nil }
+        define_singleton_method(:go2) { |_| nil }
+        define_singleton_method(:go2_rest) { nil }
+        define_singleton_method(:fog) { nil }
+        define_singleton_method(:wait_rt) { nil }
+        define_singleton_method(:bounty_change) { |_| nil }
+        define_singleton_method(:get_command) do |cmd, regex, **kw|
+          gcmds << [cmd, regex, kw]
+          ['<right exist="525488225" noun="mushroom">white hook mushroom</right>', '<prompt time="1">&gt;</prompt>']
+        end
+        define_singleton_method(:get_res) do |cmd, regex|
+          gres << [cmd, regex]
+          'This looks perfect, Nodyre.'
+        end
+      end)
+
+      stub_const('Task', task_mod)
+      task_mod.define_singleton_method(:find_herb_stow_list) { |_| [herb] }
+      task_mod.define_singleton_method(:find_npc) { |_| npc }
+      task_mod.define_singleton_method(:empty_hands) { nil }
+      task_mod.define_singleton_method(:fill_hands) { nil }
+      task_mod.define_singleton_method(:checkbounty) { 'The herbalist is working on a concoction that requires a white hook mushroom found in Moonsedge.' }
+      task_mod.define_singleton_method(:checkleft) { nil }
+      task_mod.define_singleton_method(:checkright) { nil }
+
+      %w[forage_turnin forage_return].each do |name|
+        task_mod.module_eval(extract_lic_method(source, name, source_path: EBountySpec::SOURCE_PATH))
+      end
+    end
+
+    it 'uses EBounty.get_command with XML get_regex and herbalist ID in forage_turnin' do
+      expect(task_mod.forage_turnin('some white hook mushroom')).to be(true)
+      expect(get_commands.size).to eq(1)
+      cmd, regex, kw = get_commands.first
+      expect(cmd).to eq("_drag ##{herb_obj.id} right")
+      expect(regex).to match('<right exist="525488225" noun="mushroom">white hook mushroom</right>')
+      expect(kw).to eq(timeout: 3)
+      expect(get_res_calls.map(&:first)).to eq(["give ##{herb_obj.id} to ##{herbalist.id}"])
+    end
+
+    it 'uses EBounty.get_command with XML get_regex in forage_return' do
+      task_mod.forage_return(recover_room: false)
+      expect(get_commands.size).to eq(1)
+      cmd, regex, kw = get_commands.first
+      expect(cmd).to eq("_drag ##{herb_obj.id} right")
+      expect(regex).to match('<right exist="525488225" noun="mushroom">white hook mushroom</right>')
+      expect(kw).to eq(timeout: 3)
+      expect(get_res_calls.map(&:first)).to eq(["give ##{herb_obj.id} to ##{herbalist.id}"])
+    end
+  end
+end
