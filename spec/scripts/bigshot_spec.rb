@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'fileutils'
+require 'tmpdir'
 require_relative '../spec_helper'
 
 # Specs for bigshot.lic. We do NOT load the .lic file: it needs the whole
@@ -4360,5 +4362,62 @@ RSpec.describe 'bigshot interaction monitor lists' do
       harness.monitor_interaction
       expect(harness.monitor_code).to be_nil
     end
+  end
+end
+
+RSpec.describe 'bigshot setup finding its editor' do
+  path = find_lic_source('bigshot.lic', from: __dir__)
+  source = File.read(path).gsub("\r\n", "\n")
+  ensure_editor = extract_lic_method(source, 'ensure_editor', source_path: path)
+
+  let(:requests) { [] }
+  let(:messages) { [] }
+  let(:script_dir) { Dir.mktmpdir('bigshot-editor') }
+
+  after { FileUtils.rm_rf(script_dir) }
+
+  # synced: whether lich5-update brings a new enough bsprofiles that Lich would run.
+  def setup_host(synced:)
+    asked = requests
+    lines = messages
+    installed = false
+    host = Module.new
+    { EDITOR: 'bsprofiles', EDITOR_MIN: '2.1.0', EDITOR_REPO: 'gs-scripts', SCRIPT_DIR: script_dir, UserVars: Struct.new(:tracked_scripts).new({}) }
+      .each { |name, value| host.const_set(name, value) }
+    host.const_set(:Script, Module.new do
+      define_singleton_method(:exists?) { |_name| true }
+      # With a minimum, true means the installed copy is older, as in Lich.
+      define_singleton_method(:version) { |_name, min = nil| min ? !installed : '2.0.0' }
+    end)
+    lich = host.const_set(:Lich, Module.new)
+    lich.const_set(:Messaging, Module.new { define_singleton_method(:msg) { |_style, text| lines << text } })
+    lich.const_set(:Util, Module.new).const_set(:Update, Module.new do
+      define_singleton_method(:request) do |line|
+        asked << line
+        installed = synced
+      end
+    end)
+    host
+  end
+
+  define_method(:run_ensure_editor) do |synced:|
+    host = setup_host(synced: synced)
+    host.module_eval(ensure_editor, path)
+    host.ensure_editor
+  end
+
+  it 'names an old copy in scripts/custom instead of installing one Lich would not run' do
+    copy = File.join(script_dir, 'custom', 'fork', 'bsprofiles.lic')
+    FileUtils.mkdir_p(File.dirname(copy))
+    File.write(copy, '')
+
+    expect(run_ensure_editor(synced: false)).to be(false)
+    expect(requests).to be_empty
+    expect(messages.join).to include(copy, '2.0.0', 'needs bsprofiles 2.1.0 or newer')
+  end
+
+  it 'tracks and syncs bsprofiles when there is no custom copy' do
+    expect(run_ensure_editor(synced: true)).to be(true)
+    expect(requests).to eq(['--track=gs-scripts:bsprofiles.lic', '--sync=gs-scripts'])
   end
 end
