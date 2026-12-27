@@ -1004,6 +1004,7 @@ SOS creatures don't have boons.
         "sinewy umbral behemoth" => [],
         "rawboned veteran duskblade" => [],
         "titanic stygian roc" => [],
+        "luminous masked seferiath" => [],
       }.each do |full_name, traits|
         [full_name, full_name.split(" ", 2).last].each do |name|
           it "classifies #{name}" do
