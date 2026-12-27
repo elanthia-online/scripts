@@ -4,6 +4,7 @@ migrate :aggressive_npc do
   insert(:name, %{(?:sinewy )?umbral behemoth})
   insert(:name, %{(?:rawboned )?veteran duskblade})
   insert(:name, %{(?:titanic )?stygian roc})
+  insert(:name, %{(?:luminous )?masked seferiath})
 end
 
 migrate :undead, :aggressive_npc do
