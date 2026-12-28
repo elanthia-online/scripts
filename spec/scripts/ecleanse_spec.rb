@@ -697,5 +697,14 @@ RSpec.describe 'ecleanse disarm tracking' do
     it 'exposes beseech_debuffs without relying on attributes stored in Ecleanse.data' do
       expect(action.beseech_debuffs).to eq(%w[Curse Interference])
     end
+
+    it 'matches the 1040 self-rally failure message in use_rally_1040' do
+      rally_src = extract_lic_method(EcleanseSpec::SOURCE, 'use_rally_1040', source_path: EcleanseSpec::SOURCE_PATH)
+      pattern = rally_src[/rally_regex = \/(.+?)\/i/, 1]
+      regex = Regexp.new(pattern, Regexp::IGNORECASE)
+
+      expect('You attempt to call out with a rallying cry, but are unable to properly focus your thoughts.').to match(regex)
+      expect('The air shimmers around you as you let loose with a rallying cry!').to match(regex)
+    end
   end
 end
