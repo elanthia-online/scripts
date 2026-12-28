@@ -4032,6 +4032,12 @@ module LogSpecHarness::Env
           end
         end
 
+        # Both startup messages can arrive before the sweep result, so wait
+        # for the result itself.
+        def wait_for_sweep_echo(io)
+          Timeout.timeout(2) { sleep 0.01 until io.echoes.any? { |msg| msg.start_with?('compressed ') } }
+        end
+
         it 'sweeps the character folder in the background when it starts, with the cutoff N days before today' do
           calls = Queue.new
           allow(GameLogger::Logger).to receive(:compress_old_logs) { |*args, **kw| calls << [args, kw]; [2, 2_000_000, 180_000] }
@@ -4039,7 +4045,7 @@ module LogSpecHarness::Env
 
           run_logger(GameLogger::Opts.parse(['--compress-after=30']), io)
           args, kw = Timeout.timeout(2) { calls.pop }
-          Timeout.timeout(2) { sleep 0.05 until io.echoes.size >= 2 }
+          wait_for_sweep_echo(io)
 
           expect(args).to eq([run_folder, Date.new(2026, 10, 2)])
           expect(kw).to eq(now: clock_time.first)
@@ -4137,7 +4143,7 @@ module LogSpecHarness::Env
           io = io_class.new(['line 1'])
 
           run_logger(GameLogger::Opts.parse(['--compress-after=0']), io)
-          Timeout.timeout(2) { sleep 0.05 until io.echoes.size >= 2 }
+          wait_for_sweep_echo(io)
 
           expect(io.echoes).to include('compressed 3 log files dated before today: 3 MB down to 300 KB.')
         end
