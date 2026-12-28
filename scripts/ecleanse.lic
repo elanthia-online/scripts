@@ -6,9 +6,18 @@
           game: Gemstone
           tags: dispel, unpoison, undisease, disarmed, effects
       required: Lich >= 5.22.0
-       version: 2.3.7
+       version: 2.3.8
 
   Improvements:
+  v2.3.8  (2026-12-28)
+    - fix conditions hash in main_loop dropping earlier simultaneous events when multiple boolean conditions were true (e.g. determination_injury masking stuns/webs/poison)
+    - fix Spell#available? -> Spell#affordable? in remove_stun (1040, 605, 1635)
+    - fix remove_web_bound ignoring use_stunned1040, use_berserk_webbed, and use_1635 settings, and missing mana_pulse(1635)
+    - wait for RT/cast RT, re-check status, and match server responses for beseech (1635) and shout 1040 to prevent RT spam and double-fires (with short backoff on unheard beseech)
+    - guard Util.able_to_cast and shout 1040 against silenced/cutthroat (and sleeping for 1040/1635)
+    - expand immobilization hook for enveloping bind, sheer fear paralysis, wall of thorns paralysis, stone fist grip, and bandit net
+    - add Calm handling via shout 1040 / beseech (1635)
+    - add Paladin 1635 beseech support for itchy_curse, grounded (Rooted/Pressed), beseech-clearable debuffs (Curse, Interference, Stone Fist, Condemn, Frenzy, Blinded, Moonbeam), and fallback poison/disease when unable to cast
   v2.3.7  (2026-11-06)
     - finding a different lost weapon no longer ends the search for the one just disarmed
     - keeps a list of up to 20 unrecovered disarms that survives a death or restart; see it with ;ecleanse last disarm
@@ -224,9 +233,9 @@ end
 # Data Class
 module Ecleanse
   class Data
-    attr_accessor :settings, :did_something, :event_stack, :disease, :dispel, :poison, :webs, :injury_locations, :cloud, :globe, :web, :debuffs, :magic_globes,
+    attr_accessor :settings, :did_something, :event_stack, :disease, :dispel, :poison, :webs, :injury_locations, :cloud, :globe, :web, :debuffs, :beseech_debuffs, :magic_globes,
                   :recover_stuff, :recover_stuff_seq, :creature, :target_regex, :bad_targets, :hive_trap_room, :invalid_clouds, :breeze_wind, :runestones,
-                  :runestone
+                  :runestone, :beseech_backoff_until, :immobilized_event
 
     def initialize(settings)
       @settings = settings
@@ -246,6 +255,7 @@ module Ecleanse
       @injury_locations = ['leftHand', 'rightHand', 'leftArm', 'rightArm', 'leftEye', 'rightEye', 'nsys', 'head']
 
       @debuffs = /Confusion|Vertigo|Sounds|Thought Lash|Mindwipe|Pious Trial|Powersink/
+      @beseech_debuffs = ["Curse", "Interference", "Stone Fist", "Condemn", "Frenzy", "Blinded", "Moonbeam"]
       @magic_globes = /silvery blue globe|spiraling ghostly rift|chaotic spatial anomaly/i
       @runestones = /pale hovering runestone/i
       @target_regex = Regexp.union(
@@ -272,6 +282,8 @@ module Ecleanse
       @recover_stuff_seq = 0
       @creature = nil
       @hive_trap_room = nil
+      @beseech_backoff_until = nil
+      @immobilized_event = false
     end
   end
 end
@@ -1010,6 +1022,11 @@ module Ecleanse
     def self.itchy_curse
       return unless Ecleanse.data.settings[:itchy_curse]
 
+      if Action.beseech_ready?
+        System.scripts_pause
+        return if Action.use_beseech
+      end
+
       cursed_room = Room.current.id
 
       if !Ecleanse.data.settings[:safe_room].to_s.empty?
@@ -1445,26 +1462,113 @@ module Ecleanse
       fput "stop 1011" if stop_1011
     end
 
-    def self.remove_disease
-      return unless Ecleanse.data.settings[:cleanse_disease]
-      return unless Spell[113].known? && Util.able_to_cast
+    def self.beseech_ready?
+      return false unless Ecleanse.data.settings[:use_1635] && Spell[1635].known?
+      return false if sleeping? || dead?
+      return false if Ecleanse.data.beseech_backoff_until && Time.now < Ecleanse.data.beseech_backoff_until
 
-      Action.mana_pulse(113)
+      Action.mana_pulse(1635)
+      Spell[1635].affordable?
+    end
 
-      return unless Spell[113].affordable?
+    def self.rally_1040_ready?
+      return false unless Ecleanse.data.settings[:use_stunned1040] && Spell[1040].known?
+      return false if sleeping? || dead? || silenced? || cutthroat?
+
+      Action.mana_pulse(1040)
+      Spell[1040].affordable?
+    end
+
+    def self.use_beseech(&still_needed)
+      waitrt?
+      waitcastrt?
+      return false if sleeping? || dead? || !Spell[1635].affordable?
+      return false if still_needed && !still_needed.call
+
+      beseech_regex = /Your petition to .+ has been heard|request for aid goes unheard|But you don't have any mana!|(?:\.\.\.wait|Wait) \d+ sec/i
+      result = dothistimeout("beseech", 3, beseech_regex)
+      if result =~ /request for aid goes unheard/i
+        Ecleanse.data.beseech_backoff_until = Time.now + 3
+        return false
+      elsif result =~ /Your petition to .+ has been heard/i
+        sleep 0.25
+        return true
+      elsif result =~ /(?:\.\.\.wait|Wait) \d+ sec/i
+        waitrt?
+        waitcastrt?
+      end
+
+      false
+    end
+
+    def self.use_rally_1040(&still_needed)
+      waitrt?
+      waitcastrt?
+      return false if sleeping? || dead? || silenced? || cutthroat? || !Spell[1040].affordable?
+      return false if still_needed && !still_needed.call
+
+      rally_regex = /as you let loose with a rallying cry!|You are unable to|You don't have enough mana|(?:\.\.\.wait|Wait) \d+ sec/i
+      result = dothistimeout("shout 1040", 3, rally_regex)
+      if result =~ /as you let loose with a rallying cry!/i
+        sleep 0.25
+        return true
+      elsif result =~ /(?:\.\.\.wait|Wait) \d+ sec/i
+        waitrt?
+        waitcastrt?
+      end
+
+      false
+    end
+
+    def self.remove_beseech_debuff
+      return unless Action.beseech_ready?
 
       System.scripts_pause
+      Action.use_beseech { Ecleanse.data.beseech_debuffs.any? { |debuff| Effects::Debuffs.active?(debuff) } }
+    end
 
-      until !checkdisease || !Spell[113].affordable?
-        Spell[113].cast
-        Util.wait_rt
+    def self.remove_calm
+      rally_1040 = Action.rally_1040_ready?
+      beseech_1635 = Action.beseech_ready?
+
+      return unless rally_1040 || beseech_1635
+
+      System.scripts_pause
+      still_calmed = proc { checkcalmed || Effects::Debuffs.active?("Calm") }
+
+      if rally_1040
+        Action.use_rally_1040(&still_calmed)
+      elsif beseech_1635
+        Action.use_beseech(&still_calmed)
+      end
+    end
+
+    def self.remove_disease
+      return unless Ecleanse.data.settings[:cleanse_disease]
+
+      if Spell[113].known? && Util.able_to_cast
+        Action.mana_pulse(113)
+        if Spell[113].affordable?
+          System.scripts_pause
+
+          until !checkdisease || !Spell[113].affordable?
+            Spell[113].cast
+            Util.wait_rt
+          end
+          return
+        end
+      end
+
+      if Action.beseech_ready?
+        System.scripts_pause
+        Action.use_beseech { checkdisease }
       end
     end
 
     def self.remove_grounded
       return unless Ecleanse.data.settings[:cleanse_grounded]
 
-      if CMan.known?("Retreat")
+      if CMan.known?("Retreat") && Char.stamina >= 11
         grounded_debuffs = ["Rooted", "Pressed"]
         grounded_debuffs.each do |debuff|
           if Effects::Debuffs.active?(debuff) && Char.stamina >= 11
@@ -1481,6 +1585,9 @@ module Ecleanse
       elsif Effects::Debuffs.active?("Rooted") && Feat.available?('escapeartist', min_rank: 5) && Char.stamina >= 15
         System.scripts_pause
         Feat.use('escapeartist')
+      elsif (Effects::Debuffs.active?("Rooted") || Effects::Debuffs.active?("Pressed")) && Action.beseech_ready?
+        System.scripts_pause
+        Action.use_beseech { Effects::Debuffs.active?("Rooted") || Effects::Debuffs.active?("Pressed") }
       end
     end
 
@@ -1510,51 +1617,51 @@ module Ecleanse
 
     def self.remove_poison
       return unless Ecleanse.data.settings[:cleanse_poison]
-      return unless Spell[114].known? && Util.able_to_cast
 
-      Action.mana_pulse(114)
+      if Spell[114].known? && Util.able_to_cast
+        Action.mana_pulse(114)
+        if Spell[114].affordable?
+          System.scripts_pause
 
-      return unless Spell[114].affordable?
+          loop do
+            if Gem::Version.new(LICH_VERSION) >= Gem::Version.new("5.10.2")
+              thorns_active = Status.thorned?
+            else
+              thorns_active = Effects::Debuffs.to_h.keys.any? { |key| key.to_s =~ /Wall of Thorns Poison/ }
+            end
 
-      System.scripts_pause
+            # Break loop if neither debuff is present or spell is no longer affordable
+            break if (!checkpoison && !thorns_active) || !Spell[114].affordable?
 
-      loop do
-        if Gem::Version.new(LICH_VERSION) >= Gem::Version.new("5.10.2")
-          thorns_active = Status.thorned?
-        else
-          thorns_active = Effects::Debuffs.to_h.keys.any? { |key| key.to_s =~ /Wall of Thorns Poison/ }
+            # Cast the spell to cleanse
+            Spell[114].cast
+            Util.wait_rt
+
+            # Optionally refresh debuff status for thorns (if needed)
+            Util.get_lines("spell active debuff", /<dialogData id='Debuffs'/) if thorns_active
+          end
+          return
         end
+      end
 
-        # Break loop if neither debuff is present or spell is no longer affordable
-        break if (!checkpoison && !thorns_active) || !Spell[114].affordable?
-
-        # Cast the spell to cleanse
-        Spell[114].cast
-        Util.wait_rt
-
-        # Optionally refresh debuff status for thorns (if needed)
-        Util.get_lines("spell active debuff", /<dialogData id='Debuffs'/) if thorns_active
+      if Action.beseech_ready?
+        System.scripts_pause
+        Action.use_beseech { checkpoison || Status.thorned? }
       end
     end
 
     def self.remove_stun
-      stunned1040 = barkskin = beseech_1635 = berserk = stance1 = stance2 = flee = hide = false
+      barkskin = berserk = stance1 = stance2 = flee = hide = false
       not_escape_rooms = checkroom("The Belly of the Beast").nil? && checkroom("Ooze, Innards").nil?
 
-      if Ecleanse.data.settings[:use_stunned1040] && Spell[1040].known?
-        Action.mana_pulse(1040)
-        stunned1040 = Spell[1040].available?
-      end
+      stunned1040 = Action.rally_1040_ready?
 
       if Ecleanse.data.settings[:use_stunned_barkskin] && Spell[605].known? && !Effects::Cooldowns.active?("Barkskin: Commune") && !Effects::Cooldowns.active?("Barkskin") && !Spell[605].active? && Skills.slblessings >= 15
         Action.mana_pulse(605)
-        barkskin = Spell[605].available?
+        barkskin = Spell[605].affordable?
       end
 
-      if Ecleanse.data.settings[:use_1635] && Spell[1635].known?
-        Action.mana_pulse(1635)
-        beseech_1635 = Spell[1635].available?
-      end
+      beseech_1635 = Action.beseech_ready?
 
       if not_escape_rooms
         berserk = Ecleanse.data.settings[:use_berserk_stunned] && CMan.available?("Berserk")
@@ -1577,9 +1684,9 @@ module Ecleanse
         sleep 1
         wait_until { !Spell[9607].active? }
       elsif stunned1040
-        fput "shout 1040"
+        Action.use_rally_1040 { checkstunned }
       elsif beseech_1635
-        fput "beseech"
+        Action.use_beseech { checkstunned }
       elsif stance1
         Action.stunman_perform('stance1')
       elsif stance2
@@ -1592,27 +1699,28 @@ module Ecleanse
     end
 
     def self.remove_web_bound
-      return unless Ecleanse.data.settings[:avoid_webs] || Ecleanse.data.settings[:use_berserk_webbed]
-      Action.mana_pulse(1040) if Spell[1040].known?
+      from_hook = Ecleanse.data.immobilized_event
+      Ecleanse.data.immobilized_event = false
 
-      spell_1040_ready = Spell[1040].known? && Spell[1040].affordable?
+      spell_1040_ready = Action.rally_1040_ready?
       berserk_ready = Ecleanse.data.settings[:use_berserk_webbed] && CMan.known?("Berserk") && Char.stamina >= 21
-      beseech_1635 = Ecleanse.data.settings[:use_1635] && Spell[1635].known? && Spell[1635].affordable?
-      escape_ready = Feat.available?('escapeartist', min_rank: 5) && Char.stamina >= 15
+      beseech_1635 = Action.beseech_ready?
+      escape_ready = Ecleanse.data.settings[:avoid_webs] && Feat.available?('escapeartist', min_rank: 5) && Char.stamina >= 15
 
       return unless spell_1040_ready || berserk_ready || beseech_1635 || escape_ready
 
       System.scripts_pause
+      still_immobilized = proc { from_hook || checkwebbed || checkbound }
 
-      if Spell[1040].known? and Spell[1040].affordable?
-        fput "shout 1040"
-      elsif CMan.known?("Berserk") && Char.stamina >= 21
+      if spell_1040_ready
+        Action.use_rally_1040(&still_immobilized)
+      elsif berserk_ready
         Spell[9607].cast
         sleep 1
         wait_until { !Spell[9607].active? }
       elsif beseech_1635
-        fput "beseech"
-      elsif escape_ready && Char.stamina >= 15
+        Action.use_beseech(&still_immobilized)
+      elsif escape_ready
         Feat.use('escapeartist')
       end
     end
@@ -1798,7 +1906,8 @@ module Ecleanse
           Ecleanse.data.event_stack << :hive_traps_ground unless Ecleanse.data.event_stack.include?(:hive_traps_ground)
         elsif server =~ /You shiver slightly as an invisible rash covers your body/
           Ecleanse.data.event_stack << :itchy_curse unless Ecleanse.data.event_stack.include?(:itchy_curse)
-        elsif server =~ /^An unseen force entangles you, restricting your movement!\r?\n?$/
+        elsif server =~ /^An unseen force (?:entangles you, restricting your movement!|envelops you, restricting all movement\.)\r?\n?$|^(?:You drop to your knees in utter despair!\s+)?Overcome by .+, your arms fall slack at your sides? and (?:you find yourself unable to move\.|feel your limbs slipping away as an utter and complete fear seizes a suffocating control of your mind and body!)|^No longer able to fight this odd paralysis, you collapse to the ground, as limp as an old washrag\.|^You try to avoid the enormous hand, but it soon catches you with a loose grip that quickly tightens\.|^Suddenly, a carefully concealed net springs up from the ground, completely entangling you!/
+          Ecleanse.data.immobilized_event = true
           Ecleanse.data.event_stack << :remove_web_bound unless Ecleanse.data.event_stack.include?(:remove_web_bound)
         end
         server
@@ -1830,6 +1939,8 @@ module Ecleanse
 
   module Util
     def self.able_to_cast
+      return false if silenced? || cutthroat?
+
       able_to_cast = true
       stacked_right_scar = 0
       stacked_right_wound = 0
@@ -2019,6 +2130,8 @@ module Ecleanse
       poisoned = checkpoison || debuffs.any? { |k| k =~ /Wall of Thorns Poison/ }
       rooted_pressed = debuffs.any? { |k| k =~ /Rooted|Pressed/ }
       dispell_debuffs = debuffs.any? { |k| k =~ Ecleanse.data.debuffs }
+      beseech_debuffs = Ecleanse.data.settings[:use_1635] && Spell[1635].known? && Ecleanse.data.beseech_debuffs.any? { |d| Effects::Debuffs.active?(d) }
+      calmed = checkcalmed || Effects::Debuffs.active?("Calm")
       webbed_bound = checkwebbed || checkbound
       Ecleanse.data.cloud = GameObj.loot.find { |l| l.name =~ /cloud/i && !Ecleanse.data.invalid_clouds.include?(l.name) && l.type !~ /\bgem\b/i && !Ecleanse.data.bad_targets.include?(l.id) }
       if Ecleanse.data.cloud.nil? && !Ecleanse.data.breeze_wind.nil?
@@ -2029,19 +2142,21 @@ module Ecleanse
       Ecleanse.data.web = GameObj.loot.find { |l| l.noun =~ /web/i && !Ecleanse.data.bad_targets.include?(l.id) }
       determination_injury = Ecleanse.data.settings[:determination] && Ecleanse.data.injury_locations.any? { |limb| XMLData.injuries[limb]["wound"] > 1 }
 
-      conditions = {
-        poisoned                => :remove_poison,
-        checkdisease            => :remove_disease,
-        checkstunned            => :remove_stun,
-        webbed_bound            => :remove_web_bound,
-        rooted_pressed          => :remove_grounded,
-        dispell_debuffs         => :remove_magical,
-        Ecleanse.data.cloud     => :dispel_cloud,
-        Ecleanse.data.globe     => :avoid_globe,
-        Ecleanse.data.runestone => :avoid_runestone,
-        Ecleanse.data.web       => :avoid_webs,
-        determination_injury    => :determination
-      }
+      conditions = [
+        [poisoned,                :remove_poison],
+        [checkdisease,            :remove_disease],
+        [checkstunned,            :remove_stun],
+        [webbed_bound,            :remove_web_bound],
+        [calmed,                  :remove_calm],
+        [rooted_pressed,          :remove_grounded],
+        [dispell_debuffs,         :remove_magical],
+        [beseech_debuffs,         :remove_beseech_debuff],
+        [Ecleanse.data.cloud,     :dispel_cloud],
+        [Ecleanse.data.globe,     :avoid_globe],
+        [Ecleanse.data.runestone, :avoid_runestone],
+        [Ecleanse.data.web,       :avoid_webs],
+        [determination_injury,    :determination]
+      ]
 
       # Add events if conditions are met
       conditions.each do |condition, event|
