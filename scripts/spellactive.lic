@@ -18,6 +18,7 @@
       Reduce main loop sleep from 1s to 0.25s for faster buff refresh
       Skip verbal spells while silenced or cutthroat
       Add 'first' command to prioritize a spell at the front of the list
+      Add safe Song of Power (1018) lifecycle management (stop before renewal, wait for renewal, stop on chaotic frenzy / violent backlash)
     1.3.4 (2026-12-18)
       Now needs Lich 5.19.0 or later
     1.3.3 (2025-03-19)
@@ -177,8 +178,70 @@ end
 
 exit unless script.vars[1].nil?
 
+power_song_frenzy_rx = /\A(?:As you sing, you feel the mana around you begin to fold and shift in a sudden chaotic frenzy!|As .+ sings, you sense the mana around you begin to fold and shift in a sudden chaotic frenzy!|The mana around you begins to violently fold and shift!)/i
+renewable_other_songs = [1003, 1006, 1009, 1010, 1012, 1014, 1019, 1025].freeze
+power_song_blocked_room = nil
+power_song_wait_renewed_at = nil
+power_song_wait_deadline = nil
+last_seen_line = defined?($_SERVERBUFFER_) ? $_SERVERBUFFER_.last : nil
+
+new_server_lines = proc {
+  next [] unless defined?($_SERVERBUFFER_) && !$_SERVERBUFFER_.empty?
+
+  buf = $_SERVERBUFFER_.dup
+  idx = last_seen_line ? buf.rindex { |l| l.equal?(last_seen_line) } : nil
+  lines = idx ? buf[(idx + 1)..-1] : buf.last(15)
+  last_seen_line = buf.last
+  lines.map { |l| l.gsub(/<[^>]+>/, '').strip }
+}
+
+stop_power_song = proc {
+  3.times do
+    script.want_downstream = true
+    res = dothistimeout('stop 1018', 2, /You stop singing Song of Power\.|You are not singing that song\.|The mana around you slowly returns to its natural state\./i)
+    script.want_downstream = false
+    clear
+    break if res =~ /stop singing Song of Power|not singing that song|returns to its natural state/i || !Spell[1018].active?
+
+    sleep(0.2)
+  end
+}
+
 loop {
   wait_while { dead? }
+
+  if settings['spells'].include?(1018)
+    power_song_blocked_room = nil if power_song_blocked_room && XMLData.room_count != power_song_blocked_room
+
+    frenzy_lines = new_server_lines.call.select { |l| l =~ power_song_frenzy_rx }
+    if !frenzy_lines.empty?
+      if Spell[1018].active? || frenzy_lines.any? { |l| l =~ /\A(?:As you sing|The mana around you begins to violently)/i }
+        stop_power_song.call
+      end
+      power_song_blocked_room = XMLData.room_count
+      power_song_wait_renewed_at = nil
+      power_song_wait_deadline = nil
+    elsif Spell[1018].active?
+      power_song_wait_renewed_at = nil
+      power_song_wait_deadline = nil
+      secs_left = if Effects::Spells.active?('Song of Power')
+                    Effects::Spells.time_left('Song of Power') * 60.0
+                  elsif Spellsong.timeleft > 0
+                    Spellsong.timeleft * 60.0
+                  else
+                    Spell[1018].secsleft.to_f
+                  end
+
+      if secs_left > 0 && secs_left <= 15
+        stop_power_song.call
+        if renewable_other_songs.any? { |n| Spell[n].active? }
+          power_song_wait_renewed_at = Spellsong.renewed_at
+          power_song_wait_deadline = Time.now + 25
+        end
+      end
+    end
+  end
+
   settings['spells'].each { |check_spell|
     wait_while { settings['nocast'].include?(Room.current.id.to_s) }
     spell = Spell[check_spell]
@@ -186,6 +249,23 @@ loop {
     unless (spell.active? || (Lich::Util.normalize_lookup('Buffs', spell.name) if spell.circle == '96'))
       next if (spell.num == 605 && Effects::Cooldowns.active?("Barkskin"))
       next if [140, 211, 215, 219, 240, 919, 1619, 1650].include?(spell.num) && Effects::Cooldowns.active?(spell.name)
+      if spell.num == 1018
+        next if power_song_blocked_room == XMLData.room_count
+
+        other_songs = renewable_other_songs.any? { |n| Spell[n].active? }
+        if power_song_wait_renewed_at
+          if other_songs && Spellsong.renewed_at == power_song_wait_renewed_at && Time.now < power_song_wait_deadline
+            next
+          end
+
+          power_song_wait_renewed_at = nil
+          power_song_wait_deadline = nil
+        elsif other_songs && Spellsong.timeleft > 0 && (Spellsong.timeleft * 60.0) <= 15
+          power_song_wait_renewed_at = Spellsong.renewed_at
+          power_song_wait_deadline = Time.now + 25
+          next
+        end
+      end
       silenced = defined?(Status) && ((Status.respond_to?(:silenced?) && Status.silenced?) || (Status.respond_to?(:cutthroat?) && Status.cutthroat?))
       next if silenced && spell.circle.to_i < 20 && spell.circle != '12'
       wait_while { muckled? or (checkprep != 'None') }
@@ -221,6 +301,16 @@ loop {
 
         script.want_downstream = true
         result = spell.cast
+        if spell.num == 1018
+          cast_lines = new_server_lines.call
+          if result.to_s =~ power_song_frenzy_rx || cast_lines.any? { |l| l =~ power_song_frenzy_rx }
+            script.want_downstream = false
+            clear
+            stop_power_song.call
+            power_song_blocked_room = XMLData.room_count
+            next
+          end
+        end
         if result.is_a? String and result =~ /The power from your (?:sign|sigil|symbol) dissipates into the air\.|Your magic fizzles ineffectually\./
           room_count = XMLData.room_count
           wait_while { room_count == XMLData.room_count }
