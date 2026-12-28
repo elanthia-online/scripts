@@ -9,18 +9,16 @@
            game: Gemstone
            tags: spells, magic, active
        required: Lich >= 5.19.0
-        version: 1.3.5
+        version: 1.4.0
 
   Version Control:
     Major_change.feature_addition.bugfix
-    1.3.5 (2026-12-28)
-      Move Sigil of Power check outside per-spell loop to avoid stalling refreshes
-      Reduce main loop sleep from 1s to 0.25s for faster buff refresh
-      Skip prepared spell circles while silenced or cutthroat
-      Defer casting while Assaulting to avoid breaking active weapon assaults
-      Check Effects::Buffs for Beacon of Courage (1699) to prevent recast race
+    1.4.0 (2026-12-28)
+      Refresh buffs faster by checking Sigil of Power once per cycle and lowering loop delay
       Add 'first' command to prioritize a spell at the front of the list
-      Add safe Song of Power (1018) lifecycle management (stop before renewal, wait for renewal, stop on chaotic frenzy / violent backlash, stop on script exit)
+      Skip casting spells while silenced, cutthroat, or during an active weapon assault
+      Beacon of Courage is no longer cast twice in a row after recasting 1608
+      Add safe Song of Power (1018) management (stop before renewal, stop on frenzy, stop on exit)
     1.3.4 (2026-12-18)
       Now needs Lich 5.19.0 or later
     1.3.3 (2025-03-19)
@@ -184,38 +182,54 @@ end
 
 exit unless script.vars[1].nil?
 
-power_song_frenzy_rx = /\A(?:As you sing, you feel the mana around you begin to fold and shift in a sudden chaotic frenzy!|As .+ sings, you sense the mana around you begin to fold and shift in a sudden chaotic frenzy!|The mana around you begins to violently fold and shift!)/i
-renewable_other_songs = [1003, 1006, 1009, 1010, 1012, 1014, 1019, 1025].freeze
+power_song_frenzy_rx = /\A(?:As you sing, you feel the mana around you begin to fold and shift in a sudden chaotic frenzy!|As .+ sings, you sense the mana around .+ begin to fold and shift in a sudden chaotic frenzy!|The mana around .+ begins to violently fold and shift!)/i
+power_song_self_frenzy_rx = /\A(?:As you sing, you feel the mana around you begin to fold and shift in a sudden chaotic frenzy!|The mana around you begins to violently fold and shift!)/i
+power_song_start_rx = /\AAs you sing, you feel the mana around you begin to swirl and move with a subtle grace\./i
+renewable_other_songs = [1003, 1006, 1007, 1009, 1010, 1011, 1012, 1014, 1017, 1019, 1025].freeze
 power_song_blocked_room = nil
 power_song_wait_renewed_at = nil
 power_song_wait_deadline = nil
 power_song_stop_needed = false
+power_song_not_ours = false
+fizzle_blocked_room = nil
 power_song_hook_id = "spellactive_power_song_#{Script.current.object_id}"
 
 stop_power_song = proc {
+  not_singing = false
   3.times do
     script.want_downstream = true
     res = dothistimeout('stop 1018', 2, /You stop singing Song of Power\.|You are not singing that song\.|The mana around you slowly returns to its natural state\./i)
     script.want_downstream = false
     clear
-    break if res =~ /stop singing Song of Power|not singing that song|returns to its natural state/i || !Spell[1018].active?
+    if res =~ /not singing that song/i
+      not_singing = true
+      break
+    end
+    break if res =~ /stop singing Song of Power|returns to its natural state/i || !Spell[1018].active?
 
     sleep(0.2)
   end
+  power_song_not_ours = true if not_singing && Spell[1018].active?
+  !not_singing
 }
 
 DownstreamHook.add(power_song_hook_id, proc { |server_string|
   begin
-    if settings['spells'].include?(1018) && server_string.include?('fold and shift')
-      clean = server_string.gsub(/<[^>]+>/, '').strip
-      if clean =~ power_song_frenzy_rx
-        power_song_blocked_room = XMLData.room_count
-        power_song_wait_renewed_at = nil
-        power_song_wait_deadline = nil
-        if Spell[1018].active? || clean =~ /\A(?:As you sing|The mana around you begins to violently)/i
-          power_song_stop_needed = true
-          put 'stop 1018' unless dead?
+    if settings['spells'].include?(1018)
+      if server_string.include?('fold and shift')
+        clean = server_string.gsub(/<[^>]+>/, '').strip
+        if clean =~ power_song_frenzy_rx
+          power_song_blocked_room = XMLData.room_count
+          power_song_wait_renewed_at = nil
+          power_song_wait_deadline = nil
+          if (!power_song_not_ours && Spell[1018].active?) || clean =~ power_song_self_frenzy_rx
+            power_song_stop_needed = true
+            put 'stop 1018' unless dead?
+          end
         end
+      elsif server_string.include?('subtle grace')
+        clean = server_string.gsub(/<[^>]+>/, '').strip
+        power_song_not_ours = false if clean =~ power_song_start_rx
       end
     end
   rescue StandardError
@@ -226,19 +240,21 @@ DownstreamHook.add(power_song_hook_id, proc { |server_string|
 
 before_dying {
   DownstreamHook.remove(power_song_hook_id)
-  put 'stop 1018' if settings['spells'].include?(1018) && (Spell[1018].active? || Effects::Spells.active?('Song of Power')) && !dead?
+  put 'stop 1018' if settings['spells'].include?(1018) && !power_song_not_ours && (Spell[1018].active? || Effects::Spells.active?('Song of Power')) && !dead?
 }
 
 loop {
   wait_while { dead? }
+  fizzle_blocked_room = nil if fizzle_blocked_room && XMLData.room_count != fizzle_blocked_room
 
   if settings['spells'].include?(1018)
     power_song_blocked_room = nil if power_song_blocked_room && XMLData.room_count != power_song_blocked_room
+    power_song_not_ours = false unless Spell[1018].active?
 
     if power_song_stop_needed
       power_song_stop_needed = false
-      stop_power_song.call if Spell[1018].active? || Effects::Spells.active?('Song of Power')
-    elsif Spell[1018].active?
+      stop_power_song.call if !power_song_not_ours && (Spell[1018].active? || Effects::Spells.active?('Song of Power'))
+    elsif Spell[1018].active? && !power_song_not_ours
       power_song_wait_renewed_at = nil
       power_song_wait_deadline = nil
       secs_left = if Effects::Spells.active?('Song of Power')
@@ -249,99 +265,102 @@ loop {
                     Spell[1018].secsleft.to_f
                   end
 
-      if secs_left > 0 && secs_left <= 15
-        stop_power_song.call
-        if renewable_other_songs.any? { |n| Spell[n].active? }
+      if secs_left > 0 && secs_left <= 30
+        if stop_power_song.call && renewable_other_songs.any? { |n| Spell[n].active? }
           power_song_wait_renewed_at = Spellsong.renewed_at
-          power_song_wait_deadline = Time.now + 25
+          power_song_wait_deadline = Time.now + 40
         end
       end
     end
   end
 
-  settings['spells'].each { |check_spell|
-    wait_while { settings['nocast'].include?(Room.current.id.to_s) }
-    spell = Spell[check_spell]
+  unless settings['nocast'].include?(Room.current.id.to_s) || fizzle_blocked_room == XMLData.room_count
+    settings['spells'].each { |check_spell|
+      break if settings['nocast'].include?(Room.current.id.to_s) || fizzle_blocked_room == XMLData.room_count
+      spell = Spell[check_spell]
 
-    unless (spell.active? || (spell.num == 1699 && Effects::Buffs.active?('Beacon of Courage')) || (Lich::Util.normalize_lookup('Buffs', spell.name) if spell.circle == '96'))
-      next if (spell.num == 605 && Effects::Cooldowns.active?("Barkskin"))
-      next if [140, 211, 215, 219, 240, 919, 1619, 1650].include?(spell.num) && Effects::Cooldowns.active?(spell.name)
-      if spell.num == 1018
-        next if power_song_blocked_room == XMLData.room_count
+      unless (spell.active? || (spell.num == 1699 && Effects::Buffs.active?('Beacon of Courage')) || (Lich::Util.normalize_lookup('Buffs', spell.name) if spell.circle == '96'))
+        next if (spell.num == 605 && Effects::Cooldowns.active?("Barkskin"))
+        next if [140, 211, 215, 219, 240, 919, 1619, 1650].include?(spell.num) && Effects::Cooldowns.active?(spell.name)
+        if spell.num == 1018
+          next if power_song_blocked_room == XMLData.room_count
 
-        other_songs = renewable_other_songs.any? { |n| Spell[n].active? }
-        if power_song_wait_renewed_at
-          if other_songs && Spellsong.renewed_at == power_song_wait_renewed_at && Time.now < power_song_wait_deadline
+          other_songs = renewable_other_songs.any? { |n| Spell[n].active? }
+          if power_song_wait_renewed_at
+            if other_songs && Spellsong.renewed_at == power_song_wait_renewed_at && Time.now < power_song_wait_deadline
+              next
+            end
+
+            power_song_wait_renewed_at = nil
+            power_song_wait_deadline = nil
+          elsif other_songs && Spellsong.timeleft > 0 && (Spellsong.timeleft * 60.0) <= 30
+            power_song_wait_renewed_at = Spellsong.renewed_at
+            power_song_wait_deadline = Time.now + 40
+            next
+          end
+        end
+        next if (silenced? || cutthroat?) && spell.circle.to_i < 20
+        next if Effects::Buffs.active?('Assaulting')
+        next if muckled? || checkprep != 'None'
+        waitcastrt?
+        waitrt?
+        next if muckled? || checkprep != 'None'
+        next if Effects::Buffs.active?('Assaulting')
+        next if spell.num == 1018 && power_song_blocked_room == XMLData.room_count
+
+        # Allow Beacon of Courage to be kept up by recasting Defense of the Faithful
+        spell = Spell[1608] if spell.num == 1699
+
+        # Stagger signs that use spirit (thanks Tillmen!)
+        spirit_count = 0;
+        [Spell['Sign of Swords'], Spell['Sign of Shields'], Spell['Sign of Dissipation']].each { |sn|
+          spirit_count += 1 if sn.active? and (sn.time_per - sn.timeleft) < 3
+        }
+
+        # Logic for casting spells
+        if ((spell.affordable? and spell.known? and (spell.spirit_cost.zero? or (Char.percent_spirit > 75 and spirit_count < 2))) || (CMan.available?(spell.name) if spell.circle == '96'))
+          next if (spell.name == 'Sign of Clotting' and Spell['Sign of Staunching'].active?)
+
+          was_hidden = hidden?
+          if [606, 640].include?(spell.num)
+            if !Spell[625].active? and Spell[625].affordable?
+              Spell[625].cast
+            end
+
             next
           end
 
-          power_song_wait_renewed_at = nil
-          power_song_wait_deadline = nil
-        elsif other_songs && Spellsong.timeleft > 0 && (Spellsong.timeleft * 60.0) <= 15
-          power_song_wait_renewed_at = Spellsong.renewed_at
-          power_song_wait_deadline = Time.now + 25
-          next
-        end
-      end
-      next if (silenced? || cutthroat?) && spell.circle.to_i < 20
-      next if Effects::Buffs.active?('Assaulting')
-      wait_while { muckled? or (checkprep != 'None') }
-      waitcastrt?
-      waitrt?
-      next if Effects::Buffs.active?('Assaulting')
-
-      # Allow Beacon of Courage to be kept up by recasting Defense of the Faithful
-      spell = Spell[1608] if spell.num == 1699
-
-      # Stagger signs that use spirit (thanks Tillmen!)
-      spirit_count = 0;
-      [Spell['Sign of Swords'], Spell['Sign of Shields'], Spell['Sign of Dissipation']].each { |sn|
-        spirit_count += 1 if sn.active? and (sn.time_per - sn.timeleft) < 3
-      }
-
-      # Logic for casting spells
-      if ((spell.affordable? and spell.known? and (spell.spirit_cost.zero? or (Char.percent_spirit > 75 and spirit_count < 2))) || (CMan.available?(spell.name) if spell.circle == '96'))
-        next if (spell.name == 'Sign of Clotting' and Spell['Sign of Staunching'].active?)
-
-        was_hidden = hidden?
-        if [606, 640].include?(spell.num)
-          if !Spell[625].active? and Spell[625].affordable?
-            Spell[625].cast
+          # only cast certain things in the presence of an enemy
+          if (spell.num == 506 or spell.name =~ /^Sigil of (?:Minor|Major) (?:Bane|Protection)/) and GameObj.npcs.find_all { |npc| npc.type !~ /passive/ }.nil?
+            next
           end
 
-          next
-        end
+          script.want_downstream = true
+          result = spell.cast
+          if spell.num == 1018 && (power_song_blocked_room == XMLData.room_count || power_song_stop_needed || result.to_s =~ power_song_frenzy_rx)
+            power_song_stop_needed = false
+            script.want_downstream = false
+            clear
+            stop_power_song.call if Spell[1018].active? || Effects::Spells.active?('Song of Power')
+            power_song_blocked_room = XMLData.room_count
+            next
+          end
+          power_song_not_ours = false if spell.num == 1018
+          if result.is_a? String and result =~ /The power from your (?:sign|sigil|symbol) dissipates into the air\.|Your magic fizzles ineffectually\./
+            fizzle_blocked_room = XMLData.room_count
+          end
 
-        # only cast certain things in the presence of an enemy
-        if (spell.num == 506 or spell.name =~ /^Sigil of (?:Minor|Major) (?:Bane|Protection)/) and GameObj.npcs.find_all { |npc| npc.type !~ /passive/ }.nil?
-          next
-        end
-
-        script.want_downstream = true
-        result = spell.cast
-        if spell.num == 1018 && (power_song_stop_needed || result.to_s =~ power_song_frenzy_rx)
-          power_song_stop_needed = false
           script.want_downstream = false
           clear
-          stop_power_song.call if Spell[1018].active? || Effects::Spells.active?('Song of Power')
-          power_song_blocked_room = XMLData.room_count
-          next
-        end
-        if result.is_a? String and result =~ /The power from your (?:sign|sigil|symbol) dissipates into the air\.|Your magic fizzles ineffectually\./
-          room_count = XMLData.room_count
-          wait_while { room_count == XMLData.room_count }
-        end
 
-        script.want_downstream = false
-        clear
-
-        fput "hide" if was_hidden and !hidden?
+          fput "hide" if was_hidden and !hidden?
+        end
       end
-    end
-  }
+    }
+  end
 
   # Sigil of Power (checked once per loop so it does not stall pending spell refreshes)
-  if settings['spells'].any? && !settings['nocast'].include?(Room.current.id.to_s) && !Effects::Buffs.active?('Assaulting') && (Char.max_mana - Char.mana) > 25 && Spell['Sigil of Power'].known? && Spell['Sigil of Power'].affordable? && settings['power']
+  if settings['spells'].any? && !settings['nocast'].include?(Room.current.id.to_s) && fizzle_blocked_room != XMLData.room_count && !Effects::Buffs.active?('Assaulting') && (Char.max_mana - Char.mana) > 25 && Spell['Sigil of Power'].known? && Spell['Sigil of Power'].affordable? && settings['power']
     waitcastrt?
     waitrt?
 
