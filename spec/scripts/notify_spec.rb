@@ -249,6 +249,32 @@ RSpec.describe 'notify.lic' do
                                                                ['Nodyre has been stunned!', true]
                                                              ])
     end
+
+    it 'pins the first death alert after a prior low-health alert without re-pinning on HP drift' do
+      received = []
+      stub_const('Notify::TIMEOUT', 0.1)
+      allow(Notify).to receive(:should_inform_user?).and_return(
+        "Nodyre's health is at 55%",
+        "Nodyre's health is at 40%",
+        'Nodyre has died!',
+        'Nodyre has died!',
+        false
+      )
+      allow(Notify).to receive(:notify) { |msg| received << msg }
+
+      thread = Notify.fork
+      sleep 1.0
+      expect(thread).to be_alive
+      thread.kill
+      thread.join(1)
+
+      expect(received.map { |m| [m[:body], m[:pin]] }).to eq([
+                                                               ["Nodyre's health is at 55%", true],
+                                                               ["Nodyre's health is at 40%", false],
+                                                               ['Nodyre has died!', true],
+                                                               ['Nodyre has died!', false]
+                                                             ])
+    end
   end
 
   describe 'Sink.read disconnect handling' do
