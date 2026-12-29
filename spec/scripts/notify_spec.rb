@@ -274,4 +274,56 @@ RSpec.describe 'notify.lic' do
       expect(Notify::Sink.closed?).to be(false)
     end
   end
+
+  describe '.payload_for' do
+    before(:each) do
+      stripper = Module.new do
+        def self.strip_xml(str)
+          str.to_s.gsub(/<[^>]+>/, '')
+        end
+      end
+      stub_const('Lich::Util::TextStripper', stripper)
+    end
+
+    it 'skips raw XML duplicates and returns plain stripped lines and announcements' do
+      raw_whisper = '<preset id="whisper"><a exist="1" noun="Nodyre">Nodyre</a> whispers, "ready?"</preset>'
+      plain_whisper = 'Nodyre whispers, "ready?"'
+      raw_esp = '<pushStream id="thoughts"/>[Focused] Nodyre thinks, "hi &amp; <3"<popStream/>'
+      plain_esp = '[Focused] Nodyre thinks, "hi & <3"'
+      announcement = '<pushStream id="announcements"/>Server reboot in 5<popStream/>'
+      empty_ann = '<pushStream id="announcements"/><popStream/>'
+
+      expect(Notify.payload_for(raw_whisper)).to be_nil
+      expect(Notify.payload_for(plain_whisper)).to eq(plain_whisper)
+      expect(Notify.payload_for(raw_esp)).to be_nil
+      expect(Notify.payload_for(plain_esp)).to eq(plain_esp)
+      expect(Notify.payload_for(announcement)).to eq(announcement)
+      expect(Notify.payload_for(empty_ann)).to be_nil
+    end
+  end
+
+  describe 'Server#close' do
+    it 'closes every connected client even as reader threads remove themselves from @clients' do
+      stub_const('Script', double('Script', current: double('Cur', name: 'notify', vars: [])))
+      server = Notify::Server.allocate
+      bridge = TCPServer.open('127.0.0.1', 0)
+      port = bridge.addr[1]
+      server.instance_variable_set(:@bridge, bridge)
+      server.instance_variable_set(:@clients, [])
+      server.instance_variable_set(:@inbox, Queue.new)
+      server.accept_clients
+
+      peers = Array.new(4) { TCPSocket.open('127.0.0.1', port) }
+      deadline = Time.now + 2
+      sleep 0.02 while server.clients.size < 4 && Time.now < deadline
+      expect(server.clients.size).to eq(4)
+
+      server_conns = server.clients.dup
+      server.close
+      sleep 0.1
+
+      expect(server_conns).to all(be_closed)
+      peers.each { |p| p.close unless p.closed? }
+    end
+  end
 end
