@@ -32,6 +32,7 @@ RSpec.describe 'moneychanger.lic' do
       expect(MoneyChanger.parse('<c>give Tony .5m')).to eq('<c>give Tony 500000')
       expect(MoneyChanger.parse('<c>deposit 1,500k')).to eq('<c>deposit 1500000')
       expect(MoneyChanger.parse('<c>withdraw 2b')).to eq('<c>withdraw 2000000000')
+      expect(MoneyChanger.parse('<c>mail send Bertol COD 5m')).to eq('<c>mail send Bertol COD 5000000')
     end
 
     it 'expands multiple amounts independently in one command' do
