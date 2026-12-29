@@ -25,9 +25,15 @@
           game: Gemstone
           tags: utility, inventory,
       required: Lich > 5.0.1
-       version: 1.2.0
+       version: 1.2.1
 
   changelog:
+    1.2.1 (2026-12-29)
+      * Fix `move to <container>` (and `_drag`) hanging indefinitely when a target container is full, closed, or rejects the item
+      * Resolve unambiguous `GameObj.inv`/`GameObj.loot` destination containers before `move` so scripted containers use single-command `_drag`
+      * Fix `waitcastrt?` passing truthy integer `checkcastrt` instead of `checkcastrt > 0` to statusbar
+      * Fix `pause` referencing undefined `$stormfront` instead of `@stormfront`
+      * Escape recipient name in `giveitem` regex and handle declined/expired/failed offers instead of hanging
     1.2.0 (2026-01-11)
       * Add support for SELLABLE as an attribute.
         example:  ;foreach sellable=pawnshop in my cloak; get item; sell item
@@ -875,6 +881,10 @@ module ForeachScript
     :move => /^(f(?:ast)?)?(?:move|mv)\s+(?:(.+)\s+)?to\s+(.*)$/i,
   }
 
+  MOVE_FAIL_PATTERN ||= /won't fit in|is closed\.|cannot hold any more|You (?:can't|cannot) (?:put|drop)|Get what\?|I could not find what you were referring to\.|What were you referring to\?|You can't do that/i
+  MOVE_DRAG_RESULT ||= Regexp.union(/<(?:right|left)>Empty/, MOVE_FAIL_PATTERN)
+  MOVE_PUT_RESULT ||= Regexp.union(/<(?:right|left)>/, MOVE_FAIL_PATTERN)
+
   PREMIUM_LOCKER_CONTAINERS ||= {
     'armor stand'       => 'on',
     'weapon rack'       => 'on',
@@ -1404,6 +1414,30 @@ module ForeachScript
 
   def self.holding?(id)
     id == GameObj.right_hand.id or id == GameObj.left_hand.id
+  end
+
+  def self.resolve_move_target(where, cache)
+    return where if where.start_with?('#')
+    return cache[where] || where if cache.key?(where)
+    return where if where =~ /\A(?:my\s+)?(?:locker|ground|floor|disk)\z/i
+
+    my_only = !!(where =~ /\Amy\s+/i)
+    query = where.sub(/\Amy\s+/i, '').strip
+    return where if query.empty?
+
+    pattern = /\b#{Regexp.escape(query)}\b/i
+    candidates = GameObj.inv.select { |obj| obj.name =~ pattern || obj.noun.casecmp?(query) }
+    if candidates.empty? && !my_only
+      candidates = GameObj.loot.select { |obj| obj.name =~ pattern || obj.noun.casecmp?(query) }
+    end
+
+    if candidates.length == 1 && candidates.first.id
+      resolved = "##{candidates.first.id}"
+      cache[where] = resolved
+      return resolved
+    end
+
+    where
   end
 
   def self.find_sacks(base = 'lootsack')
@@ -1977,15 +2011,31 @@ module ForeachScript
               floor = (where =~ /^(?:ground|floor)$/i) ? true : false
               if what[0] == '#'
                 if floor
-                  zput("_drag #{what} drop", immediate)
-                  waitfor '<right>Empty', '<left>Empty' unless immediate
+                  if immediate
+                    put "_drag #{what} drop"
+                  else
+                    result = dothistimeout("_drag #{what} drop", 5, MOVE_DRAG_RESULT)
+                    if result.nil? || result =~ MOVE_FAIL_PATTERN
+                      detail = result ? result.gsub(/<[^>]+>/, '').strip : 'timed out'
+                      echo "Move failed: #{detail}"
+                      before_next = proc { waitrt? }
+                    end
+                  end
                   next
                 end
                 open_locker if where =~ /^locker$/i # Convenience
-                where = move_container_cache[where] if move_container_cache[where]
+                where = self.resolve_move_target(where, move_container_cache)
                 if where[0] == '#'
-                  zput("_drag #{what} #{where}", immediate)
-                  waitfor '<right>Empty', '<left>Empty' unless immediate
+                  if immediate
+                    put "_drag #{what} #{where}"
+                  else
+                    result = dothistimeout("_drag #{what} #{where}", 5, MOVE_DRAG_RESULT)
+                    if result.nil? || result =~ MOVE_FAIL_PATTERN
+                      detail = result ? result.gsub(/<[^>]+>/, '').strip : 'timed out'
+                      echo "Move failed: #{detail}"
+                      before_next = proc { waitrt? }
+                    end
+                  end
                   next
                 end
               end
@@ -1995,14 +2045,24 @@ module ForeachScript
               unless holding
                 zput(get_command, fast || immediate)
               end
-              zput(put_command, fast || immediate)
-              waitfor '<right>', '<left>'
-              next if floor
+              if immediate
+                put put_command
+                next if floor
+              else
+                result = dothistimeout(put_command, 5, MOVE_PUT_RESULT)
+                if result.nil? || result =~ MOVE_FAIL_PATTERN
+                  detail = result ? result.gsub(/<[^>]+>/, '').strip : 'timed out'
+                  echo "Move failed: #{detail}"
+                  before_next = proc { waitrt? }
+                  next
+                end
+                next if floor
 
-              unless where[0] == '#' or move_container_cache.include?(where)
-                nil until get =~ /^(?:(?:<.*>)?You (?:put|place|absent-mindedly drop|tuck|pop) (?:[^<]*)<a exist="(-?\d+).*?<\/a>.*<a exist="(-?\d+).*?<\/a)|<prompt/
-                # move_container_cache[where] = ($2 and (GameObj.inv.find{|x| x.id == $2} || GameObj.loot.find{|x| x.id == $2})) ? "##{$2}" : false
-                move_container_cache[where] = ($2 ? "##{$2}" : false)
+                unless where[0] == '#' or move_container_cache.include?(where)
+                  nil until get =~ /^(?:(?:<.*>)?You (?:put|place|absent-mindedly drop|tuck|pop) (?:[^<]*)<a exist="(-?\d+).*?<\/a>.*<a exist="(-?\d+).*?<\/a)|<prompt/
+                  # move_container_cache[where] = ($2 and (GameObj.inv.find{|x| x.id == $2} || GameObj.loot.find{|x| x.id == $2})) ? "##{$2}" : false
+                  move_container_cache[where] = ($2 ? "##{$2}" : false)
+                end
               end
             elsif command =~ /^wait(?:mana|mp) (-?\d+)$/
               before_next.call if before_next
@@ -2067,7 +2127,7 @@ module ForeachScript
               statusbar.status_until("Waiting for Cast RT") { waitcastrt }
             elsif command =~ /^waitcastrt\?$/i
               before_next = nil
-              statusbar.status_until("Waiting for Cast RT", checkcastrt) { waitcastrt? }
+              statusbar.status_until("Waiting for Cast RT", checkcastrt > 0) { waitcastrt? }
             elsif command =~ /^waitfor (.*)$/i
               script.want_downstream = true
               script.want_downstream_xml = false
@@ -2088,9 +2148,9 @@ module ForeachScript
             elsif command =~ /^pause$/i
               percent = (100.0 * processed_items / total_items).to_i
               msg = []
-              msg << '<output class="mono" />' if $stormfront
+              msg << '<output class="mono" />' if @stormfront
               msg << "[#{@script.name}: Pausing at #{self.item_detail(item)},  (#{processed_items + 1} of #{total_items}, #{percent}% complete)."
-              msg << '<output class="" />' if $stormfront
+              msg << '<output class="" />' if @stormfront
               puts msg.join("\n")
               statusbar.status_until("Paused") { pause_script }
               before_next = proc { waitrt? }
@@ -2101,8 +2161,11 @@ module ForeachScript
                 echo 'Give to whom?'
                 exit
               end
-              zput("give ##{item.id} to #{$1}", immediate)
-              statusbar.status_until("Waiting for #{$1}") { waitforre(/#{$1}<\/a> has accepted your offer/) }
+              recipient = $1
+              escaped = Regexp.escape(recipient)
+              give_rx = /#{escaped}<\/a> has accepted your offer|#{escaped}<\/a> has declined the offer|Your offer to .*?#{escaped}.*? has expired|What is it you're trying to give/i
+              zput("give ##{item.id} to #{recipient}", immediate)
+              statusbar.status_until("Waiting for #{recipient}") { waitforre(give_rx) }
             elsif command =~ /^return(?:\s+item)?$/i
               before_next.call if before_next
               before_next = nil
