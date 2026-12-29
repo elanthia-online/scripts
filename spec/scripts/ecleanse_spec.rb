@@ -699,7 +699,13 @@ RSpec.describe 'ecleanse disarm tracking' do
     end
 
     it 'exposes beseech_debuffs without relying on attributes stored in Ecleanse.data' do
-      expect(action.beseech_debuffs).to eq(%w[Curse Interference])
+      expect(action.beseech_debuffs).to eq(%w[Curse Interference Condemn])
+    end
+
+    it 'includes Condemn in both @debuffs and remove_magical dispellable_debuffs' do
+      expect(EcleanseSpec::SOURCE).to match(/@debuffs\s*=\s*\/.*Condemn.*\//)
+      rm_src = extract_lic_method(EcleanseSpec::SOURCE, 'remove_magical', source_path: EcleanseSpec::SOURCE_PATH)
+      expect(rm_src).to include('"Condemn"')
     end
 
     it 'matches the 1040 self-rally failure message in use_rally_1040' do
