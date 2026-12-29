@@ -16,8 +16,8 @@ module EcleanseSpec
   ACTION_METHODS = %w[
     recovery_enabled? record_disarm queue_recover disarm_list disarm_tracked? disarm_add disarm_remove
     disarm_remove_room disarm_remove_found spied_item same_item? disarm_report disarm_recover recovered? recover
-    beseech_debuffs beseech_backoff_until beseech_backoff_until= rally_backoff_until rally_backoff_until=
-    immobilized_event immobilized_event= stone_fist_event stone_fist_event=
+    telekinetic_recover beseech_debuffs beseech_backoff_until beseech_backoff_until= rally_backoff_until rally_backoff_until=
+    immobilized_event immobilized_event_seq immobilized_event= stone_fist_event stone_fist_event_seq stone_fist_event=
     beseech_ready? rally_1040_ready? use_beseech use_rally_1040 remove_web_bound remove_stun
   ].freeze
 
@@ -141,7 +141,7 @@ module EcleanseSpec
     module Ecleanse
       # Only what v2.3.6's Data had: it survives a script restart, so an upgrade
       # mid-session runs this code against a Data built by the older version.
-      Data = Struct.new(:settings, :recover_stuff, :recover_stuff_seq, :event_stack, :creature, :hive_trap_room)
+      Data = Struct.new(:settings, :recover_stuff, :recover_stuff_seq, :event_stack, :creature, :hive_trap_room, :dispel)
 
       class << self
         attr_accessor :data
@@ -699,13 +699,84 @@ RSpec.describe 'ecleanse disarm tracking' do
     end
 
     it 'exposes beseech_debuffs without relying on attributes stored in Ecleanse.data' do
-      expect(action.beseech_debuffs).to eq(%w[Curse Interference Condemn])
+      expect(action.beseech_debuffs).to eq(%w[Curse Interference])
     end
 
     it 'includes Condemn in both @debuffs and remove_magical dispellable_debuffs' do
       expect(EcleanseSpec::SOURCE).to match(/@debuffs\s*=\s*\/.*Condemn.*\//)
       rm_src = extract_lic_method(EcleanseSpec::SOURCE, 'remove_magical', source_path: EcleanseSpec::SOURCE_PATH)
       expect(rm_src).to include('"Condemn"')
+    end
+
+    it 'preserves a second bind arriving while remove_web_bound is still running' do
+      data.settings = { use_1635: true, use_stunned1040: false }
+      harness.known_spells = [1635]
+      harness.affordable_spells = [1635]
+      harness.replies = [
+        'Your petition to Voln has been heard and you feel a renewed freedom as a restricting force is abolished from you.',
+        'Your petition to Voln has been heard and you feel a renewed freedom as a restricting force is abolished from you.'
+      ]
+
+      action.immobilized_event = true
+      allow(action).to receive(:use_beseech).and_wrap_original do |orig, &blk|
+        res = orig.call(&blk)
+        # Simulate a second bind arriving right after the first beseech completes
+        action.immobilized_event = true if harness.commands.count('beseech') == 1
+        res
+      end
+
+      action.remove_web_bound
+      expect(action.immobilized_event).to be(true)
+
+      action.remove_web_bound
+      expect(action.immobilized_event).to be(false)
+      expect(harness.commands.count('beseech')).to eq(2)
+    end
+
+    describe 'telekinetic_recover exit guards' do
+      let(:dispel_spell) { double('Dispel', num: 119, affordable?: true) }
+
+      before(:each) do
+        data.settings = { recover_disarmed: false, recover_telekinetic: true }
+        data.dispel = dispel_spell
+        allow(EcleanseSpec::Harness::Ecleanse::Util).to receive(:able_to_cast).and_return(true)
+        allow(EcleanseSpec::Harness::Ecleanse::Util).to receive(:get_lines).and_return(['You glance down at your empty hands.'])
+      end
+
+      it 'stops immediately when Cast at what? is returned' do
+        allow(dispel_spell).to receive(:cast).with("at kut'zikokra").and_return('Cast at what?')
+        key = action.record_disarm("kut'zikokra", track: false, setting: :recover_telekinetic)
+
+        action.telekinetic_recover(key)
+        expect(dispel_spell).to have_received(:cast).once
+      end
+
+      it 'stops when the character dies or changes rooms' do
+        calls = 0
+        allow(dispel_spell).to receive(:cast) do
+          calls += 1
+          harness.current_room = EcleanseSpec::FakeRoom.new(99_999, ['[Elsewhere]']) if calls == 2
+          'You gesture.'
+        end
+        key = action.record_disarm("kut'zikokra", track: false, setting: :recover_telekinetic)
+
+        action.telekinetic_recover(key)
+        expect(calls).to eq(2)
+
+        harness.current_room = EcleanseSpec::FakeRoom.new(34_183, ['[Room]'])
+        harness.dead = true
+        key2 = action.record_disarm("kut'zikokra", track: false, setting: :recover_telekinetic)
+        expect(dispel_spell).to receive(:cast).never
+        action.telekinetic_recover(key2)
+      end
+
+      it 'caps retries at 15 attempts when recovery never succeeds' do
+        allow(dispel_spell).to receive(:cast).and_return('You gesture.')
+        key = action.record_disarm("kut'zikokra", track: false, setting: :recover_telekinetic)
+
+        action.telekinetic_recover(key)
+        expect(dispel_spell).to have_received(:cast).exactly(15).times
+      end
     end
 
     it 'matches the 1040 self-rally failure message in use_rally_1040' do
