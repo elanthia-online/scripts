@@ -14,7 +14,7 @@ module EcleanseSpec
   SOURCE = File.read(SOURCE_PATH)
 
   ACTION_METHODS = %w[
-    record_disarm queue_recover disarm_list disarm_tracked? disarm_add disarm_remove
+    recovery_enabled? record_disarm queue_recover disarm_list disarm_tracked? disarm_add disarm_remove
     disarm_remove_room disarm_remove_found spied_item same_item? disarm_report disarm_recover recovered? recover
     beseech_debuffs beseech_backoff_until beseech_backoff_until= rally_backoff_until rally_backoff_until=
     immobilized_event immobilized_event= stone_fist_event stone_fist_event=
@@ -709,6 +709,31 @@ RSpec.describe 'ecleanse disarm tracking' do
 
       expect('You attempt to call out with a rallying cry, but are unable to properly focus your thoughts.').to match(regex)
       expect('The air shimmers around you as you let loose with a rallying cry!').to match(regex)
+    end
+
+    it 'fires telekinetic and weapon-webbing recovery independently of physical recover_disarmed' do
+      data.settings = { recover_disarmed: false, recover_telekinetic: true, recover_weapon_webbing: true }
+
+      harness.downstream.call('Your <a exist="1" noun="katana">white ora katana</a> is knocked from your grasp!')
+      expect(data.event_stack).to eq([])
+
+      harness.downstream.call('Your <a exist="2" noun="kut\'zikokra">ethereal kut\'zikokra</a> tears free from your hands and floats threateningly in the air around you!')
+      expect(data.event_stack.map { |e| e[:event] }).to eq([:telekinetic_recover])
+      expect(data.recover_stuff.values.last[:noun]).to eq("kut'zikokra")
+
+      data.event_stack.clear
+      harness.downstream.call('The webbing entangles your <a exist="3" noun="katana">white ora katana</a>, rendering it useless!')
+      expect(data.event_stack.map { |e| e[:event] }).to eq([:recover_weapon_webbing])
+    end
+
+    it 'inherits recover_disarmed for legacy profiles missing split telekinetic/webbing keys' do
+      data.settings = { recover_disarmed: true }
+      expect(action.recovery_enabled?(:recover_telekinetic)).to be(true)
+      expect(action.recovery_enabled?(:recover_weapon_webbing)).to be(true)
+
+      data.settings = { recover_disarmed: true, recover_telekinetic: false }
+      expect(action.recovery_enabled?(:recover_telekinetic)).to be(false)
+      expect(action.recovery_enabled?(:recover_weapon_webbing)).to be(true)
     end
   end
 end
