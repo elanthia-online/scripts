@@ -16,9 +16,10 @@ module EcleanseSpec
   ACTION_METHODS = %w[
     recovery_enabled? record_disarm queue_recover disarm_list disarm_tracked? disarm_add disarm_remove
     disarm_remove_room disarm_remove_found spied_item same_item? disarm_report disarm_recover recovered? recover
-    telekinetic_recover beseech_debuffs beseech_backoff_until beseech_backoff_until= rally_backoff_until rally_backoff_until=
-    immobilized_event immobilized_event_seq immobilized_event= stone_fist_event stone_fist_event_seq stone_fist_event=
-    beseech_ready? rally_1040_ready? use_beseech use_rally_1040 remove_web_bound remove_stun
+    telekinetic_recover avoid_globe dispel_cloud beseech_debuffs beseech_backoff_until beseech_backoff_until=
+    rally_backoff_until rally_backoff_until= immobilized_event immobilized_event_seq immobilized_event=
+    stone_fist_event stone_fist_event_seq stone_fist_event= beseech_ready? rally_1040_ready? use_beseech
+    use_rally_1040 remove_web_bound remove_stun
   ].freeze
 
   ACTION_SRC = ACTION_METHODS.map { |name| extract_lic_method(SOURCE, name, source_path: SOURCE_PATH) }.join("\n")
@@ -30,7 +31,7 @@ module EcleanseSpec
   FakeRoom = Struct.new(:id, :title)
   FakeSpell = Struct.new(:num) do
     def known? = Harness.known_spells.include?(num)
-    def active? = false
+    def active? = Harness.active_spells.include?(num)
     def affordable? = Harness.affordable_spells.include?(num)
     def cast = Harness.commands << :"cast_#{num}"
   end
@@ -40,7 +41,8 @@ module EcleanseSpec
 
     class << self
       attr_accessor :held, :downstream_priority, :recover_regex, :current_room, :right_hand, :left_hand, :rooms, :replies, :commands, :notes, :downstream, :upstream, :dying, :dead,
-                    :known_spells, :affordable_spells, :stunned, :webbed, :bound, :sleeping, :silenced, :cutthroat, :debuffs, :stamina, :known_cmans, :available_feats
+                    :known_spells, :active_spells, :affordable_spells, :stunned, :webbed, :bound, :sleeping, :silenced, :cutthroat, :debuffs, :stamina, :known_cmans, :available_feats,
+                    :prepped_spell
     end
 
     def self.reset!
@@ -55,6 +57,7 @@ module EcleanseSpec
       self.dead = false
       self.held = []
       self.known_spells = []
+      self.active_spells = []
       self.affordable_spells = []
       self.stunned = false
       self.webbed = false
@@ -66,6 +69,7 @@ module EcleanseSpec
       self.stamina = 100
       self.known_cmans = []
       self.available_feats = []
+      self.prepped_spell = 'None'
       $fill_hands_actions = []
     end
 
@@ -141,7 +145,7 @@ module EcleanseSpec
     module Ecleanse
       # Only what v2.3.6's Data had: it survives a script restart, so an upgrade
       # mid-session runs this code against a Data built by the older version.
-      Data = Struct.new(:settings, :recover_stuff, :recover_stuff_seq, :event_stack, :creature, :hive_trap_room, :dispel)
+      Data = Struct.new(:settings, :recover_stuff, :recover_stuff_seq, :event_stack, :creature, :hive_trap_room, :dispel, :globe, :cloud, :breeze_wind, :target_regex, :bad_targets)
 
       class << self
         attr_accessor :data
@@ -193,6 +197,7 @@ module EcleanseSpec
         def self.checkbound = Harness.bound
         def self.checkroom(_name) = nil
         def self.checkhidden = false
+        def self.checkprep = Harness.prepped_spell
         def self.waitrt? = nil
         def self.waitcastrt? = nil
         def self.sleep(_secs) = nil
@@ -811,6 +816,35 @@ RSpec.describe 'ecleanse disarm tracking' do
       data.settings = { recover_disarmed: true, recover_telekinetic: false }
       expect(action.recovery_enabled?(:recover_telekinetic)).to be(false)
       expect(action.recovery_enabled?(:recover_weapon_webbing)).to be(true)
+    end
+
+    describe 'room-hazard dispels and Song of Peace (1011)' do
+      let(:dispel_spell) { double('Spell417', num: 417, affordable?: true) }
+      let(:globe) { Struct.new(:id, :name).new('584085169', 'unearthly silvery blue globe') }
+
+      before do
+        data.settings = { dispel_magic: true }
+        data.dispel = dispel_spell
+        data.globe = globe
+        data.bad_targets = []
+        allow(EcleanseSpec::Harness::Ecleanse::Util).to receive(:able_to_cast).and_return(true)
+      end
+
+      it 'skips avoid_globe while Song of Peace (1011) is active' do
+        harness.active_spells = [1011]
+        expect(dispel_spell).not_to receive(:cast)
+
+        action.avoid_globe
+        expect(harness.commands).to eq([])
+      end
+
+      it 'releases any leftover prepared spell when avoid_globe cast fails to consume it' do
+        allow(dispel_spell).to receive(:cast) { harness.prepped_spell = 'Elemental Dispel' }
+
+        action.avoid_globe
+        expect(dispel_spell).to have_received(:cast).with('at #584085169')
+        expect(harness.commands).to include('release')
+      end
     end
   end
 end
