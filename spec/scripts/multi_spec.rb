@@ -29,7 +29,7 @@ module MultiSpec
   # The bare Lich calls CustomMulti makes. Extended onto the module, so they
   # win over spec_helper's process-wide put/pause/waitrt? stand-ins.
   module Game
-    attr_accessor :sent, :said, :pauses, :replies, :buffer, :dead, :rt, :castrt, :clock, :xml_while_sending
+    attr_accessor :sent, :said, :pauses, :replies, :buffer, :dead, :rt, :castrt, :clock, :xml_while_sending, :server, :in_flight
 
     def reset!
       self.sent = []
@@ -41,11 +41,29 @@ module MultiSpec
       self.rt = self.castrt = 0
       self.clock = 0.0
       self.xml_while_sending = []
+      self.server = nil
+      self.in_flight = []
+    end
+
+    # Queues lines to arrive after a delay on the fake clock. An Integer is a
+    # roundtime: Lich learns of it only when it arrives, as from <roundTime>.
+    def deliver(delay, *lines)
+      lines.each { |line| in_flight << [clock + delay, line] }
+    end
+
+    def advance(seconds)
+      self.clock += seconds
+      due, self.in_flight = in_flight.partition { |at, _| at <= clock }
+      due.sort_by.with_index { |(at, _), i| [at, i] }.each do |_, line|
+        line.is_a?(Integer) ? self.rt = line : buffer << line
+      end
     end
 
     def put(cmd)
       sent << cmd
       xml_while_sending << Harness::Script.current.want_downstream_xml
+      return server.call(cmd) if server
+
       buffer.concat(replies[cmd].shift || ['Ok.', PROMPT])
     end
 
@@ -53,14 +71,20 @@ module MultiSpec
     def dead? = dead
     def checkrt = rt
     def checkcastrt = castrt
-    def waitrt? = (self.rt = 0)
+
+    def waitrt?
+      seconds = rt
+      self.rt = 0
+      advance(seconds)
+    end
+
     def waitcastrt? = (self.castrt = 0)
     def echo(msg) = said << msg
     def respond(msg = '') = said << msg
 
     def pause(seconds = 1)
       pauses << seconds
-      self.clock += seconds
+      advance(seconds)
     end
   end
 
@@ -107,6 +131,14 @@ RSpec.describe 'multi.lic' do
       expect(multi.parse_args('5,get jade')).to include(continue_on_missing: false, fast: false)
       expect(multi.parse_args('--continue --fast 5,get jade')).to include(count: 5, commands: ['get jade'], continue_on_missing: true, fast: true)
       expect(multi.parse_args('5,get jade --no-stop')).to include(commands: ['get jade'], continue_on_missing: true)
+    end
+
+    it 'reads a flag given as its own step, wherever it is' do
+      ['5,--continue,get jade', '--continue,5,get jade', '5,get jade,--continue', '5;--continue;get jade'].each do |raw|
+        expect(multi.parse_args(raw)).to include(count: 5, commands: ['get jade'], continue_on_missing: true)
+      end
+      expect(multi.parse_args('5,--fast,get jade')).to include(commands: ['get jade'], fast: true)
+      expect(multi.parse_args('5,say pre--fast')).to include(commands: ['say pre--fast'], fast: false)
     end
 
     it 'asks for help on empty input and the help words only' do
@@ -204,6 +236,12 @@ RSpec.describe 'multi.lic' do
       expect(multi.sent).to eq(['get jade'])
     end
 
+    it 'takes seconds, minutes and hours in a pause step' do
+      multi.run('1,pause 2s,pause 1.5m,sleep 1H')
+      expect(multi.pauses).to eq([2.0, 90.0, 3600.0])
+      expect(multi.sent).to be_empty
+    end
+
     it 'sends nothing when the character is dead' do
       multi.dead = true
       multi.run('3,get jade')
@@ -223,6 +261,81 @@ RSpec.describe 'multi.lic' do
       multi.run('--fast 2,get jade')
       expect(multi.sent).to eq(['get jade', 'get jade'])
       expect(multi.xml_while_sending).to eq([false, false])
+    end
+
+    it 'waits out roundtime from a --fast command once a pause has let the reply arrive' do
+      multi.server = ->(_cmd) { multi.deliver(0.1, 3, 'Roundtime: 3 sec.', prompt) }
+      multi.run('--fast 1,forage acantha,pause 1,stow acantha')
+      expect(multi.sent).to eq(['forage acantha', 'stow acantha'])
+      expect(multi.clock).to be_within(0.2).of(1 + 3)
+    end
+  end
+
+  describe 'a command refused after its wait has already ended' do
+    let(:refusal) { a_string_including("'stow acantha' may not have gone through") }
+
+    # Every reply takes 0.3s, and forage gives 3s of roundtime. A room line's
+    # prompt lands first and ends forage's wait, so stow is sent too early.
+    before do
+      allow(Time).to receive(:now) { Time.at(multi.clock) }
+      multi.server = lambda do |cmd|
+        case cmd
+        when 'forage acantha'
+          multi.deliver(0.05, 'Someone just arrived.', prompt)
+          multi.deliver(0.3, 3, 'Roundtime: 3 sec.', prompt)
+        when 'stow acantha'
+          multi.deliver(0.3, '...wait 3 seconds.', prompt)
+        else
+          multi.deliver(0.3, 'Ok.', prompt)
+        end
+      end
+    end
+
+    it 'is reported once, and not resent, when another command follows' do
+      multi.run('1,forage acantha,stow acantha,look')
+      expect(multi.sent).to eq(['forage acantha', 'stow acantha', 'look'])
+      expect(multi.said).to contain_exactly(refusal)
+    end
+
+    it 'is reported when it was the last command' do
+      multi.run('1,forage acantha,stow acantha')
+      expect(multi.said).to contain_exactly(refusal)
+    end
+
+    it 'is reported when a pause or a ;script follows' do
+      ['pause 1', ';eloot'].each do |step|
+        multi.said.clear
+        multi.run("1,forage acantha,stow acantha,#{step},look")
+        expect(multi.said).to contain_exactly(refusal)
+      end
+    end
+  end
+
+  describe 'refusal warnings' do
+    it 'reports a command refused again after its retry' do
+      multi.replies['get jade'] = [['...wait 1 seconds.', prompt], ['...wait 1 seconds.', prompt]]
+      multi.run('1,get jade,look')
+      expect(multi.sent).to eq(['get jade', 'get jade', 'look'])
+      expect(multi.said).to contain_exactly(a_string_including("'get jade' may not have gone through"))
+    end
+
+    it 'says nothing when the retry goes through, even with a second copy of the line buffered' do
+      multi.replies['get jade'] = [['...wait 1 seconds.', prompt, '...wait 1 seconds.']]
+      multi.run('1,get jade,look')
+      expect(multi.said).to be_empty
+    end
+
+    it "ignores roundtime messages from a ;script step's own commands" do
+      allow(script).to receive(:run) { multi.buffer.push('...wait 2 seconds.', prompt) }
+      multi.run('1,get gem,;eloot,stow gem')
+      expect(multi.sent).to eq(['get gem', 'stow gem'])
+      expect(multi.said).to be_empty
+    end
+
+    it 'ignores roundtime messages from before it started' do
+      multi.buffer.push('...wait 2 seconds.', prompt)
+      multi.run('1,get jade')
+      expect(multi.said).to be_empty
     end
   end
 end

@@ -18,11 +18,18 @@
 
   Flags:
     --continue, --no-stop  Keep iterating even if a step reports a missing item
-    --fast                 Use raw put without waiting for <prompt between steps
+    --fast                 Send each command without waiting for the
+                           game's answer. Roundtime from the command just sent
+                           is not waited out; add a pause step after it
     help, -h, --help       Show usage
 
+  Steps that are not sent to the game:
+    ;script args           Run a script and wait for it to finish
+    pause N, sleep N       Wait N seconds (or 1m, 1h)
+    waitrt, waitcastrt     Wait out roundtime or cast roundtime
+
         author: elanthia-online
-  contributors: Luxelle, Xanlin
+  contributors: Luxelle, Xanlin, HebrewToYou
           game: gs
           tags: utility, multifput, repeat, repeating, buy, sell, multiple commands
       required: Lich >= 5.19.0
@@ -31,10 +38,11 @@
 
   changelog:
     2.0.0 (2026-12-29)
-      Moved to Elanthia-Online; originally written by Luxelle
+      Moved to Elanthia-Online; originally written by Luxelle, updated by HebrewToYou
       Waits for roundtime and for the game to answer before sending the next command
       Stops early when an item runs out (use --continue to keep going) or if you die
       Added pause/sleep steps, --continue and --fast
+      Warns when a command may have been refused because of roundtime
     1.1.0 (2018-07-09)
       Prettied up ;multi help
     1.0.0 (2018-07-09)
@@ -42,12 +50,14 @@
 =end
 
 module CustomMulti
-  %i[PROMPT_TIMEOUT RT_CUSHION WAIT_RX MISSING_RX].each { |name| remove_const(name) if const_defined?(name, false) }
+  %i[PROMPT_TIMEOUT RT_CUSHION WAIT_RX MISSING_RX PAUSE_RX PAUSE_UNITS].each { |name| remove_const(name) if const_defined?(name, false) }
 
   PROMPT_TIMEOUT = 5.0
   RT_CUSHION     = 0.15
   WAIT_RX        = /\A(?:\.\.\.wait|Wait) (\d+) sec/i
   MISSING_RX     = /\A(?:Get what\?|Sell what\?|Give what\?|Drop what\?|Put what\?|Stow what\?|I could not find what you were referring to\.|What were you referring to\?|What were you trying to stow\?)/i
+  PAUSE_RX       = /\A(?:pause|sleep)\s+(\d+(?:\.\d+)?)([smh]?)\z/i
+  PAUSE_UNITS    = { "" => 1, "s" => 1, "m" => 60, "h" => 3600 }.freeze
 
   module_function
 
@@ -62,7 +72,12 @@ module CustomMulti
     respond "    ;multi 4,forage acantha,pause 1,stow acantha"
     respond "  Flags:"
     respond "    --continue, --no-stop  Do not stop early on 'Get what?' / 'could not find'"
-    respond "    --fast                 Skip waiting for <prompt between commands"
+    respond "    --fast                 Do not wait for the game's answer. Roundtime from the command"
+    respond "                           just sent is not waited out; add a pause step after it"
+    respond "  Steps that are not sent to the game:"
+    respond "    ;script args           Run a script and wait for it to finish"
+    respond "    pause N, sleep N       Wait N seconds (or 1m, 1h)"
+    respond "    waitrt, waitcastrt     Wait out roundtime or cast roundtime"
     respond ""
   end
 
@@ -84,11 +99,12 @@ module CustomMulti
     continue_on_missing = false
     fast = false
 
-    # Extract leading or space-separated flags before parsing comma/semicolon list.
-    str = str.gsub(/(?:\A|\s)(--continue|--no-stop)(?=\s|,|;|\z)/i) {
+    # Extract flags before parsing the comma/semicolon list. A flag may lead,
+    # follow a command, or be a step of its own.
+    str = str.gsub(/\s*(?<![^\s,;])(?:--continue|--no-stop)(?=[\s,;]|\z)/i) {
       continue_on_missing = true
       ""
-    }.gsub(/(?:\A|\s)(--fast)(?=\s|,|;|\z)/i) {
+    }.gsub(/\s*(?<![^\s,;])--fast(?=[\s,;]|\z)/i) {
       fast = true
       ""
     }.strip
@@ -117,6 +133,23 @@ module CustomMulti
     }
   end
 
+  # Empties the buffer. A "...wait" in it means the last command sent was
+  # refused after its wait had already ended on some other prompt. That is only
+  # reported, never resent: the line could answer a command the player typed,
+  # and repeating something like GIVE would hand over a second item.
+  def drain_buffer!
+    refused = false
+    while (line = get?)
+      refused = true if strip_xml(line) =~ WAIT_RX
+    end
+    warn_refused(@last_sent) if refused && @last_sent
+    @last_sent = nil
+  end
+
+  def warn_refused(cmd)
+    echo "Warning: '#{cmd}' may not have gone through (the game answered \"...wait\")."
+  end
+
   # Sends a command and waits for the game's next <prompt tag, so LNet lines
   # (which carry no prompt) cannot desync the command sequence. Retries once on
   # "...wait N seconds." and returns :missing if the server reports no item.
@@ -126,7 +159,6 @@ module CustomMulti
 
     if fast
       put cmd
-      wait_for_rt!
       return :ok
     end
 
@@ -134,9 +166,10 @@ module CustomMulti
     loop {
       attempts += 1
       # Drain any stale buffered lines before issuing the command.
-      while get?; end
+      drain_buffer!
 
       put cmd
+      @last_sent = cmd
       deadline = Time.now + PROMPT_TIMEOUT
       saw_wait = false
       saw_missing = false
@@ -161,9 +194,13 @@ module CustomMulti
       wait_for_rt!
       return :dead if dead?
 
-      if saw_wait && attempts < 2
-        pause 0.25
-        next
+      if saw_wait
+        @last_sent = nil # already handled here, so the next drain must not report it
+        if attempts < 2
+          pause 0.25
+          next
+        end
+        warn_refused(cmd)
       end
 
       return :missing if saw_missing && !continue_on_missing
@@ -180,11 +217,14 @@ module CustomMulti
       script_name, script_args = step[1..].strip.split(/\s+/, 2)
       return :ok if script_name.nil? || script_name.empty?
 
+      # Settle the last command first: "...wait" lines that arrive while the
+      # script runs belong to its commands.
+      drain_buffer!
       Script.run(script_name, script_args.to_s)
       wait_for_rt!
       :ok
-    elsif step =~ /\A(?:pause|sleep)\s+(\d+(?:\.\d+)?)\z/i
-      pause Regexp.last_match(1).to_f
+    elsif (match = PAUSE_RX.match(step))
+      pause match[1].to_f * PAUSE_UNITS[match[2].downcase]
       :ok
     elsif step =~ /\Awaitrt\??\z/i
       waitrt?
@@ -212,6 +252,7 @@ module CustomMulti
       return
     end
 
+    @last_sent = nil
     prev_xml = Script.current.want_downstream_xml
     Script.current.want_downstream_xml = true unless parsed[:fast]
 
@@ -232,6 +273,7 @@ module CustomMulti
           end
         end
       end
+      drain_buffer!
     ensure
       Script.current.want_downstream_xml = prev_xml
     end
