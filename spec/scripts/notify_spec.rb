@@ -1,0 +1,215 @@
+# frozen_string_literal: true
+
+require_relative '../spec_helper'
+
+module NotifySpec
+  SOURCE_PATH = find_lic_source('notify.lic', from: __dir__)
+  SOURCE = File.read(SOURCE_PATH).gsub("\r\n", "\n")
+  PRELUDE_SRC = extract_from_source(
+    SOURCE,
+    /^class ::String\n.*?^class ::Hash\n.*?^end\n/m,
+    label: 'core extensions',
+    source_path: SOURCE_PATH
+  )
+  MODULE_SRC = extract_from_source(
+    SOURCE,
+    /^module Notify\n.*?^end\n(?=\nif Script\.current)/m,
+    label: 'module Notify',
+    source_path: SOURCE_PATH
+  )
+end
+
+RSpec.describe 'notify.lic' do
+  before(:all) do
+    require 'os'
+    require 'ostruct'
+    require 'socket'
+    require 'json'
+
+    eval(NotifySpec::PRELUDE_SRC, TOPLEVEL_BINDING, NotifySpec::SOURCE_PATH)
+    Object.send(:remove_const, :Notify) if defined?(Notify)
+    eval(NotifySpec::MODULE_SRC, TOPLEVEL_BINDING, NotifySpec::SOURCE_PATH)
+  end
+
+  before(:each) do
+    stub_const('Settings', {})
+    allow(Settings).to receive(:save)
+  end
+
+  describe '.pango_escape' do
+    it 'escapes ampersands and angle brackets for freedesktop markup daemons' do
+      expect(Notify.pango_escape('A & B <3 > all')).to eq('A &amp; B &lt;3 &gt; all')
+    end
+
+    it 'handles nil safely' do
+      expect(Notify.pango_escape(nil)).to eq('')
+    end
+  end
+
+  describe 'Linux urgency, icon, and category mapping' do
+    it 'maps danger and gm to critical urgency' do
+      expect(Notify.linux_urgency('danger')).to eq('critical')
+      expect(Notify.linux_urgency('gm')).to eq('critical')
+    end
+
+    it 'maps sale and announcement to low urgency and messages to normal' do
+      expect(Notify.linux_urgency(:sale)).to eq('low')
+      expect(Notify.linux_urgency('announcement')).to eq('low')
+      expect(Notify.linux_urgency('whisper')).to eq('normal')
+      expect(Notify.linux_urgency('lnet')).to eq('normal')
+    end
+
+    it 'selects contextual freedesktop icons and categories' do
+      expect(Notify.linux_icon('danger')).to eq('dialog-warning')
+      expect(Notify.linux_category('danger')).to eq('im.error')
+      expect(Notify.linux_icon('gm')).to eq('dialog-information')
+      expect(Notify.linux_category('gm')).to eq('im.received')
+      expect(Notify.linux_icon('whisper')).to eq(Notify::ICON)
+      expect(Notify.linux_category('whisper')).to eq('im.received')
+      expect(Notify.linux_category('announcement')).to be_nil
+    end
+  end
+
+  describe '.show_linux' do
+    before(:each) do
+      allow(Notify).to receive(:which).with(Notify::NOTIFY_SEND).and_return('/usr/bin/notify-send')
+    end
+
+    it 'passes -- option guard, Pango-escaped body, expire-time, and plays sound when unmuted' do
+      allow(Notify).to receive(:muted?).and_return(false)
+      allow(Notify).to receive(:play_linux_sound).with('normal').and_return(true)
+
+      expect(Notify).to receive(:system).with(
+        'notify-send',
+        "--icon=#{Notify::ICON}",
+        "--app-name=#{Notify::APP_NAME}",
+        '--urgency=normal',
+        '--category=im.received',
+        '--expire-time=3000',
+        '--hint=boolean:suppress-sound:true',
+        '--',
+        '-Title',
+        '-Body &amp; &lt;tag&gt;'
+      )
+
+      Notify.show_linux('-Title', '-Body & <tag>', type: 'lnet')
+    end
+
+    it 'omits expire-time for critical notifications and uses dialog-warning sound hint on fallback' do
+      allow(Notify).to receive(:muted?).and_return(false)
+      allow(Notify).to receive(:play_linux_sound).with('critical').and_return(false)
+
+      expect(Notify).to receive(:system).with(
+        'notify-send',
+        '--icon=dialog-warning',
+        "--app-name=#{Notify::APP_NAME}",
+        '--urgency=critical',
+        '--category=im.error',
+        '--hint=string:sound-name:dialog-warning',
+        '--',
+        'notify => Nodyre [danger]',
+        'Nodyre has been stunned!'
+      )
+
+      Notify.show_linux('notify => Nodyre [danger]', 'Nodyre has been stunned!', type: 'danger')
+    end
+
+    it 'suppresses sound and skips audio playback when muted' do
+      allow(Notify).to receive(:muted?).and_return(true)
+      expect(Notify).not_to receive(:play_linux_sound)
+
+      expect(Notify).to receive(:system).with(
+        'notify-send',
+        "--icon=#{Notify::ICON}",
+        "--app-name=#{Notify::APP_NAME}",
+        '--urgency=normal',
+        '--category=im.received',
+        '--expire-time=3000',
+        '--hint=boolean:suppress-sound:true',
+        '--',
+        'Someone => Dayzed [whisper]',
+        'hello'
+      )
+
+      Notify.show_linux('Someone => Dayzed [whisper]', 'hello', type: 'whisper')
+    end
+  end
+
+  describe '.fmt_message' do
+    it 'parses stripped whisper, speech, GM, lnet, ESP, and announcement lines' do
+      whisper = Notify.fmt_message('Dayzed', 'Nodyre whispers, "ready?"')
+      expect(whisper.from).to eq('Nodyre')
+      expect(whisper.type).to eq('whisper:ic')
+      expect(whisper.body).to eq('ready?')
+
+      esp = Notify.fmt_message('Dayzed', '[Focused] Nodyre thinks, "heading back"')
+      expect(esp.from).to eq('Nodyre')
+      expect(esp.type).to eq('esp')
+      expect(esp.body).to eq('heading back')
+
+      gm = Notify.fmt_message('Dayzed', 'SEND[Estild] Hello there')
+      expect(gm.from).to eq('Estild')
+      expect(gm.type).to eq('gm')
+      expect(gm.body).to eq('Hello there')
+
+      ann = Notify.fmt_message('Dayzed', '<pushStream id="announcements"/>Server reboot in 5 &amp; counting<popStream/>')
+      expect(ann.from).to eq('Announcement')
+      expect(ann.type).to eq('announcement')
+      expect(ann.body).to eq('Server reboot in 5 & counting')
+    end
+  end
+
+  describe '.should_inform_user?' do
+    let(:char_mod) { double('Char', name: 'Nodyre', percent_health: 100) }
+    let(:status_mod) { double('Status', stunned?: false) }
+    let(:room_mod) { double('Room', current: double('CurrentRoom', id: 3365)) }
+
+    before(:each) do
+      stub_const('Char', char_mod)
+      stub_const('Status', status_mod)
+      stub_const('Room', room_mod)
+      allow(Notify).to receive(:dead?).and_return(false)
+      allow(Notify).to receive(:percenthealth).and_return(55)
+    end
+
+    it 'reports death first' do
+      allow(Notify).to receive(:dead?).and_return(true)
+      expect(Notify.should_inform_user?).to eq('Nodyre has died!')
+    end
+
+    it 'reports stun outside training areas and handles nil Room.current' do
+      allow(status_mod).to receive(:stunned?).and_return(true)
+      allow(room_mod).to receive(:current).and_return(nil)
+      expect(Notify.should_inform_user?).to eq('Nodyre has been stunned!')
+    end
+
+    it 'suppresses stun inside Dark Chamber training area' do
+      allow(status_mod).to receive(:stunned?).and_return(true)
+      allow(room_mod).to receive(:current).and_return(double('Room', id: 16_994))
+      expect(Notify.should_inform_user?).to eq(false)
+    end
+
+    it 'reports low health below 70%' do
+      allow(char_mod).to receive(:percent_health).and_return(55)
+      expect(Notify.should_inform_user?).to eq("Nodyre's health is at 55%")
+    end
+  end
+
+  describe '.fork' do
+    it 'runs without raising on initial nil ttl and triggers danger notification' do
+      received = []
+      allow(Notify).to receive(:should_inform_user?).and_return('Nodyre has been stunned!', false)
+      allow(Notify).to receive(:notify) { |msg| received << msg }
+
+      thread = Notify.fork
+      sleep 0.35
+      expect(thread).to be_alive
+      thread.kill
+      thread.join(1)
+
+      expect(received.size).to eq(1)
+      expect(received.first[:type]).to eq('danger')
+      expect(received.first[:body]).to eq('Nodyre has been stunned!')
+    end
+  end
+end
