@@ -114,6 +114,35 @@ RSpec.describe 'notify.lic' do
       Notify.show_linux('notify => Nodyre [danger]', 'Nodyre has been stunned!', type: 'danger')
     end
 
+    it 'sends repeat danger alerts at normal urgency with expire-time when pin is false' do
+      allow(Notify).to receive(:muted?).and_return(false)
+      allow(Notify).to receive(:play_linux_sound).with('normal').and_return(true)
+
+      expect(Notify).to receive(:system).with(
+        'notify-send',
+        '--icon=dialog-warning',
+        "--app-name=#{Notify::APP_NAME}",
+        '--urgency=normal',
+        '--category=im.error',
+        '--expire-time=3000',
+        '--hint=boolean:suppress-sound:true',
+        '--',
+        'notify => Nodyre [danger]',
+        'Nodyre has died!'
+      )
+
+      Notify.show_linux('notify => Nodyre [danger]', 'Nodyre has died!', type: 'danger', pin: false)
+    end
+
+    it 'does not write duration into a calling script Settings hash' do
+      caller_settings = { mine: 1, duration: 15 }
+      stub_const('Settings', caller_settings)
+      stub_const('Script', double('Script', current: double('Cur', name: 'caller_script', vars: [])))
+
+      expect(Notify.duration).to eq(3000)
+      expect(caller_settings).to eq({ mine: 1, duration: 15 })
+    end
+
     it 'suppresses sound and skips audio playback when muted' do
       allow(Notify).to receive(:muted?).and_return(true)
       expect(Notify).not_to receive(:play_linux_sound)
@@ -196,37 +225,53 @@ RSpec.describe 'notify.lic' do
   end
 
   describe '.fork' do
-    it 'runs without raising on initial nil ttl and triggers danger notification' do
+    it 'pins only the first danger alert of a lasting incident and resets after recovery' do
       received = []
-      allow(Notify).to receive(:should_inform_user?).and_return('Nodyre has been stunned!', false)
+      stub_const('Notify::TIMEOUT', 0.1)
+      allow(Notify).to receive(:should_inform_user?).and_return(
+        'Nodyre has died!',
+        'Nodyre has died!',
+        false,
+        'Nodyre has been stunned!',
+        false
+      )
       allow(Notify).to receive(:notify) { |msg| received << msg }
 
       thread = Notify.fork
-      sleep 0.35
+      sleep 0.9
       expect(thread).to be_alive
       thread.kill
       thread.join(1)
 
-      expect(received.size).to eq(1)
-      expect(received.first[:type]).to eq('danger')
-      expect(received.first[:body]).to eq('Nodyre has been stunned!')
+      expect(received.map { |m| [m[:body], m[:pin]] }).to eq([
+                                                               ['Nodyre has died!', true],
+                                                               ['Nodyre has died!', false],
+                                                               ['Nodyre has been stunned!', true]
+                                                             ])
     end
   end
 
   describe 'Sink.read disconnect handling' do
-    it 'handles peer connection reset silently and marks Sink closed for immediate reconnect' do
+    it 'handles peer connection reset silently and only closes its own socket handle' do
       stub_const('Script', double('Script', current: double('Cur', name: 'notify', vars: [])))
-      fake_socket = double('Socket', closed?: false)
-      allow(fake_socket).to receive(:gets).and_raise(Errno::ECONNRESET)
-      allow(fake_socket).to receive(:close)
+      old_socket = double('OldSocket', closed?: false)
+      new_socket = double('NewSocket', closed?: false)
+      allow(old_socket).to receive(:gets) do
+        # Simulate relink replacing @@socket before old reader exits
+        Notify::Sink.class_variable_set(:@@socket, new_socket)
+        raise Errno::ECONNRESET
+      end
+      expect(old_socket).to receive(:close)
+      expect(new_socket).not_to receive(:close)
       expect(Notify::Log).not_to receive(:bold)
 
-      Notify::Sink.class_variable_set(:@@socket, fake_socket)
+      Notify::Sink.class_variable_set(:@@socket, old_socket)
       Notify::Sink.class_variable_set(:@@keepalive, Time.now)
-      reader = Notify::Sink.read
+      reader = Notify::Sink.read(old_socket)
       reader.join(1)
 
-      expect(Notify::Sink.closed?).to be(true)
+      expect(Notify::Sink.class_variable_get(:@@socket)).to equal(new_socket)
+      expect(Notify::Sink.closed?).to be(false)
     end
   end
 end

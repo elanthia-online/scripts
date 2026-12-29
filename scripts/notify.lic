@@ -59,15 +59,17 @@
     7-22-2026 add notifications for Focused ESP thoughts
               (e.g. [Focused] Name thinks, "...")
     7-30-2026 fix typo for COOLDOWN defined to defined?
-    12-29-2026 fix danger watcher thread crashing on nil ttl and before_dying
-              deadlock (.join.kill -> .kill); strip XML before sending
-              non-announcement lines to the server so XML-wrapped whispers,
-              speech, GM, ESP, and lnet lines match in fmt_message; add explicit
-              dead? alert and clean Server/Sink thread teardown; improve Linux
-              notify-send support (urgency levels, contextual icons/categories,
-              expire-time, Pango markup escaping, `--` option guard, working
-              mute/unmute, and non-blocking freedesktop sound playback via
-              paplay/pw-play); add `;notify test [danger]` subcommand
+    12-29-2026 skip raw XML duplicate lines for non-announcement messages so
+              whispers/sales do not emit raw `<a exist=...>` markup or double
+              toasts when 5+ senders talk within the cooldown window; guard nil
+              ttl and before_dying thread cleanup; add explicit dead? alert and
+              pin only the first critical toast per danger incident; capture
+              per-thread sockets in Sink.read/ping and handle peer disconnects
+              cleanly; avoid writing duration into calling scripts' Settings;
+              improve Linux notify-send support (urgency levels, contextual
+              icons/categories, expire-time, Pango markup escaping, `--` option
+              guard, working mute/unmute, and non-blocking freedesktop sound
+              playback via paplay/pw-play); add `;notify test [danger]`
 
 =end
 require "os"
@@ -360,15 +362,16 @@ module Notify
     def self.link()
       close()
       @@keepalive = Time.now
-      @@socket = TCPSocket.open(Server::HOST, Server::PORT)
-      @@reader = Sink.read()
-      @@ping   = Sink.ping()
+      socket = TCPSocket.open(Server::HOST, Server::PORT)
+      @@socket = socket
+      @@reader = Sink.read(socket)
+      @@ping   = Sink.ping(socket)
       self
     end
 
-    def self.read()
+    def self.read(socket = @@socket)
       Thread.new do
-        while @@socket && !@@socket.closed? && (from_server = @@socket.gets)
+        while socket && !socket.closed? && (from_server = socket.gets)
           begin
             Log.out(JSON.parse(from_server))
             Sink.consume(*JSON.parse(from_server))
@@ -383,11 +386,11 @@ module Notify
         Log.out(exception, label: :error)
       ensure
         begin
-          @@socket&.close unless @@socket&.closed?
+          socket&.close unless socket&.closed?
         rescue StandardError
           nil
         end
-        @@socket = nil
+        @@socket = nil if @@socket.equal?(socket)
       end
     end
 
@@ -422,11 +425,11 @@ module Notify
       self
     end
 
-    def self.ping()
+    def self.ping(socket = @@socket)
       Thread.new do
         loop do
-          break if @@socket.nil? || @@socket.closed?
-          @@socket << ["ping"].to_json + "\n"
+          break if socket.nil? || socket.closed?
+          socket << ["ping"].to_json + "\n"
           sleep(5)
         end
       rescue StandardError
@@ -470,6 +473,7 @@ module Notify
   LINUX_SOUNDS_DIR    = "/usr/share/sounds/freedesktop/stereo" unless defined?(Notify::LINUX_SOUNDS_DIR)
   LINUX_AUDIO_PLAYERS = %w[paplay pw-play].freeze unless defined?(Notify::LINUX_AUDIO_PLAYERS)
   ICON                = "mail-send-receive" unless defined?(Notify::ICON)
+  DEFAULT_DURATION    = 3000 unless defined?(Notify::DEFAULT_DURATION) # milliseconds
   TIMEOUT             = 30 unless defined?(Notify::TIMEOUT) # seconds
   COOLDOWN            = Cooldown.new unless defined?(Notify::COOLDOWN)
   TRAINING_AREAS      = [16994] unless defined?(Notify::TRAINING_AREAS)
@@ -521,7 +525,7 @@ module Notify
     elsif OS.mac?
       show_mac(heading, body)
     elsif OS.linux?
-      show_linux(heading, body, type: message.type)
+      show_linux(heading, body, type: message.type, pin: message.pin)
     end
   rescue StandardError => exception
     Log.out(exception, label: :notify)
@@ -602,10 +606,11 @@ module Notify
     false
   end
 
-  def self.show_linux(title, body, type: nil)
+  def self.show_linux(title, body, type: nil, pin: nil)
     return unless which(NOTIFY_SEND)
 
     urgency = linux_urgency(type)
+    urgency = "normal" if urgency == "critical" && pin == false
     args = [
       NOTIFY_SEND,
       "--icon=#{linux_icon(type)}",
@@ -694,12 +699,16 @@ module Notify
   end
 
   def self.duration=(milliseconds)
-    Settings[:duration] = milliseconds
+    Settings[:notify_duration] = milliseconds
     Settings.save
   end
 
   def self.duration
-    Settings[:duration] ||= 3000
+    val = Settings[:notify_duration]
+    if val.nil? && defined?(Script) && Script.respond_to?(:current) && Script.current&.name == "notify"
+      val = Settings[:duration]
+    end
+    val.is_a?(Numeric) && val > 0 ? val.to_i : DEFAULT_DURATION
   end
 
   def self.ignore(*chars)
@@ -748,6 +757,10 @@ module Notify
         payload = line
       else
         stripped = Lich::Util::TextStripper.strip_xml(line).strip
+        # With want_downstream_xml enabled, Lich delivers both the raw XML line
+        # and its stripped plain copy; skip the raw XML copy so each game line
+        # produces a single toast without raw markup or duplicate sends.
+        next if stripped != line.strip
         next unless stripped =~ MESSAGE_PATTERN
         payload = stripped
       end
@@ -816,18 +829,25 @@ module Notify
   def self.fork()
     @@background = Thread.new {
       ttl = nil
+      in_danger = false
       loop {
         sleep 0.15
+        message = should_inform_user?
+        unless message
+          in_danger = false
+          next
+        end
         ttl = nil if ttl && ttl < Time.now - TIMEOUT
         next unless ttl.nil?
-        if (message = should_inform_user?)
-          ttl = Time.now
-          notify(
-            from: "notify",
-            type: "danger",
-            body: message,
-          )
-        end
+
+        ttl = Time.now
+        notify(
+          from: "notify",
+          type: "danger",
+          body: message,
+          pin: !in_danger,
+        )
+        in_danger = true
       }
     }
   end
