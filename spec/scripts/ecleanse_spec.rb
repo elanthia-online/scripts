@@ -633,7 +633,8 @@ RSpec.describe 'ecleanse disarm tracking' do
         '<indicator id="IconKNEELING" visible="y"/>You drop to your knees in utter despair!  Overcome by the foul stench of pure evil emanating from a skeletal dreadsteed, your arms fall slack at your sides and feel your limbs slipping away as an utter and complete fear seizes a suffocating control of your mind and body!',
         '<indicator id="IconWEBBED" visible="y"/>Suddenly, a carefully concealed net springs up from the floor, completely entangling you!',
         'Suddenly, a carefully concealed net springs up from the ground, completely entangling you!',
-        'An unseen force envelops you, restricting all movement.'
+        'An unseen force envelops you, restricting all movement.',
+        '<indicator id="IconSTANDING" visible="y"/>Your muscles seize spasmodically as dread overwhelms you!'
       ]
 
       lines.each do |line|
@@ -643,6 +644,9 @@ RSpec.describe 'ecleanse disarm tracking' do
         expect(data.event_stack).to eq([:remove_web_bound]), "expected match for #{line}"
         expect(action.immobilized_event).to be(true)
       end
+
+      harness.downstream.call('<pushBold/>The restricting force enveloping you fades away.')
+      expect(action.immobilized_event).to be(false)
     end
 
     it 'tracks Stone Fist grip separately so Berserk and Escape Artist do not fire on it' do
