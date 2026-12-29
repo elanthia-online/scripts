@@ -16,10 +16,10 @@ module EcleanseSpec
   ACTION_METHODS = %w[
     recovery_enabled? record_disarm queue_recover disarm_list disarm_tracked? disarm_add disarm_remove
     disarm_remove_room disarm_remove_found spied_item same_item? disarm_report disarm_recover recovered? recover
-    telekinetic_recover avoid_globe dispel_cloud beseech_debuffs beseech_backoff_until beseech_backoff_until=
-    rally_backoff_until rally_backoff_until= immobilized_event immobilized_event_seq immobilized_event=
-    stone_fist_event stone_fist_event_seq stone_fist_event= beseech_ready? rally_1040_ready? use_beseech
-    use_rally_1040 remove_web_bound remove_stun
+    telekinetic_recover avoid_webs avoid_globe avoid_runestone dispel_cloud beseech_debuffs beseech_backoff_until
+    beseech_backoff_until= rally_backoff_until rally_backoff_until= immobilized_event immobilized_event_seq
+    immobilized_event= stone_fist_event stone_fist_event_seq stone_fist_event= beseech_ready? rally_1040_ready?
+    use_beseech use_rally_1040 remove_web_bound remove_stun
   ].freeze
 
   ACTION_SRC = ACTION_METHODS.map { |name| extract_lic_method(SOURCE, name, source_path: SOURCE_PATH) }.join("\n")
@@ -145,7 +145,7 @@ module EcleanseSpec
     module Ecleanse
       # Only what v2.3.6's Data had: it survives a script restart, so an upgrade
       # mid-session runs this code against a Data built by the older version.
-      Data = Struct.new(:settings, :recover_stuff, :recover_stuff_seq, :event_stack, :creature, :hive_trap_room, :dispel, :globe, :cloud, :breeze_wind, :target_regex, :bad_targets)
+      Data = Struct.new(:settings, :recover_stuff, :recover_stuff_seq, :event_stack, :creature, :hive_trap_room, :dispel, :webs, :web, :globe, :runestone, :cloud, :breeze_wind, :target_regex, :bad_targets)
 
       class << self
         attr_accessor :data
@@ -820,29 +820,69 @@ RSpec.describe 'ecleanse disarm tracking' do
 
     describe 'room-hazard dispels and Song of Peace (1011)' do
       let(:dispel_spell) { double('Spell417', num: 417, affordable?: true) }
-      let(:globe) { Struct.new(:id, :name).new('584085169', 'unearthly silvery blue globe') }
+      let(:web_spell) { double('Spell209', num: 209, affordable?: true) }
+      let(:breeze_spell) { double('Spell612', num: 612, affordable?: true) }
+      let(:target_ok) { 'Suspecting that someone is the origin of the hazard, you turn your attention towards it!' }
 
       before do
-        data.settings = { dispel_magic: true }
+        data.settings = { dispel_magic: true, avoid_webs: true, break_runestone: true }
         data.dispel = dispel_spell
-        data.globe = globe
+        data.webs = web_spell
+        data.breeze_wind = breeze_spell
+        data.web = Struct.new(:id, :name).new('101', 'sticky web')
+        data.globe = Struct.new(:id, :name).new('584085169', 'unearthly silvery blue globe')
+        data.runestone = Struct.new(:id, :name).new('202', 'pale hovering runestone')
+        data.cloud = Struct.new(:id, :name).new('303', 'boiling acid cloud')
+        data.target_regex = /Suspecting that/
         data.bad_targets = []
         allow(EcleanseSpec::Harness::Ecleanse::Util).to receive(:able_to_cast).and_return(true)
       end
 
-      it 'skips avoid_globe while Song of Peace (1011) is active' do
-        harness.active_spells = [1011]
-        expect(dispel_spell).not_to receive(:cast)
+      %i[avoid_webs avoid_globe avoid_runestone dispel_cloud].each do |method_name|
+        it "skips #{method_name} while Song of Peace (1011) is active" do
+          harness.active_spells = [1011]
+          harness.replies = [target_ok]
+          expect(dispel_spell).not_to receive(:cast)
+          expect(web_spell).not_to receive(:cast)
+          expect(breeze_spell).not_to receive(:cast)
 
-        action.avoid_globe
-        expect(harness.commands).to eq([])
+          action.public_send(method_name)
+          expect(harness.commands).to eq([])
+        end
       end
 
-      it 'releases any leftover prepared spell when avoid_globe cast fails to consume it' do
+      it 'releases any leftover prepared spell after avoid_webs cast' do
+        harness.replies = [target_ok]
+        allow(web_spell).to receive(:cast) { harness.prepped_spell = 'Untrammel' }
+
+        action.avoid_webs
+        expect(web_spell).to have_received(:cast).with('at #101')
+        expect(harness.commands).to include('release')
+      end
+
+      it 'releases any leftover prepared spell after avoid_globe cast' do
         allow(dispel_spell).to receive(:cast) { harness.prepped_spell = 'Elemental Dispel' }
 
         action.avoid_globe
         expect(dispel_spell).to have_received(:cast).with('at #584085169')
+        expect(harness.commands).to include('release')
+      end
+
+      it 'releases any leftover prepared spell after dispel_cloud dispel cast' do
+        harness.replies = [target_ok]
+        allow(dispel_spell).to receive(:cast) { harness.prepped_spell = 'Elemental Dispel' }
+
+        action.dispel_cloud
+        expect(dispel_spell).to have_received(:cast).with('at #303')
+        expect(harness.commands).to include('release')
+      end
+
+      it 'releases any leftover prepared spell after dispel_cloud breeze/wind cast' do
+        data.cloud = Struct.new(:id, :name).new('304', 'cloud of acidic mist')
+        allow(breeze_spell).to receive(:cast) { harness.prepped_spell = 'Breeze' }
+
+        action.dispel_cloud
+        expect(breeze_spell).to have_received(:cast).with('at #304')
         expect(harness.commands).to include('release')
       end
     end
