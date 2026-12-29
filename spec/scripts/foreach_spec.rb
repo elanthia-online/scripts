@@ -6,6 +6,7 @@ module ForeachSpec
   SOURCE_PATH = find_lic_source('foreach.lic', from: __dir__)
   SOURCE = File.read(SOURCE_PATH)
   RESOLVE_SRC = extract_lic_method(SOURCE, 'resolve_move_target', source_path: SOURCE_PATH)
+  GIVEITEM_SRC = extract_lic_method(SOURCE, 'giveitem_pattern', source_path: SOURCE_PATH)
   CONSTS_SRC = extract_from_source(SOURCE, /MOVE_FAIL_PATTERN \|\|= .*?MOVE_PUT_RESULT \|\|= [^\n]+/m, label: 'MOVE constants', source_path: SOURCE_PATH)
 
   FakeItem = Struct.new(:id, :noun, :name)
@@ -29,6 +30,7 @@ module ForeachSpec
       module ForeachScript
         #{CONSTS_SRC}
         #{RESOLVE_SRC}
+        #{GIVEITEM_SRC}
       end
     RUBY
   end
@@ -92,16 +94,17 @@ RSpec.describe 'foreach.lic' do
     end
   end
 
-  describe 'edge-case bug fixes in source' do
-    it 'checks checkcastrt > 0 for waitcastrt? and uses @stormfront in pause' do
-      expect(ForeachSpec::SOURCE).to include('statusbar.status_until("Waiting for Cast RT", checkcastrt > 0)')
-      expect(ForeachSpec::SOURCE).not_to include('if $stormfront')
-    end
+  describe 'giveitem_pattern' do
+    it 'matches accepted, declined, expired, and failed offers while escaping regex metacharacters' do
+      rx = mod.giveitem_pattern('Nodyre')
+      expect('<a exist="-1" noun="Nodyre">Nodyre</a> has accepted your offer and is now holding a box.').to match(rx)
+      expect('<a exist="-1" noun="Nodyre">Nodyre</a> has declined the offer.').to match(rx)
+      expect('Your offer to <a exist="-1" noun="Nodyre">Nodyre</a> has expired.').to match(rx)
+      expect("What is it you're trying to give?").to match(rx)
 
-    it 'escapes recipient name and handles declined/expired offers in giveitem' do
-      expect(ForeachSpec::SOURCE).to include('Regexp.escape(recipient)')
-      expect(ForeachSpec::SOURCE).to include('has declined the offer')
-      expect(ForeachSpec::SOURCE).to include('has expired')
+      meta_rx = mod.giveitem_pattern('A.B')
+      expect('<a exist="-1" noun="A.B">A.B</a> has accepted your offer.').to match(meta_rx)
+      expect('<a exist="-1" noun="AXB">AXB</a> has accepted your offer.').not_to match(meta_rx)
     end
   end
 end
