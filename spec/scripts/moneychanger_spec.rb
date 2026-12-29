@@ -31,8 +31,10 @@ RSpec.describe 'moneychanger.lic' do
       expect(MoneyChanger.parse('<c>give Tony 3M')).to eq('<c>give Tony 3000000')
       expect(MoneyChanger.parse('<c>give Tony .5m')).to eq('<c>give Tony 500000')
       expect(MoneyChanger.parse('<c>deposit 1,500k')).to eq('<c>deposit 1500000')
+      expect(MoneyChanger.parse('<c>deposit 1,500.5k')).to eq('<c>deposit 1500500')
       expect(MoneyChanger.parse('<c>withdraw 2b')).to eq('<c>withdraw 2000000000')
       expect(MoneyChanger.parse('<c>mail send Bertol COD 5m')).to eq('<c>mail send Bertol COD 5000000')
+      expect(MoneyChanger.parse('<c>shop sell 5k,10k')).to eq('<c>shop sell 5000,10000')
     end
 
     it 'expands multiple amounts independently in one command' do
@@ -45,6 +47,8 @@ RSpec.describe 'moneychanger.lic' do
       expect(MoneyChanger.parse('<c>look #12345k')).to eq('<c>look #12345k')
       expect(MoneyChanger.parse('<c>look .m')).to eq('<c>look .m')
       expect(MoneyChanger.parse('<c>look 1.2.3m')).to eq('<c>look 1.2.3m')
+      expect(MoneyChanger.parse('<c>withdraw 1,5k')).to eq('<c>withdraw 1,5k')
+      expect(MoneyChanger.parse('<c>withdraw 12,3456k')).to eq('<c>withdraw 12,3456k')
     end
 
     it 'ignores blank commands, lich commands, and chat/speech verbs case-insensitively' do
