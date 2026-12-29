@@ -212,4 +212,21 @@ RSpec.describe 'notify.lic' do
       expect(received.first[:body]).to eq('Nodyre has been stunned!')
     end
   end
+
+  describe 'Sink.read disconnect handling' do
+    it 'handles peer connection reset silently and marks Sink closed for immediate reconnect' do
+      stub_const('Script', double('Script', current: double('Cur', name: 'notify', vars: [])))
+      fake_socket = double('Socket', closed?: false)
+      allow(fake_socket).to receive(:gets).and_raise(Errno::ECONNRESET)
+      allow(fake_socket).to receive(:close)
+      expect(Notify::Log).not_to receive(:bold)
+
+      Notify::Sink.class_variable_set(:@@socket, fake_socket)
+      Notify::Sink.class_variable_set(:@@keepalive, Time.now)
+      reader = Notify::Sink.read
+      reader.join(1)
+
+      expect(Notify::Sink.closed?).to be(true)
+    end
+  end
 end
