@@ -53,19 +53,14 @@ end
 RSpec.describe 'move2.lic' do
   before { Move2Spec::Harness.reset! }
 
-  it 'passes destination_room.id to Map.dijkstra when invoked with a real ID (u#####)' do
-    expect(Move2Spec::SOURCE).to include('Map.dijkstra(Room.current.id, destination_room.id)')
-    expect(Move2Spec::SOURCE).not_to include('variable[1].to_i')
-  end
-
-  it 'resolves a u##### real ID and moves one step toward the destination' do
+  def run_move2(arg)
     room1 = Struct.new(:id, :wayto).new(100, { '101' => 'north' })
     room2 = Struct.new(:id, :wayto).new(101, {})
 
     Move2Spec::Harness.current_room = room1
     Move2Spec::Harness.rooms = { 100 => room1, 101 => room2 }
     Move2Spec::Harness.uid_map = { 4577119 => [101] }
-    Move2Spec::Harness.vars = ['u4577119', 'u4577119']
+    Move2Spec::Harness.vars = [arg, arg]
 
     old_path = $step2_path
     $step2_path = nil
@@ -74,6 +69,17 @@ RSpec.describe 'move2.lic' do
     ensure
       $step2_path = old_path
     end
+  end
+
+  it 'resolves a u##### real ID, passes destination_room.id to Map.dijkstra, and moves one step' do
+    run_move2('u4577119')
+
+    expect(Move2Spec::Harness.dijkstra_args).to eq([100, 101])
+    expect(Move2Spec::Harness.moved).to eq(['north'])
+  end
+
+  it 'preserves numeric Lich room ID behavior' do
+    run_move2('101')
 
     expect(Move2Spec::Harness.dijkstra_args).to eq([100, 101])
     expect(Move2Spec::Harness.moved).to eq(['north'])
