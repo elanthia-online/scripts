@@ -155,6 +155,16 @@ RSpec.describe 'multi.lic' do
       expect(multi.parse_args('"help"')).to eq(help: true)
     end
 
+    # dr-scripts' t2.lic (training_list scripts) and burgle.lic (before/after)
+    # split a profile line on spaces and pass the words through
+    # DRC.wait_for_script_to_complete; no word has a space, so none is quoted.
+    it 'reads the multi lines from the dr-scripts sample profiles' do
+      words = ->(line) { line.split(' ').drop(1).join(' ') }
+      expect(multi.parse_args(words.call('multi 1, release care'))).to include(count: 1, commands: ['release care'])
+      expect(multi.parse_args(words.call('multi 2;get my yarn;drop my yarn'))).to include(count: 2, commands: ['get my yarn', 'drop my yarn'])
+      expect(multi.parse_args(words.call('multi 1,khri stop plunder slight'))).to include(count: 1, commands: ['khri stop plunder slight'])
+    end
+
     it 'leaves quotes inside a command alone' do
       expect(multi.parse_args('2,say "hi there"')).to include(count: 2, commands: ['say "hi there"'])
       expect(multi.parse_args('"2,say hi')).to include(count: nil)
