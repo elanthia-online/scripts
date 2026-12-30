@@ -376,7 +376,7 @@ RSpec.describe 'multi.lic' do
 
   # Verbatim DragonRealms replies (ClickHouse log index, 2026-12): "You are still
   # stunned." and "Sorry, you may only type ahead 1 command." / "... 2 commands."
-  describe 'stuns and type-ahead, which fput resent' do
+  describe 'stuns and type-ahead refusals' do
     let(:stunned) { 'You are still stunned.' }
 
     it 'waits out a stun, then sends the command again' do
@@ -416,13 +416,26 @@ RSpec.describe 'multi.lic' do
     end
 
     ['Sorry, you may only type ahead 1 command.', 'Sorry, you may only type ahead 2 commands.'].each do |line|
-      it "sends the command again a second after #{line.inspect}" do
+      it "warns, waits a second and moves on after #{line.inspect}" do
         multi.replies['get jade'] = [[line, prompt]]
         multi.run('1,get jade,sell jade')
-        expect(multi.sent).to eq(['get jade', 'get jade', 'sell jade'])
+        expect(multi.sent).to eq(['get jade', 'sell jade'])
         expect(multi.pauses).to include(1)
-        expect(multi.said).to be_empty
+        expect(multi.said).to contain_exactly(a_string_including("'get jade' may not have gone through"))
       end
+    end
+
+    # The game refuses an extra command at once, ahead of the output of the
+    # ones already queued, so the refusal here is another script's.
+    it "does not send a queued command twice when another script's command is refused" do
+      allow(Time).to receive(:now) { Time.at(multi.clock) }
+      multi.server = lambda do |cmd|
+        multi.deliver(0.1, 'Sorry, you may only type ahead 1 command.', prompt) if cmd == 'give art'
+        multi.deliver(0.6, 'Ok.', prompt)
+      end
+      multi.run('1,give art,look')
+      expect(multi.sent).to eq(['give art', 'look'])
+      expect(multi.said).to contain_exactly(a_string_including("'give art' may not have gone through"))
     end
 
     it 'reports a type-ahead refusal that arrives after the wait ended' do
