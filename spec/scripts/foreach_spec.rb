@@ -5,6 +5,7 @@ require_relative '../spec_helper'
 module ForeachSpec
   SOURCE_PATH = find_lic_source('foreach.lic', from: __dir__)
   SOURCE = File.read(SOURCE_PATH)
+  HOLDING_SRC = extract_lic_method(SOURCE, 'holding?', source_path: SOURCE_PATH)
   RESOLVE_SRC = extract_lic_method(SOURCE, 'resolve_move_target', source_path: SOURCE_PATH)
   EXECUTE_MOVE_SRC = extract_lic_method(SOURCE, 'execute_move_command', source_path: SOURCE_PATH)
   GIVEITEM_SRC = extract_lic_method(SOURCE, 'giveitem_pattern', source_path: SOURCE_PATH)
@@ -53,6 +54,7 @@ module ForeachSpec
     module_eval <<~RUBY, __FILE__, __LINE__ + 1
       module ForeachScript
         #{CONSTS_SRC}
+        #{HOLDING_SRC}
         #{RESOLVE_SRC}
         #{EXECUTE_MOVE_SRC}
         #{GIVEITEM_SRC}
@@ -153,13 +155,19 @@ RSpec.describe 'foreach.lic' do
       end
     end
 
-    it 'skips without pausing when an item is already missing' do
+    it 'skips without pausing when an item is already missing, but pauses if the item is still in hand (missing destination)' do
       ['I could not find what you were referring to.', 'Get what?'].each do |reply|
         harness.reset!
         harness.replies = [reply]
         expect(mod.execute_move_command('_drag #1 #2', mod::MOVE_DRAG_RESULT)).to eq(:skip)
         expect(harness.paused_count).to eq(0)
       end
+
+      harness.reset!
+      harness.right_hand = item.new('581872723', 'strongbox', 'enruned haon strongbox')
+      harness.replies = ['I could not find what you were referring to.']
+      expect(mod.execute_move_command('put #581872723 in disk', mod::MOVE_PUT_RESULT, held_item_id: '581872723')).to eq(:paused)
+      expect(harness.paused_count).to eq(1)
     end
 
     it 'does not match web entanglement or group-join closed messages as move failures' do
