@@ -28,7 +28,8 @@
       new: tracks event entries (;catalog q entries)
       new: tracks gemstones and their properties (;catalog q gemstones)
       new: remembers when each item was first and last seen
-      inventory scans no longer open and close your containers
+      inventory scans may open and reclose containers to inspect jars, note stacks and bags of holding
+      standard locker scans open the locker and temporarily stop sorter if running
       fix: standard locker items saved their marked/registered flags in the wrong place
 =end
 
@@ -68,6 +69,8 @@ module CatalogDB
   # @return [Object] the saved setting, or its default
   def self.setting(name)
     value = Settings[name]
+    return true if value == 0 && [true, false].include?(DEFAULT_SETTINGS.fetch(name).first)
+
     value.nil? ? DEFAULT_SETTINGS.fetch(name).first : value
   end
 
@@ -114,7 +117,7 @@ module CatalogDB
 
     # What makes two item rows the same item. Identical items are merged
     # into one row whose amount is how many there are.
-    ITEM_KEY = %i[location_id path name stack marked registered hidden].freeze
+    ITEM_KEY = %i[location_id path name stack status marked registered hidden].freeze
 
     class << self
       attr_writer :db
@@ -149,7 +152,9 @@ module CatalogDB
       # give space back to the disk as rows are deleted; only takes effect
       # before the first table is created
       db.run('PRAGMA auto_vacuum = FULL')
-      db.transaction do
+      db.transaction(mode: :immediate) do
+        next if db.fetch('PRAGMA user_version').single_value.to_i >= SCHEMA_VERSION
+
         db.create_table?(:account) do
           primary_key :id
           String :name, null: false, unique: true
@@ -299,19 +304,27 @@ module CatalogDB
     # @return [Integer] the character's id
     def self.save_character(name, game, fields, now)
       fields = fields.compact.merge(last_seen: now)
-      db[:character].insert_conflict(target: %i[name game], update: fields)
-                    .insert(fields.merge(name: name, game: game, first_seen: now))
-      db[:character].where(name: name, game: game).get(:id)
+      db.transaction(mode: :immediate) do
+        db[:character].insert_conflict(target: %i[name game], update: fields)
+                      .insert(fields.merge(name: name, game: game, first_seen: now))
+        id = db[:character].where(name: name, game: game).get(:id)
+        if fields[:account_id]
+          db[:item].where(character_id: id, game: game).exclude(account_id: fields[:account_id]).update(account_id: fields[:account_id])
+        end
+        id
+      end
     end
 
     # Saves the one row a character has in a single-row table (lumnis, resource).
     #
     # @return [Hash{Symbol=>Integer}] :inserted, :updated and :deleted counts
     def self.save_row(table, character_id, fields, now)
-      old = db[table].where(character_id: character_id).first
-      db[table].insert_conflict(:replace).insert(fields.merge(character_id: character_id, updated_at: now))
-      changed = old && fields.any? { |col, value| old[col] != value }
-      { inserted: old ? 0 : 1, updated: changed ? 1 : 0, deleted: 0 }
+      db.transaction(mode: :immediate) do
+        old = db[table].where(character_id: character_id).first
+        db[table].insert_conflict(:replace).insert(fields.merge(character_id: character_id, updated_at: now))
+        changed = old && fields.any? { |col, value| old[col] != value }
+        { inserted: old ? 0 : 1, updated: changed ? 1 : 0, deleted: 0 }
+      end
     end
 
     # Makes the rows saved for +owner+ match +rows+.
@@ -339,7 +352,7 @@ module CatalogDB
 
       counts = { inserted: 0, updated: 0, deleted: 0 }
       scope = db[table].where(owner)
-      db.transaction do
+      db.transaction(mode: :immediate) do
         existing = scope.all.to_h { |row| [row.values_at(*key), row] }
         (existing.keys - incoming.keys).each do |k|
           counts[:deleted] += scope.where(key.zip(k).to_h).delete
@@ -360,18 +373,23 @@ module CatalogDB
     end
 
     # Gives items whose flags are unknown (nil) the flags already saved for
-    # the same item, matched on path, name and stack, or false if there is
-    # no single saved answer.
+    # the same item, using each saved combination up to its saved amount.
     #
     # @param owner [Hash] item columns that pick out whose rows these are
     def self.fill_flags(owner, rows)
-      saved = db[:item].where(owner).select_hash_groups(%i[path name stack], %i[marked registered hidden])
-      rows.each do |row|
-        next unless row[:marked].nil?
-
-        known = saved[row.values_at(:path, :name, :stack)]&.uniq || []
-        row.merge!(%i[marked registered hidden].zip(known.size == 1 ? known.first : [false, false, false]).to_h)
+      flags = %i[marked registered hidden]
+      key = %i[path name stack]
+      saved = db[:item].where(owner).select_hash_groups(key, flags + %i[status amount])
+      unknown, known = rows.partition { |row| row[:marked].nil? }
+      # a jar may have been filled or emptied since, so its status is only preferred
+      take = lambda do |row, &wanted|
+        left = saved.fetch(row.values_at(*key), []).select { |values| values.last.positive? && (wanted.nil? || wanted.call(values)) }
+        match = left.find { |values| values[3] == row[:status] } || left.first
+        match[-1] -= row[:amount] if match
+        match
       end
+      known.each { |row| take.call(row) { |values| values.first(3) == row.values_at(*flags) } }
+      unknown.each { |row| row.merge!(flags.zip(take.call(row) || [false, false, false]).to_h) }
     end
 
     # The noun and type already saved for an item name, if any.
@@ -392,6 +410,7 @@ module CatalogDB
 
     PLURALS = {
       'blades' => 'blade', 'branches' => 'branch', 'cabochons' => 'cabochon',
+      'chunks' => 'chunk', 'fragments' => 'fragment', 'slivers' => 'sliver', 'spindles' => 'spindle',
       'essences' => 'essence', 'fans' => 'fan', 'globes' => 'globe', 'motes' => 'mote',
       'pieces' => 'piece', 'rose gold fire' => 'rose-gold fire', 'shards' => 'shard',
       'slices' => 'slice', 'teeth' => 'tooth'
@@ -491,9 +510,9 @@ module CatalogDB
       if all =~ /followed by (?:an )?additional cycles?/ && (top = tiers.index { |t| info[t].positive? })
         tiers[(top + 1)..].each { |t| info[t] = 7300 if info[t].zero? }
       end
-      if all.include?('will restart as soon as you absorb experience')
+      if all.match?(/will restart as soon as you (?:absorb|gain) experience/)
         info[:status] = 'restart'
-        donated = all.match?(/You have made [\d,]+ recent donations to the Temple of Lumnis/)
+        donated = all.match?(/You have made [\d,]+ recent donations? to the Temple of Lumnis/)
         (donated ? tiers : %i[triple double]).each { |t| info[t] = 7300 }
       elsif all.include?('has expired')
         info[:status] = 'expired'
@@ -749,10 +768,10 @@ module CatalogDB
     LOCKER_OPEN = /You open|already open|locker is currently holding|What were you referring|You (?:don't|do not|can't|cannot)|I could not find/
     # a blank first line is LOOK IN at something that isn't a container,
     # answered with its description
-    LOOK_START = /^\s*$|exist="|There is nothing|That is closed|could not find|You see the shifting form/
-    OPEN_START = /exist="|already open|open already|any way to do that|referring to|locked/
+    LOOK_START = /^\s*$|exist="|There is nothing|That is closed|could not find|You see the shifting form| is empty\.|^Inside the /
+    OPEN_START = /You open|exist="|already open|open already|any way to do that|referring to|\blocked\b/
     CLOSE_START = /exist="|already closed|any way to do that|referring to|You tie/
-    NOT_OPENED = /already open|open already|any way to do that|referring to|locked/
+    NOT_OPENED = /already open|open already|any way to do that|referring to|\blocked\b/
     BOH_START = Regexp.union(/has multiple pockets/, /^Fashioned (?:from|of)/, /^Crafted from/, /^(?:<popBold\/>)?\d+\. +/,
                              /^There is nothing in there\./, /^You realize/, /^Sifting through/, /^Glancing over your/)
     MANIFEST_START = /^Thinking back, you recall|^Looking in front of you|^You must first visit|^You must have a Premium|Unknown town specified|You do not currently have a.*? vault|currently being swapped/
@@ -760,7 +779,17 @@ module CatalogDB
 
     # @return [Array<String>] the response lines, without the prompt
     def self.command(cmd, start, timeout: 5)
-      Lich::Util.issue_command(cmd, start, PROMPT, include_end: false, timeout: timeout, quiet: true, silent: true)
+      lines = Lich::Util.issue_command(cmd, start, PROMPT, include_end: true, timeout: timeout, quiet: true, silent: true)
+      lines.last =~ PROMPT ? lines[0...-1] : []
+    end
+
+    def self.inspect_item(cmd, start, timeout: 3)
+      2.times do
+        lines = command(cmd, start, timeout: timeout)
+        return lines unless lines.empty?
+      end
+      CatalogDB.say("no answer to #{cmd}, kept what was saved for this scan", 'warn')
+      throw :unreadable
     end
 
     # Sends +cmd+ and parses the reply with Parse.+parser+.
@@ -796,13 +825,18 @@ module CatalogDB
     # @return [String, nil] the area you are in; for rooms without one, the
     #   nearest town's (as invdb did); nil keeps what was saved
     def self.area
-      location = Room.current&.location || Room[Room.current&.find_nearest_by_tag('town')]&.location
+      room = Room.current
+      location = room&.location
+      unless location
+        town = room&.find_nearest_by_tag('town')
+        location = Room[town]&.location if town
+      end
       area = Parse.area(location)
       area.empty? ? nil : area
     end
 
     def self.locker_info
-      Parse.locker(command('locker info', /locker information is as follows|You possess locker|Your locker|You currently possess lockers/i))
+      read('locker info', /locker information is as follows|You possess locker|Your locker|You currently possess lockers/i, :locker)
     end
 
     def self.bank
@@ -826,7 +860,7 @@ module CatalogDB
       known = Store.db[:gemstone_property].select_map(:mnemonic)
       (rows.map { |row| row[:mnemonic] }.reject(&:empty?).uniq - known).each do |mnemonic|
         rarity = read("gem info #{mnemonic}", /<output class="mono"/, :gem_rarity)
-        Store.db[:gemstone_property].insert(mnemonic: mnemonic, rarity: rarity) if rarity
+        Store.db[:gemstone_property].insert_conflict.insert(mnemonic: mnemonic, rarity: rarity) if rarity
       end
     end
 
@@ -845,13 +879,13 @@ module CatalogDB
         suffused: Lich::Resources.suffused.to_i, favor: Lich::Resources.voln_favor.to_i }
     end
 
-    # @return [Boolean] whether this opened it (false if it was already open)
     # +where+ says where the item is ("in sack in locker"); the game only
     # finds an item in a locker by id with it
-
+    #
     # @return [Boolean] whether this opened it (false if it was already open)
     def self.open_container(id, where = nil)
-      command("open ##{id} #{where}".strip, OPEN_START, timeout: 3).join("\n") !~ NOT_OPENED
+      reply = inspect_item("open ##{id} #{where}".strip, OPEN_START).join("\n")
+      (reply.include?(%(exist="#{id}")) || reply.match?(/\bYou open\b/)) && !reply.match?(NOT_OPENED)
     end
 
     def self.close_container(id, where = nil)
@@ -859,7 +893,7 @@ module CatalogDB
     end
 
     def self.look_in(id, where = nil)
-      command("look in ##{id} #{where}".strip, LOOK_START, timeout: 3)
+      inspect_item("look in ##{id} #{where}".strip, LOOK_START)
     end
 
     def self.noopen?(name)
@@ -883,8 +917,10 @@ module CatalogDB
       flags = inventory_flags
       unknown = { marked: nil, registered: nil, hidden: nil }
       by_location.each_value { |rows| rows.each { |row| row.merge!(flags[row[:item].id] || unknown) } }
-      add_contents(by_location.values.flatten)
-      by_location.transform_values { |rows| rows.map { |row| row.except(:item) } }
+      catch(:unreadable) do
+        by_location.each_value { |rows| add_contents(rows) }
+        by_location.transform_values { |rows| rows.map { |row| row.except(:item) } }
+      end
     end
 
     # @return [Hash{String=>Hash}] flags by item id, for worn and held items
@@ -902,8 +938,13 @@ module CatalogDB
       bohs = CatalogDB.setting('boh')
       todo = rows.select do |row|
         # a jar whose description doesn't say "containing" is empty
-        (jar && row[:type] =~ /\bjar\b/ && (row[:item].long.to_s.empty? || row[:item].long.include?('containing'))) ||
-          (stack && row[:name] =~ /\Astack of .* notes\z/i) ||
+        if jar && row[:type] =~ /\bjar\b/
+          next true if row[:item].long.to_s.empty? || row[:item].long.include?('containing')
+
+          row[:status] = 'empty'
+          next false
+        end
+        (stack && row[:name] =~ /\Astack of .* notes\z/i) ||
           bohs.include?(row[:name])
       end
       return if todo.empty?
@@ -944,8 +985,10 @@ module CatalogDB
     end
 
     def self.jar_rows(row, where = nil)
-      found = Parse.jar(look_in(row[:item].id, where))
-      row[:status] = found ? found[:status] : 'empty'
+      lines = look_in(row[:item].id, where)
+      found = Parse.jar(lines)
+      row[:status] = 'empty' if Parse.text(lines.join(' ')).match?(/ is empty\.|There is nothing in there\./)
+      row[:status] = found[:status] if found
       return [] unless found&.dig(:amount)&.positive?
 
       [Parse.item_row(row[:location_id], content_path(row), found[:contents], Parse.last_noun(found[:contents]),
@@ -954,7 +997,7 @@ module CatalogDB
 
     def self.stack_rows(row, where = nil)
       id = row[:item].id
-      count = Parse.stack(command("read ##{id} #{where}".strip, /In the Common language|exist="#{id}"/, timeout: 3))
+      count = Parse.stack(inspect_item("read ##{id} #{where}".strip, /In the Common language|exist="#{id}"|has [\d,]+ uses?/))
       return [] unless count&.positive?
 
       [Parse.item_row(row[:location_id], content_path(row), row[:name], row[:noun], amount: count, stack: 'stack')]
@@ -963,8 +1006,8 @@ module CatalogDB
     def self.boh_rows(row, where = nil)
       id = row[:item].id
       verb = row[:name] =~ /tackle/ ? 'gaze' : 'look in'
-      found = Parse.boh(command("#{verb} ##{id} #{where}".strip, BOH_START))
-      found = Parse.boh(command("gaze ##{id} #{where}".strip, BOH_START)) if found.empty? && verb != 'gaze'
+      found = Parse.boh(inspect_item("#{verb} ##{id} #{where}".strip, BOH_START, timeout: 5))
+      found = Parse.boh(inspect_item("gaze ##{id} #{where}".strip, BOH_START, timeout: 5)) if found.empty? && verb != 'gaze'
       found.map do |f|
         noun, type = Store.known_noun(f[:name])
         noun ||= Parse.noun_guess(f[:name])
@@ -979,28 +1022,43 @@ module CatalogDB
     #
     # @return [Array<Hash>, nil] nil when there is no locker here
     def self.standard_locker
-      lines = command('open locker', LOCKER_OPEN)
-      if lines.join =~ /already open/
-        command('close locker', CLOSE_START)
-        lines = command('open locker', LOCKER_OPEN)
-      end
-      holding, container = Parse.locker_open(lines)
-      opened = !holding.nil?
-      CatalogDB.say("opened your locker but couldn't tell what holds its items:\n#{lines.join("\n")}", 'warn') if opened && container.nil?
-      return nil unless container
+      opened = reopen = reopened = restart = false
+      catch(:unreadable) do
+        lines = inspect_item('open locker', LOCKER_OPEN, timeout: 5)
+        if lines.join =~ /already open/
+          command('close locker', CLOSE_START)
+          reopen = true
+          lines = inspect_item('open locker', LOCKER_OPEN, timeout: 5)
+          reopened = true
+          reopen = false if lines.join =~ /You open|already open|locker is currently holding/
+        else
+          opened = lines.join.match?(/You open\b/)
+        end
+        holding, container = Parse.locker_open(lines)
+        opened ||= !holding.nil? && !reopened
+        CatalogDB.say("opened your locker but couldn't tell what holds its items:\n#{lines.join("\n")}", 'warn') if opened && container.nil?
+        return nil unless container
 
-      sorter = Script.running?('sorter')
-      if sorter
-        Script.kill('sorter')
-        sleep 0.1 while Script.running?('sorter')
+        if Script.running?('sorter') && (sorter = Script.list.find { |s| s.name.casecmp?('sorter') })
+          sorter.kill
+          restart = sorter.join(5)
+          unless restart
+            CatalogDB.say('sorter did not finish stopping, skipping locker', 'warn')
+            return nil
+          end
+        end
+        rows = locker_rows(container, [], look_in(container.id))
+        counted = rows.count { |row| row[:stack].empty? }
+        CatalogDB.say("read #{counted} locker items, the game says #{holding}", 'warn') if holding && counted != holding
+        rows
       end
-      rows = locker_rows(container, [], look_in(container.id))
-      counted = rows.count { |row| row[:stack].empty? }
-      CatalogDB.say("read #{counted} locker items, the game says #{holding}", 'warn') if holding && counted != holding
-      rows
     ensure
-      command('close locker', CLOSE_START) if opened
-      start_script('sorter') if sorter
+      begin
+        command('close locker', CLOSE_START) if opened
+        command('open locker', LOCKER_OPEN) if reopen
+      ensure
+        start_script('sorter') if restart
+      end
     end
 
     # @param where [String] where +container+'s items are, e.g. "in sack in locker"
@@ -1016,9 +1074,12 @@ module CatalogDB
           row.delete(:item)
         elsif obj.type.to_s =~ /container|clothing/ && !noopen?(name)
           opened = open_container(obj.id, where)
-          look = look_in(obj.id, where)
-          rows.concat(locker_rows(obj, path + [obj.noun], look, "in #{obj.noun} #{where}"))
-          close_container(obj.id, where) if opened
+          begin
+            look = look_in(obj.id, where)
+            rows.concat(locker_rows(obj, path + [obj.noun], look, "in #{obj.noun} #{where}"))
+          ensure
+            close_container(obj.id, where) if opened
+          end
         end
         rows
       end
@@ -1049,7 +1110,8 @@ module CatalogDB
         return nil if lines.empty? || lines.any? { |line| line =~ MANIFEST_SKIP }
 
         rows, shown, read = Parse.manifest(lines, location_id)
-        return rows if shown == read
+        return [] if lines.any? { |line| line.include?('There are no items in this locker.') }
+        return rows if shown == read && lines.any? { |line| line =~ Parse::MANIFEST_COUNT }
       end
       CatalogDB.say("could not read all of the #{town} locker manifest, skipping it", 'warn')
       nil
@@ -1122,10 +1184,16 @@ module CatalogDB
     # @param op [String] "=", "!=", "<>", "<", "<=", ">" or ">="
     # @param value [String, Integer, Array, Regexp, Boolean]
     def self.condition(columns, op, value)
+      if value.is_a?(Array)
+        matches = value.map { |part| condition(columns, '=', part) }
+        combined = matches.reduce { |a, b| Sequel.|(a, b) }
+        return %w[!= <>].include?(op) ? Sequel.~(combined) : combined
+      end
+
       cond = Array(columns).map do |col|
         case value
         when Regexp then Sequel.like(col, value)
-        when Array, true, false then Sequel.expr(col => value)
+        when true, false then Sequel.expr(col => value)
         when Integer then %w[= != <>].include?(op) ? Sequel.expr(col => value) : Sequel.expr(col).send(op, value)
         else Sequel.like(col, value.tr('*', '%'))
         end
@@ -1145,6 +1213,7 @@ module CatalogDB
     # A filter's value as the query uses it.
     def self.filter_value(filter)
       value = filter[:value]
+      return value.map { |part| filter_value(filter.merge(value: part)) } if value.is_a?(Array)
       return value unless value.is_a?(String)
       return %w[y yes true 1].include?(value.downcase) if BOOLEAN.include?(filter[:name])
       return value.delete_prefix('=') if value.start_with?('=')
@@ -1161,9 +1230,17 @@ module CatalogDB
     def self.run(db, action, target, filters, extras = {})
       ds = where(dataset(db, target), target, filters)
       ds = send("#{action}_#{target}", ds, extras)
-      ds = ds.order(Sequel.lit(extras[:orderby])) if extras[:orderby]
-      ds = ds.limit(extras[:limit]) if extras[:limit]
       headers = ds.columns
+      if extras[:orderby]
+        order = extras[:orderby].split(',', -1).map do |term|
+          match = term.strip.match(/\A(\w+)(?:\s+(asc|desc))?\z/i)
+          column = match && headers.find { |header| header.to_s.casecmp?(match[1]) }
+          CLI.abort_with("catalog: orderby takes output columns: #{headers.join(', ')}") unless column
+          match[2].to_s.downcase == 'desc' ? Sequel.desc(column) : column
+        end
+        ds = ds.order(*order)
+      end
+      ds = ds.limit(extras[:limit]) if extras[:limit]
       rows = ds.naked.map { |row| row.values_at(*headers) }
       rows = add_totals(rows, headers, action, target)
       [headers, rows]
@@ -1330,6 +1407,8 @@ module CatalogDB
       return rows unless target == 'item'
 
       qty = headers.index(:qty)
+      return rows if rows.chunk(&:first).map(&:first).tally.values.any? { |runs| runs > 1 }
+
       rows.chunk { |row| row[0] }.flat_map do |type, group|
         next group if group.size < 2
 
@@ -1388,9 +1467,10 @@ module CatalogDB
           padded = numeric[x] ? value.rjust(widths[x]) : value.ljust(widths[x])
           next padded unless markup
 
-          padded = Lich::Messaging.xml_encode(padded)
-          padded = padded.sub(highlight) { |found| Lich::Messaging.msg_format('whisper', found, encode: false) } if highlight && x == item
-          padded
+          next Lich::Messaging.xml_encode(padded) unless highlight && x == item && (match = highlight.match(value))
+
+          Lich::Messaging.xml_encode(match.pre_match) + Lich::Messaging.msg_format('whisper', match[0]) +
+            Lich::Messaging.xml_encode(match.post_match.ljust(widths[x] - match.end(0)))
         end.join(' | ').rstrip
       end
       [line, format.call(headers.map(&:to_s)), line, *cells.map(&format), line]
@@ -1523,10 +1603,11 @@ module CatalogDB
       return refresh('all') if args.empty?
 
       action, export_action, target = command(args)
+      abort_with('catalog: refresh takes one target, see ;catalog help') if action == 'refresh' && !args.empty?
       return refresh(target) if action == 'refresh'
+      return delete(target, args) if action == 'delete'
 
       filters, extras = parse(args)
-      return delete(target, filters) if action == 'delete'
 
       query(export_action || action, target, filters, extras, export: action == 'export')
     end
@@ -1600,7 +1681,7 @@ module CatalogDB
 
     def self.rejoin_regexes(args)
       args.each_with_object([]) do |arg, out|
-        if out.last&.match?(%r{(?:\A|=)/[^/]*\z}) && !out.last.end_with?('/')
+        if out.last&.match?(%r{(?:\A|=)/[^/]*\z}) && !out.last.end_with?('/') && !out.last.match?(%r{\A(?:dir|file)=}i)
           out[-1] = "#{out.last} #{arg}"
         else
           out << arg
@@ -1618,16 +1699,20 @@ module CatalogDB
       str = str.delete_prefix('"').delete_suffix('"')
       return Regexp.new(str[1..-2]) if str.length > 1 && str.start_with?('/') && str.end_with?('/')
       return str.delete(',').to_i if str.match?(/\A\d[\d,]*\z/)
-      return str.split(/\s*\|\s*/) if str.include?('|')
+      return str.split(/\s*\|\s*/).reject(&:empty?) if str.match?(/[^|\s]\s*\||\|\s*[^|\s]/)
       return '' if str == "''"
 
       str
+    rescue RegexpError => e
+      abort_with("catalog: invalid regular expression: #{e.message}")
     end
 
     def self.extra_value(name, str)
       str = str.delete_prefix('"').delete_suffix('"')
       case name
-      when 'limit' then str.to_i
+      when 'limit'
+        abort_with('catalog: limit takes a positive number') unless str.match?(/\A\d+\z/) && str.to_i.between?(1, 2**63 - 1)
+        str.to_i
       when 'orderby'
         order = str.gsub(/\s*-\s*(,|\z)/, ' desc\1').gsub(/\s*\+\s*(,|\z)/, ' asc\1')
         abort_with("catalog: orderby takes output column names, e.g. orderby=\"path, qty-\"") unless order.match?(/\A[\w\s,]+\z/)
@@ -1674,12 +1759,16 @@ module CatalogDB
       file = File.join(dir, extras[:file] || "#{target}_#{Time.now.strftime('%Y-%m-%d_%H-%M-%S')}.#{format == 'csv' ? 'csv' : 'txt'}")
       Output.export(headers, rows, file, format)
       CatalogDB.say "exported #{rows.size} row#{'s' unless rows.size == 1} to #{file}"
+    rescue SystemCallError, IOError => e
+      abort_with("catalog: could not export: #{e.message}")
     end
 
     def self.refresh(target)
       now = Time.now.to_i
       game = XMLData.game
       account_name, subscription = Scan.account
+      return CatalogDB.say('account name unknown, skipping refresh', 'warn') if account_name.strip.empty?
+
       account_id = Store.save_account(account_name, subscription, now)
       fields = Scan.character.merge(account_id: account_id)
       if %w[all character].include?(target)
@@ -1697,7 +1786,7 @@ module CatalogDB
       end
       if !free && (target == 'resource' || (all && CatalogDB.setting('resource'))) && (resource = Scan.resource)
         # weekly resource starts over with the Lumnis week
-        resource[:weekly] = 0 if Store.db[:lumnis].where(character_id: character_id).get(:status) == 'restart'
+        resource[:weekly] = 0 if lumnis && lumnis[:status] == 'restart'
         record.call(:resource, Store.save_row(:resource, character_id, resource, now))
       end
       { silver: [:bank, %i[bank]], tickets: [:tickets, %i[source]], entries: [:entries, %i[event]],
@@ -1715,8 +1804,10 @@ module CatalogDB
       if %w[all item inventory].include?(target)
         if (by_location = Scan.inventory)
           by_location.each do |location_id, rows|
-            Store.fill_flags(item_owner.merge(location_id: location_id), rows)
-            record.call(:item, Store.sync(:item, item_owner.merge(location_id: location_id), Store::ITEM_KEY, rows, now))
+            Store.db.transaction(mode: :immediate) do
+              Store.fill_flags(item_owner.merge(location_id: location_id), rows)
+              record.call(:item, Store.sync(:item, item_owner.merge(location_id: location_id), Store::ITEM_KEY, rows, now))
+            end
           end
         else
           CatalogDB.say('the game did not send your inventory, skipping it', 'warn')
@@ -1754,15 +1845,31 @@ module CatalogDB
       Lich::Messaging.mono(Output.table(%i[table inserted updated deleted], rows, dates: []).join("\n"))
     end
 
-    def self.delete(target, filters)
-      character = filters.find { |f| f[:name] == 'character' }
-      abort_with('catalog: say whose, e.g. ;catalog delete char=Name') unless character && character[:value].is_a?(String)
+    def self.delete(target, args)
+      usage = 'catalog: use ;catalog delete [target] char=Name [game=GSIV]'
+      options = {}
+      args.each do |arg|
+        match = arg.match(/\A(char(?:acter)?|game)=([\w%*]+)\z/i)
+        abort_with(usage) unless match
+        key = match[1].downcase == 'game' ? :game : :char
+        abort_with(usage) if options.key?(key)
+        options[key] = match[2]
+      end
+      abort_with(usage) unless options[:char]
 
       db = Store.db
-      game = filters.find { |f| f[:name] == 'game' }&.dig(:value) || XMLData.game
-      chars = db[:character].where(Sequel.like(:name, character[:value].tr('*', '%')), game: game)
+      game = options[:game] || XMLData.game
+      pattern = db[:character].escape_like(options[:char]).tr('*', '%')
+      chars = db[:character].where(Sequel.like(:name, pattern)).where(Sequel.function(:lower, :game) => game.downcase)
+      names = db.transaction(mode: :immediate) { delete_rows(db, chars, target) }
+      abort_with("catalog: no character matches #{options[:char]}") if names.empty?
+
+      CatalogDB.say "deleted #{target} for #{names.join(', ')}"
+    end
+
+    def self.delete_rows(db, chars, target)
       names = chars.select_map(:name)
-      abort_with("catalog: no character matches #{character[:value]}") if names.empty?
+      return names if names.empty?
 
       ids = chars.select(:id)
       case target
@@ -1775,14 +1882,18 @@ module CatalogDB
         locations = db[:location].where(type: target == 'inventory' ? 'inv' : 'locker').select(:id)
         db[:item].where(character_id: ids, location_id: locations).delete
       end
-      CatalogDB.say "deleted #{target} for #{names.join(', ')}"
+      names
     end
 
     def self.reset(args)
-      abort_with("catalog: this empties the whole catalog. To go ahead: #{$clean_lich_char}catalog reset confirm") unless args[1] =~ /\Aconfirm\z/i
-      Store.close
-      FileUtils.rm_f(DB_FILE)
+      abort_with("catalog: this empties the whole catalog. To go ahead: #{$clean_lich_char}catalog reset confirm") unless args.size == 2 && args[1] =~ /\Aconfirm\z/i
+      db = Store.db
+      db.transaction(mode: :immediate) do
+        %i[item silver tickets entries gemstone gemstone_property lumnis resource character account].each { |table| db[table].delete }
+      end
       CatalogDB.say('catalog emptied')
+    rescue Sequel::Error => e
+      CatalogDB.say("could not reset catalog: #{e.message}", 'warn')
     end
 
     def self.settings(args)
@@ -1804,7 +1915,7 @@ module CatalogDB
         value = m[:value].strip
         if [true, false].include?(default)
           abort_with("catalog: #{name} takes on or off") unless value =~ /\A(?:on|off|true|false)\z/i
-          value = value =~ /\A(?:on|true)\z/i
+          value = value.match?(/\A(?:on|true)\z/i)
         end
         Settings[name] = value
         return CatalogDB.say("#{name} is now #{value}")

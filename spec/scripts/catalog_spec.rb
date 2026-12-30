@@ -7,7 +7,7 @@ require 'tmpdir'
 # Spec for catalog.lic. The whole CatalogDB module is extracted and
 # module_eval'd into a Harness namespace (catalog.lic runs its CLI on load and
 # needs a live game). Store and Query run against an in-memory SQLite
-# database; Scan is not covered, it only sends game commands.
+# database; Scan uses stubbed game replies.
 module CatalogSpec
   SOURCE_PATH = find_lic_source('catalog.lic', from: __dir__)
   SOURCE = File.read(SOURCE_PATH)
@@ -85,6 +85,13 @@ unless 1.respond_to?(:with_commas)
 end
 
 RSpec.describe 'catalog' do
+  # an exit ends rspec with status 0, so one that no example expects must fail
+  around do |example|
+    example.run
+  rescue SystemExit
+    raise 'the script exited'
+  end
+
   let(:catalog) { CatalogSpec::Harness::CatalogDB }
   let(:parse) { catalog::Parse }
 
@@ -377,6 +384,242 @@ RSpec.describe 'catalog' do
     def sync_items(character_id, rows, now, location_id: 2)
       owner = { account_id: @account, character_id: character_id, game: 'GS3', location_id: location_id }
       store.sync(:item, owner, store::ITEM_KEY, rows.map { |r| r.merge(location_id: location_id) }, now)
+    end
+
+    describe 'catalog commands' do
+      let(:cli) { catalog::CLI }
+      let(:scan) { catalog::Scan }
+
+      before do
+        stub_const('CatalogSpec::Harness::XMLData', double(game: 'GS3', name: 'Xanlin'))
+        stub_const('CatalogSpec::Harness::Settings', {})
+        allow(catalog).to receive(:say)
+        allow(catalog::Output).to receive(:print)
+        allow(cli).to receive(:print_changes)
+      end
+
+      def refused(*args)
+        expect(catalog).to receive(:say).with(kind_of(String), 'warn')
+        expect { cli.run(args) }.to raise_error(SystemExit)
+      end
+
+      it 'saves carried contents in their own location' do
+        jar = CatalogSpec::FakeItem.new('1', 'jar', 'jar', 'a jar containing gems', [], [])
+        snap = double(right_hand: jar, left_hand: nil, worn: [], at_feet: [])
+        stub_const('CatalogSpec::Harness::Lich::Common::Inventory', double(refresh: snap))
+        allow(scan).to receive_messages(inventory_flags: {}, look_in: ['Inside the jar you see 2 portions of gems. It is mostly empty.'])
+        rows = scan.inventory
+        expect(rows.fetch(1).last).to include(stack: 'jar', amount: 2, location_id: 1)
+        expect(rows.fetch(2)).to be_empty
+      end
+
+      it 'stores boolean switches and reads a legacy zero as on' do
+        settings = CatalogSpec::Harness::Settings
+        settings['stack'] = 0
+        expect(catalog.setting('stack')).to be(true)
+        cli.run(['--stack=on'])
+        expect(settings['stack']).to be(true)
+        cli.run(['--jar=off'])
+        expect(settings['jar']).to be(false)
+      end
+
+      it 'deletes only the requested character and game' do
+        sync_items(@xan, [item('diamond')], 100)
+        %w[banks word char=Bob char!=Bob game!=GS3 type=gem limit=1].each { |arg| refused('delete', 'char=Xanlin', arg) }
+        refused('delete', 'banks', 'char=Xanlin')
+        refused('delete', 'char!=Xanlin')
+        refused('delete', 'char=X_nlin')
+        refused('delete', 'char=X%')
+        refused('delete', 'char=Xanlin', 'game=GS3', 'game=GS3')
+        expect(db[:item].count).to eq(1)
+        cli.run(%w[delete inventory CHAR=xan* GAME=gs3])
+        expect(db[:item].count).to eq(0)
+        expect(db[:character].count).to eq(2)
+        cli.run(%w[delete character=Xanlin])
+        expect(db[:character].select_map(:name)).to eq(['Bob'])
+      end
+
+      it 'locks before reading and tolerates a concurrent rarity insert' do
+        version = db.fetch('PRAGMA user_version')
+        allow(db).to receive(:fetch).with('PRAGMA user_version').and_return(double(single_value: 0), version)
+        expect(db).to receive(:transaction).with(mode: :immediate).at_least(3).times.and_call_original
+        store.create_schema(db)
+        sync_items(@xan, [item('diamond')], 100)
+        store.save_row(:resource, @xan, { weekly: 5 }, 100)
+        allow(scan).to receive(:read) do
+          expect(db.in_transaction?).to be(false)
+          db[:gemstone_property].insert(mnemonic: 'test', rarity: 'common')
+          'common'
+        end
+        scan.gem_rarities([{ mnemonic: 'test' }])
+        expect(db[:gemstone_property].count).to eq(1)
+      end
+
+      it 'resets in place only with exact confirmation' do
+        allow(FileUtils).to receive(:rm_f)
+        refused('reset', 'confirm', 'extra')
+        locations = db[:location].all
+        db.run("CREATE TRIGGER stop_reset BEFORE DELETE ON account BEGIN SELECT RAISE(ABORT, 'busy'); END")
+        expect(catalog).to receive(:say).with(/could not reset/, 'warn')
+        cli.run(%w[reset confirm])
+        expect(db[:character].count).to eq(2)
+        db.run('DROP TRIGGER stop_reset')
+        cli.run(%w[reset confirm])
+        expect(db[:account].count).to eq(0)
+        expect(db[:location].all).to eq(locations)
+      end
+
+      it 'preserves saved data on missing replies and retries inspections once' do
+        allow(scan).to receive_messages(account: ['', 'standard'], character: {}, command: [])
+        cli.run(%w[refresh character])
+        expect(db[:account].where(name: '').count).to eq(0)
+        expect(scan.locker_info).to be_nil
+        expect(scan).to receive(:command).with('open #1', anything, timeout: 3).twice.and_return([])
+        expect { scan.open_container(1) }.to throw_symbol(:unreadable)
+        row = item('jar', item: double(id: 2))
+        allow(scan).to receive(:look_in).and_return(['That is closed.'], ['The jar is empty.'])
+        scan.jar_rows(row)
+        expect(row[:status]).to eq('')
+        scan.jar_rows(row)
+        expect(row[:status]).to eq('empty')
+      end
+
+      it 'moves character items but leaves the family vault on the old account' do
+        sync_items(@xan, [item('diamond')], 100)
+        sync_items(nil, [item('orb')], 100, location_id: catalog::FAMILY_VAULT)
+        other = store.save_account('New', 'premium', 200)
+        store.save_character('Xanlin', 'GS3', { account_id: other }, 200)
+        expect(db[:item].to_hash(:name, :account_id)).to eq('diamond' => other, 'orb' => @account)
+      end
+
+      it 'keeps otherwise identical full and partial jars separate' do
+        sync_items(@xan, [item('jar', status: 'full'), item('jar', status: 'partial')], 100)
+        expect(db[:item].select_map(:status)).to contain_exactly('full', 'partial')
+      end
+
+      it 'distributes saved flags by quantity' do
+        sync_items(@xan, [item('orb', marked: true, amount: 2), item('orb')], 100)
+        rows = Array.new(3) { item('orb', marked: nil) }
+        store.fill_flags({ character_id: @xan, location_id: 2 }, rows)
+        expect(rows.map { |row| row[:marked] }).to contain_exactly(true, true, false)
+      end
+
+      it 'keeps the marks of a jar refilled inside a closed container' do
+        sync_items(@xan, [item('jar', status: 'partial', marked: true), item('jar', status: 'empty')], 100)
+        rows = [item('jar', status: 'full', marked: nil), item('jar', status: 'empty', marked: nil)]
+        store.fill_flags({ character_id: @xan, location_id: 2 }, rows.reverse)
+        expect(rows.map { |row| row[:marked] }).to eq([true, false])
+      end
+
+      it 'reports bad input before sending commands and orders by 5x' do
+        expect(scan).not_to receive(:account)
+        refused('refresh', 'banks')
+        refused('refresh', 'bank', 'extra')
+        %w(/[/ orderby=bogus limit=0 limit=-2 limit=3x).each { |arg| refused('item', arg) }
+        cli.run(%w[lumnis orderby=5x])
+        sync_items(@xan, [item('diamond')], 100)
+        allow(FileUtils).to receive(:mkdir_p).and_raise(Errno::EACCES)
+        refused('export', 'item', 'dir=/tmp')
+      end
+
+      it 'applies single value rules to every list member' do
+        sync_items(@xan, [item('deep blue diamond', type: 'magic,gem')], 100)
+        cli.run(%w[item char=xanlin|bob name=BLUE*|red* type=GEM|weapon])
+        expect(catalog::Output).to have_received(:print).with(anything, [include('deep blue diamond')], 'item', highlight: anything)
+        expect(cli.value('|red')).to eq(['red'])
+      end
+
+      it 'highlights real text before XML encoding' do
+        line = catalog::Output.table([:item], [['& lamp']], highlight: /amp/)[3]
+        expect(line).to eq("&amp; l<preset id='whisper'>amp</preset>")
+      end
+
+      it 'omits subtotals when ordering splits a type' do
+        rows = [%w[gem 1], %w[gem 2], %w[weapon 3], %w[gem 4]]
+        expect(catalog::Query.add_totals(rows, %i[type qty], 'sum', 'item')).to eq(rows)
+      end
+
+      it 'keeps export directory and file separate' do
+        sync_items(@xan, [item('diamond')], 100)
+        allow(FileUtils).to receive(:mkdir_p)
+        expect(catalog::Output).to receive(:export).with(anything, anything, '/tmp/x.csv', 'csv')
+        cli.run(%w[export item dir=/tmp file=x.csv])
+      end
+
+      it 'counts a single Lumnis donation' do
+        lines = ['Your Gift of Lumnis will restart as soon as you absorb experience.', 'You have made 1 recent donation to the Temple of Lumnis.']
+        expect(parse.lumnis(lines)[:total]).to eq(29_200)
+      end
+
+      it 'ignores a previous restart on a resource refresh' do
+        store.save_row(:lumnis, @xan, { status: 'restart' }, 100)
+        allow(scan).to receive_messages(account: ['Acct', 'premium'], character: {}, resource: { weekly: 123 })
+        cli.run(%w[refresh resource])
+        expect(db[:resource].get(:weekly)).to eq(123)
+      end
+
+      it 'makes jar material names singular' do
+        expect(parse.singular('chunks fragments slivers spindles')).to eq('chunk fragment sliver spindle')
+      end
+
+      it 'distinguishes flocked from locked' do
+        allow(scan).to receive(:command).and_return(['You open the flocked pouch.'], ['It is locked.'])
+        expect(scan.open_container(1)).to be(true)
+        expect(scan.open_container(2)).to be(false)
+      end
+
+      it 'closes containers that open with their own message' do
+        allow(scan).to receive(:command).and_return(['You flip open the lid on your <a exist="7" noun="censer">steel censer</a>.'], ["The lid's already open."])
+        expect(scan.open_container(7)).to be(true)
+        expect(scan.open_container(7)).to be(false)
+      end
+
+      it 'discloses temporary inventory opens' do
+        expect(CatalogSpec::SOURCE.split('=end').first).to include('open and reclose containers')
+      end
+
+      it 'rejects truncated commands and countless manifests' do
+        stub_const('CatalogSpec::Harness::Lich::Util', double(issue_command: ['Thinking back, you recall']))
+        expect(scan.command('locker manifest', /Thinking/)).to eq([])
+        allow(scan).to receive(:command).and_return(['Thinking back, you recall'])
+        expect(scan.manifest(11, 'Town')).to be_nil
+        allow(scan).to receive(:command).and_return(['There are no items in this locker.'])
+        expect(scan.manifest(11, 'Town')).to eq([])
+      end
+
+      it 'restores locker state even without a count' do
+        expect(scan).to receive(:command).with('open locker', anything, timeout: 5).and_return(['You open the locker.'])
+        expect(scan).to receive(:command).with('close locker', anything)
+        expect(scan.standard_locker).to be_nil
+      end
+
+      it 'closes a locker that opened with another message' do
+        expect(scan).to receive(:command).with('open locker', anything, timeout: 5).and_return(['A trapdoor swings aside.  Your locker is currently holding 0 items.'])
+        expect(scan).to receive(:command).with('close locker', anything)
+        expect(scan.standard_locker).to be_nil
+      end
+
+      it 'avoids nil room lookups and uses a nearby town' do
+        room = double(location: nil, find_nearest_by_tag: 7)
+        rooms = stub_const('CatalogSpec::Harness::Room', double)
+        allow(rooms).to receive(:current).and_return(nil, room)
+        expect(rooms).to receive(:[]).with(7).and_return(double(location: 'Solhaven'))
+        expect(scan.area).to be_nil
+        expect(scan.area).to eq('Solhaven')
+      end
+
+      it 'joins sorter and restarts it even if closing fails' do
+        sorter = double(name: 'sorter')
+        stub_const('CatalogSpec::Harness::Script', double(running?: true, list: [sorter]))
+        allow(scan).to receive(:command).with('open locker', anything, timeout: 5).and_return(['You open the locker.'])
+        allow(scan).to receive(:command).with('close locker', anything).and_raise(IOError)
+        allow(parse).to receive(:locker_open).and_return([0, double(id: 1)])
+        allow(scan).to receive_messages(look_in: [], locker_rows: [])
+        expect(sorter).to receive(:kill).ordered
+        expect(sorter).to receive(:join).with(5).ordered.and_return(sorter)
+        expect(scan).to receive(:start_script).with('sorter').ordered
+        expect { scan.standard_locker }.to raise_error(IOError)
+      end
     end
 
     it 'keeps first_seen, moves last_seen, and counts what changed' do
