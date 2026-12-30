@@ -29,7 +29,8 @@ module MultiSpec
   # The bare Lich calls CustomMulti makes. Extended onto the module, so they
   # win over spec_helper's process-wide put/pause/waitrt? stand-ins.
   module Game
-    attr_accessor :sent, :said, :pauses, :replies, :buffer, :dead, :rt, :castrt, :clock, :xml_while_sending, :server, :in_flight
+    attr_accessor :sent, :said, :pauses, :replies, :buffer, :dead, :rt, :castrt, :clock, :xml_while_sending, :server, :in_flight,
+                  :stunned_until
 
     def reset!
       self.sent = []
@@ -43,6 +44,7 @@ module MultiSpec
       self.xml_while_sending = []
       self.server = nil
       self.in_flight = []
+      self.stunned_until = 0.0
     end
 
     # Queues lines to arrive after a delay on the fake clock. An Integer is a
@@ -71,6 +73,7 @@ module MultiSpec
     def dead? = dead
     def checkrt = rt
     def checkcastrt = castrt
+    def checkstunned = clock < stunned_until
 
     def waitrt?
       seconds = rt
@@ -139,6 +142,22 @@ RSpec.describe 'multi.lic' do
       end
       expect(multi.parse_args('5,--fast,get jade')).to include(commands: ['get jade'], fast: true)
       expect(multi.parse_args('5,say pre--fast')).to include(commands: ['say pre--fast'], fast: false)
+    end
+
+    # dr-scripts' schedule.lic starts multi with
+    # DRC.wait_for_script_to_complete('multi', [commands.join(',')]), which wraps
+    # an argument containing whitespace in double quotes (lich-5
+    # lib/dragonrealms/commons/common.rb:357); Script.start keeps them in vars[0].
+    it 'reads the quoted argument a script passes through DRC.wait_for_script_to_complete' do
+      quote = ->(arg) { arg =~ /\s/ ? "\"#{arg}\"" : arg }
+      expect(multi.parse_args(quote.call('1,forage acantha,stow acantha'))).to include(count: 1, commands: ['forage acantha', 'stow acantha'])
+      expect(multi.parse_args(quote.call('--continue 2,get jade'))).to include(count: 2, commands: ['get jade'], continue_on_missing: true)
+      expect(multi.parse_args('"help"')).to eq(help: true)
+    end
+
+    it 'leaves quotes inside a command alone' do
+      expect(multi.parse_args('2,say "hi there"')).to include(count: 2, commands: ['say "hi there"'])
+      expect(multi.parse_args('"2,say hi')).to include(count: nil)
     end
 
     it 'asks for help on empty input and the help words only' do
@@ -230,6 +249,12 @@ RSpec.describe 'multi.lic' do
       expect(multi.sent).to eq(['get gem', 'get gem'])
     end
 
+    it 'runs :script steps too, for front ends that strip the semicolon' do
+      multi.run('2,get gem,:eloot sell all')
+      expect(script.ran).to eq([['eloot', 'sell all']] * 2)
+      expect(multi.sent).to eq(['get gem', 'get gem'])
+    end
+
     it 'handles pause and sleep steps itself' do
       multi.run('1,pause 1.5,sleep 2,get jade')
       expect(multi.pauses).to include(1.5, 2.0)
@@ -312,10 +337,10 @@ RSpec.describe 'multi.lic' do
   end
 
   describe 'refusal warnings' do
-    it 'reports a command refused again after its retry' do
-      multi.replies['get jade'] = [['...wait 1 seconds.', prompt], ['...wait 1 seconds.', prompt]]
+    it 'reports a command refused on every one of its sends' do
+      multi.replies['get jade'] = Array.new(multi::MAX_SENDS) { ['...wait 1 seconds.', prompt] }
       multi.run('1,get jade,look')
-      expect(multi.sent).to eq(['get jade', 'get jade', 'look'])
+      expect(multi.sent).to eq(['get jade'] * multi::MAX_SENDS + ['look'])
       expect(multi.said).to contain_exactly(a_string_including("'get jade' may not have gone through"))
     end
 
@@ -336,6 +361,73 @@ RSpec.describe 'multi.lic' do
       multi.buffer.push('...wait 2 seconds.', prompt)
       multi.run('1,get jade')
       expect(multi.said).to be_empty
+    end
+  end
+
+  # Verbatim DragonRealms replies (ClickHouse log index, 2026-12): "You are still
+  # stunned." and "Sorry, you may only type ahead 1 command." / "... 2 commands."
+  describe 'stuns and type-ahead, which fput resent' do
+    let(:stunned) { 'You are still stunned.' }
+
+    it 'waits out a stun, then sends the command again' do
+      multi.stunned_until = 2.0
+      multi.replies['get jade'] = [[stunned, prompt]]
+      multi.run('1,get jade,sell jade')
+      expect(multi.sent).to eq(['get jade', 'get jade', 'sell jade'])
+      expect(multi.clock).to be >= 2.0
+      expect(multi.said).to be_empty
+    end
+
+    it 'gives up and warns when every send is refused' do
+      multi.stunned_until = 1.0
+      multi.replies['get jade'] = Array.new(multi::MAX_SENDS) { [stunned, prompt] }
+      multi.run('1,get jade,sell jade')
+      expect(multi.sent).to eq(['get jade'] * multi::MAX_SENDS + ['sell jade'])
+      expect(multi.said).to contain_exactly(a_string_including("'get jade' may not have gone through"))
+    end
+
+    it 'stops polling a stun that never clears, and still finishes' do
+      multi.stunned_until = Float::INFINITY
+      multi.replies['get jade'] = Array.new(multi::MAX_SENDS) { [stunned, prompt] }
+      multi.run('1,get jade')
+      polls = multi.pauses.count(0.25)
+      expect(polls).to be <= (multi::STUN_POLLS + 1) * (multi::MAX_SENDS - 1)
+      expect(multi.sent).to eq(['get jade'] * multi::MAX_SENDS)
+    end
+
+    it 'does not resend after a stun when the character died' do
+      multi.stunned_until = 1.0
+      multi.server = lambda do |_cmd|
+        multi.buffer.push(stunned, prompt)
+        multi.dead = true
+      end
+      multi.run('2,get jade')
+      expect(multi.sent).to eq(['get jade'])
+      expect(multi.said).to eq(['Aborting multi: character is dead.'])
+    end
+
+    ['Sorry, you may only type ahead 1 command.', 'Sorry, you may only type ahead 2 commands.'].each do |line|
+      it "sends the command again a second after #{line.inspect}" do
+        multi.replies['get jade'] = [[line, prompt]]
+        multi.run('1,get jade,sell jade')
+        expect(multi.sent).to eq(['get jade', 'get jade', 'sell jade'])
+        expect(multi.pauses).to include(1)
+        expect(multi.said).to be_empty
+      end
+    end
+
+    it 'reports a type-ahead refusal that arrives after the wait ended' do
+      allow(Time).to receive(:now) { Time.at(multi.clock) }
+      multi.server = lambda do |cmd|
+        if cmd == 'forage acantha'
+          multi.deliver(0.05, 'Someone just arrived.', prompt)
+          multi.deliver(0.3, 'Ok.', prompt)
+        else
+          multi.deliver(0.3, 'Sorry, you may only type ahead 1 command.', prompt)
+        end
+      end
+      multi.run('1,forage acantha,stow acantha,pause 1')
+      expect(multi.said).to contain_exactly(a_string_including("'stow acantha' may not have gone through"))
     end
   end
 end
