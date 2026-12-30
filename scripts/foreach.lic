@@ -29,10 +29,10 @@
 
   changelog:
     1.2.1 (2026-12-29)
-      * Fix `move to <container>` (and `_drag`) hanging indefinitely when a target container is full, closed, or rejects the item
-      * Resolve unambiguous `GameObj.inv`/`GameObj.loot` destination containers before `move` so scripted containers use single-command `_drag`
+      * Fix `move to <container>` (and `_drag`) hanging indefinitely when a target container is full, closed, or rejects the item (pauses on destination/hand refusals like `stash`, skips missing items)
+      * Resolve unambiguous held/worn/room destination containers before `move` so scripted containers use single-command `_drag`
       * Fix `waitcastrt?` passing truthy integer `checkcastrt` instead of `checkcastrt > 0` to statusbar
-      * Fix `pause` referencing undefined `$stormfront` instead of `@stormfront`
+      * Fix `pause` checking legacy global `$stormfront` (always true in Lich 5) instead of `@stormfront` so mono tags are only sent to StormFront
       * Escape recipient name in `giveitem` regex and handle declined/expired/failed offers instead of hanging
     1.2.0 (2026-01-11)
       * Add support for SELLABLE as an attribute.
@@ -881,7 +881,17 @@ module ForeachScript
     :move => /^(f(?:ast)?)?(?:move|mv)\s+(?:(.+)\s+)?to\s+(.*)$/i,
   }
 
-  MOVE_FAIL_PATTERN ||= /won't fit in|is closed\.|cannot hold any more|You (?:can't|cannot) (?:put|drop)|Get what\?|I could not find what you were referring to\.|What were you referring to\?|You can't do that/i
+  MOVE_PAUSE_PATTERN ||= Regexp.union(
+    /won't fit in/i,
+    /\AThat is closed\./i,
+    /You (?:can't|cannot) (?:put|drop)/i,
+    /You need a free hand to pick that up\./i,
+    /You are unable to (?:hold the number of items|handle the additional load)/i,
+    /You can't pick that up!/i,
+    /You can't do that(?! while)/i
+  )
+  MOVE_SKIP_PATTERN ||= /Get what\?|I could not find what you were referring to\.|What were you referring to\?/i
+  MOVE_FAIL_PATTERN ||= Regexp.union(MOVE_PAUSE_PATTERN, MOVE_SKIP_PATTERN)
   MOVE_DRAG_RESULT ||= Regexp.union(/<(?:right|left)>Empty/, MOVE_FAIL_PATTERN)
   MOVE_PUT_RESULT ||= Regexp.union(/<(?:right|left)>/, MOVE_FAIL_PATTERN)
 
@@ -1425,10 +1435,14 @@ module ForeachScript
     query = where.sub(/\Amy\s+/i, '').strip
     return where if query.empty?
 
-    pattern = /\b#{Regexp.escape(query)}\b/i
-    candidates = GameObj.inv.select { |obj| obj.name =~ pattern || obj.noun.casecmp?(query) }
+    pattern = /(?:\A|\s)#{Regexp.escape(query)}\z/i
+    matcher = proc { |obj| obj.noun.to_s.casecmp?(query) || obj.name.to_s =~ pattern }
+
+    held = [GameObj.right_hand, GameObj.left_hand].select { |obj| obj && obj.id && obj.name != 'Empty' }
+    inv_pool = (held + Array(GameObj.inv)).uniq(&:id)
+    candidates = inv_pool.select(&matcher)
     if candidates.empty? && !my_only
-      candidates = GameObj.loot.select { |obj| obj.name =~ pattern || obj.noun.casecmp?(query) }
+      candidates = Array(GameObj.loot).select(&matcher)
     end
 
     if candidates.length == 1 && candidates.first.id
@@ -1438,6 +1452,27 @@ module ForeachScript
     end
 
     where
+  end
+
+  def self.execute_move_command(cmd, result_pattern, statusbar: nil)
+    result = dothistimeout(cmd, 5, result_pattern)
+    return :ok if result.is_a?(String) && !(result =~ MOVE_FAIL_PATTERN)
+
+    detail = result ? result.gsub(/<[^>]+>/, '').strip : 'timed out'
+    if result.is_a?(String) && result =~ MOVE_SKIP_PATTERN
+      echo "Move skipped: #{detail}"
+      return :skip
+    end
+
+    echo "Move failed (#{detail}), pausing script."
+    script_name = @script ? @script.name : 'foreach'
+    echo "#{$lich_char}unpause #{script_name} to continue anyways, or abort with #{$lich_char}kill #{script_name}"
+    if statusbar
+      statusbar.status_until('Paused') { pause_script }
+    else
+      pause_script
+    end
+    :paused
   end
 
   def self.giveitem_pattern(recipient)
@@ -2018,13 +2053,8 @@ module ForeachScript
                 if floor
                   if immediate
                     put "_drag #{what} drop"
-                  else
-                    result = dothistimeout("_drag #{what} drop", 5, MOVE_DRAG_RESULT)
-                    if result.nil? || result =~ MOVE_FAIL_PATTERN
-                      detail = result ? result.gsub(/<[^>]+>/, '').strip : 'timed out'
-                      echo "Move failed: #{detail}"
-                      before_next = proc { waitrt? }
-                    end
+                  elsif self.execute_move_command("_drag #{what} drop", MOVE_DRAG_RESULT, statusbar: statusbar) != :ok
+                    before_next = proc { waitrt? }
                   end
                   next
                 end
@@ -2033,13 +2063,8 @@ module ForeachScript
                 if where[0] == '#'
                   if immediate
                     put "_drag #{what} #{where}"
-                  else
-                    result = dothistimeout("_drag #{what} #{where}", 5, MOVE_DRAG_RESULT)
-                    if result.nil? || result =~ MOVE_FAIL_PATTERN
-                      detail = result ? result.gsub(/<[^>]+>/, '').strip : 'timed out'
-                      echo "Move failed: #{detail}"
-                      before_next = proc { waitrt? }
-                    end
+                  elsif self.execute_move_command("_drag #{what} #{where}", MOVE_DRAG_RESULT, statusbar: statusbar) != :ok
+                    before_next = proc { waitrt? }
                   end
                   next
                 end
@@ -2050,24 +2075,16 @@ module ForeachScript
               unless holding
                 zput(get_command, fast || immediate)
               end
-              if immediate
-                put put_command
-                next if floor
-              else
-                result = dothistimeout(put_command, 5, MOVE_PUT_RESULT)
-                if result.nil? || result =~ MOVE_FAIL_PATTERN
-                  detail = result ? result.gsub(/<[^>]+>/, '').strip : 'timed out'
-                  echo "Move failed: #{detail}"
-                  before_next = proc { waitrt? }
-                  next
-                end
-                next if floor
+              if self.execute_move_command(put_command, MOVE_PUT_RESULT, statusbar: statusbar) != :ok
+                before_next = proc { waitrt? }
+                next
+              end
+              next if floor
 
-                unless where[0] == '#' or move_container_cache.include?(where)
-                  nil until get =~ /^(?:(?:<.*>)?You (?:put|place|absent-mindedly drop|tuck|pop) (?:[^<]*)<a exist="(-?\d+).*?<\/a>.*<a exist="(-?\d+).*?<\/a)|<prompt/
-                  # move_container_cache[where] = ($2 and (GameObj.inv.find{|x| x.id == $2} || GameObj.loot.find{|x| x.id == $2})) ? "##{$2}" : false
-                  move_container_cache[where] = ($2 ? "##{$2}" : false)
-                end
+              unless where[0] == '#' or move_container_cache.include?(where)
+                nil until get =~ /^(?:(?:<.*>)?You (?:put|place|absent-mindedly drop|tuck|pop) (?:[^<]*)<a exist="(-?\d+).*?<\/a>.*<a exist="(-?\d+).*?<\/a)|<prompt/
+                # move_container_cache[where] = ($2 and (GameObj.inv.find{|x| x.id == $2} || GameObj.loot.find{|x| x.id == $2})) ? "##{$2}" : false
+                move_container_cache[where] = ($2 ? "##{$2}" : false)
               end
             elsif command =~ /^wait(?:mana|mp) (-?\d+)$/
               before_next.call if before_next
