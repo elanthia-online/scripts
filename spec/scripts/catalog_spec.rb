@@ -265,6 +265,13 @@ RSpec.describe 'catalog' do
       expect(parse.locker(['WARNING: You currently possess lockers in multiple towns.  However, you are no longer eligible for them.'])).to eq('multi')
     end
 
+    it 'uses the usual names of Teras Isle and River\'s Rest lockers' do
+      { 'the town of Kharam Dzu' => 'Teras Isle', 'the town of Kharam-Dzu' => 'Teras Isle', 'the County of Torre' => "River's Rest",
+        'the town of the County of Torre' => "River's Rest", 'the town of Icemule Trace' => 'Icemule Trace' }.each do |place, town|
+        expect(parse.locker(["Your locker is currently located in #{place}."])).to eq(town)
+      end
+    end
+
     it 'reads the items a LOOK IN reply links' do
       lines = ['In the <a exist="5" noun="bag">gold paper bag</a> you see <a exist="6" noun="ring">a gold ring</a> and <a exist="7" noun="gem">a blue gem</a>.']
       expect(parse.look_contents(lines)).to eq([['6', 'ring', 'a gold ring'], ['7', 'gem', 'a blue gem']])
