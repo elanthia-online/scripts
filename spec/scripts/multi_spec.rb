@@ -386,13 +386,12 @@ RSpec.describe 'multi.lic' do
       expect(multi.said).to contain_exactly(a_string_including("'get jade' may not have gone through"))
     end
 
-    it 'stops polling a stun that never clears, and still finishes' do
+    it 'waits about a minute for a stun that never clears, then resends anyway' do
       multi.stunned_until = Float::INFINITY
       multi.replies['get jade'] = Array.new(multi::MAX_SENDS) { [stunned, prompt] }
       multi.run('1,get jade')
-      polls = multi.pauses.count(0.25)
-      expect(polls).to be <= (multi::STUN_POLLS + 1) * (multi::MAX_SENDS - 1)
       expect(multi.sent).to eq(['get jade'] * multi::MAX_SENDS)
+      expect(multi.clock).to be_between(2 * 60, 2 * 61)
     end
 
     it 'does not resend after a stun when the character died' do
