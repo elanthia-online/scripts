@@ -11,7 +11,8 @@ module KSwoleSpec
     class << self
       attr_accessor :lines, :replies, :commands, :avail_feats, :known_feats, :avail_shields,
                     :debuffs, :buffs, :cooldowns, :stunned, :sleeping, :muckled, :silenced, :cutthroat,
-                    :known_spells, :affordable_spells, :running_scripts, :paused_scripts
+                    :known_spells, :affordable_spells, :running_scripts, :paused_scripts,
+                    :raise_on_dothistimeout, :raise_on_force_channel
     end
 
     def self.reset!
@@ -33,6 +34,8 @@ module KSwoleSpec
       self.affordable_spells = []
       self.running_scripts = []
       self.paused_scripts = []
+      self.raise_on_dothistimeout = false
+      self.raise_on_force_channel = false
     end
 
     module Feat
@@ -61,7 +64,12 @@ module KSwoleSpec
     FakeSpell = Struct.new(:num) do
       def known? = Harness.known_spells.include?(num)
       def affordable? = Harness.affordable_spells.include?(num)
-      def force_channel(target) = Harness.commands << :"force_channel_#{num}_#{target}"
+
+      def force_channel(target)
+        raise 'channel error' if Harness.raise_on_force_channel
+
+        Harness.commands << :"force_channel_#{num}_#{target}"
+      end
     end
 
     module Spell
@@ -97,8 +105,12 @@ module KSwoleSpec
       def self.fput(cmd) = Harness.commands << [:fput, cmd]
 
       def self.dothistimeout(cmd, _timeout, _rx)
+        raise 'timeout error' if Harness.raise_on_dothistimeout
+
         Harness.commands << [:dothistimeout, cmd]
-        Harness.replies.shift
+        reply = Harness.replies.shift
+        Harness.debuffs.clear if cmd == 'feat dispel' && reply.to_s.include?('scouring away')
+        reply
       end
 
       def self.wait
@@ -117,18 +129,17 @@ end
 RSpec.describe 'kswole.lic' do
   let(:harness) { KSwoleSpec::Harness }
   let(:kswole) { KSwoleSpec::Harness::KSwole }
+  let(:prep_line) { 'A flickering mist-wreathed banshee raises her voice in a shrill, eerie song.' }
+  let(:dispel_ok) { 'You reach for the emptiness within.  A single, hollow note reverberates through your core, resonating outward and scouring away the energies that cling to you.' }
 
   before { harness.reset! }
 
-  it 'does not freeze in wait or double-fire feat absorb when on cooldown' do
+  it 'does not freeze in wait on feat absorb cooldown and still dispels active debuffs on the same line' do
     harness.avail_feats = ['Absorb Magic', 'Dispel Magic']
-    harness.lines = [
-      'A flickering mist-wreathed banshee raises her voice in a shrill, eerie song.',
-      'You are tangled in a web.'
-    ]
+    harness.lines = [prep_line]
     harness.replies = [
       'You strain, but the void within remains stubbornly out of reach.  You need more time.',
-      'You reach for the emptiness within.  A single, hollow note reverberates through your core, resonating outward and scouring away the energies that cling to you.'
+      dispel_ok
     ]
     harness.debuffs = ['Web']
 
@@ -142,10 +153,39 @@ RSpec.describe 'kswole.lic' do
     )
   end
 
+  it 'still dispels active debuffs on the same line after a refused shield mind' do
+    harness.avail_shields = ['Shield Mind']
+    harness.avail_feats = ['Dispel Magic']
+    harness.lines = [prep_line]
+    harness.replies = [
+      'You cannot muster the necessary focus to shield your mind and soul quite so soon.',
+      dispel_ok
+    ]
+    harness.debuffs = ['Calm']
+
+    kswole.run
+
+    expect(harness.commands).to eq(
+      [
+        [:dothistimeout, 'shield mind'],
+        [:dothistimeout, 'feat dispel']
+      ]
+    )
+  end
+
+  it 'skips feat absorb while sleeping' do
+    harness.avail_feats = ['Absorb Magic']
+    harness.sleeping = true
+    harness.lines = [prep_line]
+
+    kswole.run
+    expect(harness.commands).to eq([])
+  end
+
   it 'skips shield mind while Assaulting or muckled' do
     harness.avail_shields = ['Shield Mind']
     harness.buffs = ['Assaulting']
-    harness.lines = ['A flickering mist-wreathed banshee raises her voice in a shrill, eerie song.']
+    harness.lines = [prep_line]
 
     kswole.run
     expect(harness.commands).to eq([])
@@ -153,32 +193,66 @@ RSpec.describe 'kswole.lic' do
     harness.reset!
     harness.avail_shields = ['Shield Mind']
     harness.muckled = true
-    harness.lines = ['A flickering mist-wreathed banshee raises her voice in a shrill, eerie song.']
+    harness.lines = [prep_line]
 
     kswole.run
     expect(harness.commands).to eq([])
   end
 
   it 'skips Mental Acuity 1218 when silenced or cutthroat' do
-    harness.known_feats = ['Mental Acuity']
-    harness.known_spells = [1218]
-    harness.affordable_spells = [1218]
-    harness.debuffs = ['Calm']
-    harness.silenced = true
+    %i[silenced cutthroat].each do |flag|
+      harness.reset!
+      harness.known_feats = ['Mental Acuity']
+      harness.known_spells = [1218]
+      harness.affordable_spells = [1218]
+      harness.debuffs = ['Calm']
+      harness.public_send(:"#{flag}=", true)
+      harness.lines = ['Some ambient line.']
+
+      kswole.run
+      expect(harness.commands).to eq([])
+    end
+  end
+
+  it 'allows feat dispel while webbed/muckled, but skips it while sleeping' do
+    harness.avail_feats = ['Dispel Magic']
+    harness.debuffs = ['Web']
+    harness.muckled = true
+    harness.lines = ['Some ambient line.']
+    harness.replies = [dispel_ok]
+
+    kswole.run
+    expect(harness.commands).to eq([[:dothistimeout, 'feat dispel']])
+
+    harness.reset!
+    harness.avail_feats = ['Dispel Magic']
+    harness.debuffs = ['Web']
+    harness.sleeping = true
     harness.lines = ['Some ambient line.']
 
     kswole.run
     expect(harness.commands).to eq([])
   end
 
-  it 'still allows feat dispel while webbed/muckled (as long as not sleeping)' do
-    harness.avail_feats = ['Dispel Magic']
-    harness.debuffs = ['Web']
-    harness.muckled = true
-    harness.lines = ['Some ambient line.']
-    harness.replies = ['You reach for the emptiness within.  A single, hollow note reverberates through your core, resonating outward and scouring away the energies that cling to you.']
+  it 'unpauses paused scripts via ensure if shield mind or Mental Acuity 1218 raises' do
+    harness.avail_shields = ['Shield Mind']
+    harness.running_scripts = ['bigshot']
+    harness.raise_on_dothistimeout = true
+    harness.lines = [prep_line]
 
-    kswole.run
-    expect(harness.commands).to eq([[:dothistimeout, 'feat dispel']])
+    expect { kswole.run }.to raise_error('timeout error')
+    expect(harness.paused_scripts).to eq([[:pause, 'bigshot'], [:unpause, 'bigshot']])
+
+    harness.reset!
+    harness.known_feats = ['Mental Acuity']
+    harness.known_spells = [1218]
+    harness.affordable_spells = [1218]
+    harness.debuffs = ['Calm']
+    harness.running_scripts = ['bigshot']
+    harness.raise_on_force_channel = true
+    harness.lines = ['Some ambient line.']
+
+    expect { kswole.run }.to raise_error('channel error')
+    expect(harness.paused_scripts).to eq([[:pause, 'bigshot'], [:unpause, 'bigshot']])
   end
 end
