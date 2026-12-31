@@ -428,6 +428,32 @@ RSpec.describe 'notify.lic' do
                                                                ["Dayzed's health is at 50%", true]
                                                              ])
     end
+
+    it 'escalates and pins a second low-health alert while poison stays active across a cooldown' do
+      received = []
+      stub_const('Notify::TIMEOUT', 0.25)
+      allow(Notify).to receive(:should_inform_user?).and_return(
+        'Dayzed is poisoned!',
+        "Dayzed's health is at 50%",
+        'Dayzed is poisoned!',
+        'Dayzed is poisoned!',
+        "Dayzed's health is at 50%",
+        false
+      )
+      allow(Notify).to receive(:notify) { |msg| received << msg }
+
+      thread = Notify.fork
+      sleep 1.2
+      thread.kill
+      thread.join(1)
+
+      expect(received.map { |m| [m[:body], m[:pin]] }).to eq([
+                                                               ['Dayzed is poisoned!', true],
+                                                               ["Dayzed's health is at 50%", true],
+                                                               ['Dayzed is poisoned!', false],
+                                                               ["Dayzed's health is at 50%", true]
+                                                             ])
+    end
   end
 
   describe 'Sink.read disconnect handling' do
