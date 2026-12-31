@@ -34,7 +34,6 @@
 =end
 
 require 'sequel'
-require 'csv'
 require 'fileutils'
 
 module CatalogDB
@@ -403,14 +402,15 @@ module CatalogDB
   # Turns game output into rows. Nothing here talks to the game.
   module Parse
     %i[LEADING_ARTICLE PLURALS TICKET_LINE ENTRY_LINE BANK_LINE BANK_SINGLE BANK_END LUMNIS_EXP LUMNIS_TIERS LUMNIS_REFRESH LUMNIS_SCHEDULED
-       LUMNIS_LAST_SCHEDULE LOCKER_INFO LOCKER_TOWNS SOCIETIES GEMSTONE_LINE GEMSTONE_PROPERTY JAR_LOOK STACK_READ BOH_LINE OREMONGER_LINE
+       LUMNIS_LAST_SCHEDULE LOCKER_INFO LOCKER_TOWNS SOCIETIES GEMSTONE_LINE GEMSTONE_PROPERTY JAR_LOOK STACK_READ BOH_LINE OREMONGER_LINE LOOK_ITEM LOOK_LINK LOOK_SORTED LOOK_DOSES
        LOCKER_CONTAINER MANIFEST_COUNT MANIFEST_OUTSIDE MANIFEST_INSIDE MANIFEST NOUN_LONG NOUN_MEDIUM NOUN_SHORT].each { |name| remove_const(name) if const_defined?(name, false) }
 
     LEADING_ARTICLE = /\A(?:an?|some|the)\s+/i
 
     PLURALS = {
       'blades' => 'blade', 'branches' => 'branch', 'cabochons' => 'cabochon',
-      'chunks' => 'chunk', 'fragments' => 'fragment', 'slivers' => 'sliver', 'spindles' => 'spindle',
+      'chunks' => 'chunk', 'disks' => 'disk', 'fragments' => 'fragment', 'lengths' => 'length',
+      'lumps' => 'lump', 'pinchs' => 'pinch', 'rounds' => 'round', 'vials' => 'vial', 'slivers' => 'sliver', 'spindles' => 'spindle',
       'essences' => 'essence', 'fans' => 'fan', 'globes' => 'globe', 'motes' => 'mote',
       'pieces' => 'piece', 'rose gold fire' => 'rose-gold fire', 'shards' => 'shard',
       'slices' => 'slice', 'teeth' => 'tooth'
@@ -444,8 +444,17 @@ module CatalogDB
 
     JAR_LOOK = /you see (?<amount>\d+) portions? of (?<contents>.*?)\.\s*It is (?<status>[^.]+)\./
     STACK_READ = /has (?<amount>[\d,]+) uses?|entitles the presenter to (?<amount>\d+)/
-    BOH_LINE = /^(?:<popBold\/>)?\d+\. +(?:an? )?(?<name>.*?)(?:<pushBold\/>)? \((?<amount>\d+|unlimited)(?<extra>.*?)$/
+    BOH_LINE = /^(?:<popBold\/>)?\d+\. +(?:an? |some )?(?<name>.*?)(?:<pushBold\/>)? \((?<amount>\d+|unlimited)(?<extra>.*?)$/
     OREMONGER_LINE = /^\d+\.(?<extra> +)(?<amount>\d+|unlimited) pieces? of (?<name>.*?)$/
+
+    # one item in a LOOK IN reply: short is the name the game links, name has
+    # the words around it too ("chest" => "small chest engraved with roses")
+    LOOK_ITEM = Struct.new(:id, :noun, :short, :name, :amount)
+    LOOK_LINK = /<a exist="(-?\d+)" noun="([^"]+)">([^<]*)<\/a>/
+    # FLAG SORTEDVIEW ON lists contents by category: "Weapons [2]: a dagger (2)"
+    LOOK_SORTED = /^(?:<(?:push|pop)Bold\/>)*[A-Z][^<\[\]:]* \[\d+\]:(?<items>.*)/
+    # what a herb kit says about its herbs, after its contents
+    LOOK_DOSES = /\.?\s*The <a [^>]*>[^<]*<\/a> contains (?:DOSE|TINCTURE)s of .*/m
 
     LOCKER_CONTAINER = /[IO]n a.*?(?:armor|weapon|clothing|deep|magical item) (?<noun>stand|rack|wardrobe|chest|bin)/i
     MANIFEST_COUNT = /Obvious items?: *(?<count>\d+)/
@@ -598,7 +607,7 @@ module CatalogDB
     # @return [String] a plural item name made singular: "uncut diamonds" => "uncut diamond"
     def self.singular(str)
       str = str.to_s.strip
-      str = "#{$2}#{'y' if $3 == 'ies'}" if str =~ /^(containing )?(.*?)(ies|(?<=onyx)es|(?<=z)es|(?<!mos|glas)s)?$/
+      str = "#{$2}#{'y' if $3 == 'ies'}" if str =~ /^(containing )?(.*?)(ies|(?<=onyx)es|(?<=z)es|(?<!mos|glas|ambergri)s)?$/
       str.gsub(/\b(#{PLURALS.keys.join('|')})\b/, PLURALS)
     end
 
@@ -623,7 +632,13 @@ module CatalogDB
 
     # @return [String] the item's type from GameObj data, or "unknown"
     def self.item_type(name, noun)
-      types = GameObj.new(0, noun, name).type.to_s.split(',') - ['uncommon']
+      clean_type(GameObj.new(0, noun, name).type)
+    end
+
+    # @param type [String, nil] a GameObj type list
+    # @return [String] the same without "uncommon", or "unknown"
+    def self.clean_type(type)
+      types = type.to_s.split(',') - ['uncommon']
       types.empty? ? 'unknown' : types.join(',')
     end
 
@@ -644,16 +659,41 @@ module CatalogDB
     def self.tree_rows(item, location_id, path = [])
       name = (item.long.to_s.empty? ? item.name : item.long).to_s.sub(LEADING_ARTICLE, '')
       flags = item.flags
-      row = item_row(location_id, path, name, item.noun, item: item,
+      row = item_row(location_id, path, name, item.noun, item: item, type: clean_type(item.type),
                      marked: flags.include?('marked'), registered: flags.include?('registered'), hidden: flags.include?('hidden'))
       [row] + item.contents.flat_map { |child| tree_rows(child, location_id, path + [item.noun]) }
     end
 
-    # @return [Array<Array(String, String, String)>] id, noun and name of each
-    #   item linked after "you see" in a LOOK IN reply
-    def self.look_contents(lines)
-      seen = lines.join(' ')[/you see (.*)/m, 1].to_s
-      seen.scan(/<a exist="(-?\d+)" noun="([^"]+)">([^<]*)<\/a>/)
+    # Reads what LOOK IN says a container holds, with FLAG SORTEDVIEW on or off.
+    #
+    # @param container_id [String, nil] reads the <inv> tags the game sends for
+    #   this container when it has them (one per item), else the text
+    # @return [Array<LOOK_ITEM>]
+    def self.look_contents(lines, container_id = nil)
+      all = lines.join("\n")
+      tagged = all.scan(/<inv id=['"]#{Regexp.escape(container_id.to_s)}['"]> ([^<]*#{LOOK_LINK}[^<]*)<\/inv>/).map(&:first)
+      return tagged.flat_map { |text| look_items(text) }.uniq(&:id) unless tagged.empty?
+
+      sorted = lines.filter_map { |line| LOOK_SORTED.match(line)&.[](:items) }
+      sorted = [all[/you see (.*)/m, 1].to_s.sub(LOOK_DOSES, '')] if sorted.empty?
+      sorted.flat_map { |text| look_items(text) }
+    end
+
+    # @param list [String] linked items: "a <a>ring</a> with a gem, a <a>rock</a> (2) and ..."
+    # @return [Array<LOOK_ITEM>]
+    def self.look_items(list)
+      parts = list.split(/(?=<a exist=)/)
+      before = parts.first.to_s.start_with?('<a exist=') ? '' : text(parts.shift)
+      parts.filter_map do |part|
+        m = LOOK_LINK.match(part) or next
+        gap = text(m.post_match)
+        # the words between two links end one item and start the next
+        after, _, following = part.equal?(parts.last) ? gap.partition(/\.(?:\s|\z)/) : gap.rpartition(gap.include?(',') ? ',' : /\band\b/)
+        amount = after[/\((\d+)\)\s*\z/, 1]
+        name = "#{before.sub(/\A\s*and\b/, '')}#{m[3]}#{after.sub(/\s*\(\d+\)\s*\z/, '')}".strip.sub(LEADING_ARTICLE, '')
+        before = following
+        LOOK_ITEM.new(m[1], m[2], m[3].sub(LEADING_ARTICLE, ''), name, (amount || 1).to_i)
+      end
     end
 
     # Reads OPEN LOCKER.
@@ -702,6 +742,7 @@ module CatalogDB
                elsif m[:extra] =~ /specimen/ then 'specimen'
                elsif lines.first =~ /gemstones/ then 'gemstone'
                elsif pattern == OREMONGER_LINE then 'ore'
+               elsif lines.first =~ /tackle box/ then ['fishing', m[:name][/\b(?:lure|weight)\b/]].compact.join(' ')
                end
         { name: text(m[:name]).strip, amount: m[:amount] =~ /\d/ ? m[:amount].to_i : 1, type: type }
       end
@@ -771,9 +812,9 @@ module CatalogDB
     LOCKER_OPEN = /You open|already open|locker is currently holding|What were you referring|You (?:don't|do not|can't|cannot)|I could not find/
     # a blank first line is LOOK IN at something that isn't a container,
     # answered with its description
-    LOOK_START = /^\s*$|exist="|There is nothing|That is closed|could not find|You see the shifting form| is empty\.|^Inside the /
-    OPEN_START = /You open|exist="|already open|open already|any way to do that|referring to|\blocked\b/
-    CLOSE_START = /exist="|already closed|any way to do that|referring to|You tie/
+    LOOK_START = /^\s*$|^There is nothing|^That is closed|could not find|^You see the shifting form|^The .* is empty\.|^(?:In|On|Inside) (?:the|your) /
+    OPEN_START = /You open|already open|open already|any way to do that|referring to|could not find|\blocked\b/
+    CLOSE_START = /^You close|noun="locker"|already closed|any way to do that|referring to|could not find|You tie/
     NOT_OPENED = /already open|open already|any way to do that|referring to|\blocked\b/
     BOH_START = Regexp.union(/has multiple pockets/, /^Fashioned (?:from|of)/, /^Crafted from/, /^(?:<popBold\/>)?\d+\. +/,
                              /^There is nothing in there\./, /^You realize/, /^Sifting through/, /^Glancing over your/)
@@ -786,10 +827,18 @@ module CatalogDB
       lines.last =~ PROMPT ? lines[0...-1] : []
     end
 
+    # @return [Regexp] +start+, or a line that names item +id+. Other people's
+    #   actions link items too, so a link alone doesn't make a line the reply.
+    def self.about(id, start)
+      Regexp.union(/\b(?:exist|id)=["']#{Regexp.escape(id.to_s)}["']/, start)
+    end
+
+    # @yield [Array<String>] whether the lines are the reply, for commands whose
+    #   first line can't tell
     def self.inspect_item(cmd, start, timeout: 3)
       2.times do
         lines = command(cmd, start, timeout: timeout)
-        return lines unless lines.empty?
+        return lines unless lines.empty? || (block_given? && !yield(lines))
       end
       CatalogDB.say("no answer to #{cmd}, kept what was saved for this scan", 'warn')
       throw :unreadable
@@ -887,16 +936,19 @@ module CatalogDB
     #
     # @return [Boolean] whether this opened it (false if it was already open)
     def self.open_container(id, where = nil)
-      reply = inspect_item("open ##{id} #{where}".strip, OPEN_START).join("\n")
+      reply = inspect_item("open ##{id} #{where}".strip, about(id, OPEN_START)).join("\n")
       (reply.include?(%(exist="#{id}")) || reply.match?(/\bYou open\b/)) && !reply.match?(NOT_OPENED)
     end
 
     def self.close_container(id, where = nil)
-      command("close ##{id} #{where}".strip, CLOSE_START, timeout: 3)
+      command("close ##{id} #{where}".strip, about(id, CLOSE_START), timeout: 3)
     end
 
     def self.look_in(id, where = nil)
-      inspect_item("look in ##{id} #{where}".strip, LOOK_START)
+      # after a blank line comes a description, which links nothing
+      inspect_item("look in ##{id} #{where}".strip, about(id, LOOK_START)) do |lines|
+        !lines.first.strip.empty? || lines.none? { |line| line.include?('exist="') } || lines.any? { |line| line.include?(%("#{id}")) }
+      end
     end
 
     def self.noopen?(name)
@@ -1051,7 +1103,7 @@ module CatalogDB
           end
         end
         rows = locker_rows(container, [], look_in(container.id))
-        counted = rows.count { |row| row[:stack].empty? }
+        counted = rows.sum { |row| row[:stack].empty? ? row[:amount] : 0 }
         CatalogDB.say("read #{counted} locker items, the game says #{holding}", 'warn') if holding && counted != holding
         rows
       end
@@ -1068,14 +1120,14 @@ module CatalogDB
     # @param look [Array<String>] the LOOK IN reply for +container+
     def self.locker_rows(container, path, look, where = 'in locker')
       contents(container, look).flat_map do |obj|
-        name = [obj.before_name, obj.name, obj.after_name].compact.join(' ').strip.sub(Parse::LEADING_ARTICLE, '')
-        row = Parse.item_row(LOCKER, path, name, obj.noun.to_s)
+        name = obj.name
+        row = Parse.item_row(LOCKER, path, name, obj.noun, amount: obj.amount, type: Parse.item_type(obj.short, obj.noun))
         rows = [row]
         if row[:type] =~ /\bjar\b/ && CatalogDB.setting('jar')
           row[:item] = obj
           rows.concat(jar_rows(row, where))
           row.delete(:item)
-        elsif obj.type.to_s =~ /container|clothing/ && !noopen?(name)
+        elsif row[:type] =~ /container|clothing/ && !noopen?(name)
           opened = open_container(obj.id, where)
           begin
             look = look_in(obj.id, where)
@@ -1088,20 +1140,25 @@ module CatalogDB
       end
     end
 
-    # What a container holds: the items linked in its LOOK IN reply, or, when
-    # the reply links none, what Lich has for it (filled in a moment after
+    # What a container holds: the items in its LOOK IN reply, or, when
+    # the reply has none, what Lich has for it (filled in a moment after
     # the reply).
     #
-    # @return [Array<GameObj>]
+    # @param container [GameObj, Parse::LOOK_ITEM]
+    # @return [Array<Parse::LOOK_ITEM>]
     def self.contents(container, look)
-      linked = Parse.look_contents(look)
-      return linked.map { |id, noun, name| GameObj.new(id, noun, name) } unless linked.empty?
+      found = Parse.look_contents(look, container.id)
+      return found if found.any? || look.any? { |line| line.include?('There is nothing in') }
 
+      container = GameObj.new(container.id, container.noun, container.short) if container.is_a?(Parse::LOOK_ITEM)
       10.times do
         break if container.contents
         sleep 0.1
       end
-      container.contents.to_a
+      container.contents.to_a.map do |obj|
+        name = [obj.before_name, obj.name, obj.after_name].compact.join(' ').strip.sub(Parse::LEADING_ARTICLE, '')
+        Parse::LOOK_ITEM.new(obj.id, obj.noun.to_s, obj.name.to_s, name, 1)
+      end
     end
 
     # Rows for one LOCKER MANIFEST, trying up to three times when lines go missing.
@@ -1507,6 +1564,7 @@ module CatalogDB
         end
       end
       if format == 'csv'
+        require 'csv' # a separate gem since Ruby 3.4, so only loaded when used
         CSV.open(file, 'w') do |csv|
           csv << headers
           rows.each { |row| csv << row }
@@ -1762,6 +1820,8 @@ module CatalogDB
       file = File.join(dir, extras[:file] || "#{target}_#{Time.now.strftime('%Y-%m-%d_%H-%M-%S')}.#{format == 'csv' ? 'csv' : 'txt'}")
       Output.export(headers, rows, file, format)
       CatalogDB.say "exported #{rows.size} row#{'s' unless rows.size == 1} to #{file}"
+    rescue LoadError
+      abort_with('catalog: the csv gem is missing, use format=txt or format=pipe')
     rescue SystemCallError, IOError => e
       abort_with("catalog: could not export: #{e.message}")
     end

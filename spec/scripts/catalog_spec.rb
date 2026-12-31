@@ -45,6 +45,7 @@ module CatalogSpec
 
   FakeItem = Struct.new(:id, :noun, :name, :long, :flags, :children, :parent_item) do
     def contents = children
+    def type = CatalogSpec::Harness::GameObj.new(id, noun, name).type
   end
 
   module Harness
@@ -272,10 +273,52 @@ RSpec.describe 'catalog' do
       end
     end
 
-    it 'reads the items a LOOK IN reply links' do
-      lines = ['In the <a exist="5" noun="bag">gold paper bag</a> you see <a exist="6" noun="ring">a gold ring</a> and <a exist="7" noun="gem">a blue gem</a>.']
-      expect(parse.look_contents(lines)).to eq([['6', 'ring', 'a gold ring'], ['7', 'gem', 'a blue gem']])
-      expect(parse.look_contents(['There is nothing in there.'])).to eq([])
+    describe '.look_contents' do
+      def items(*args)
+        parse.look_contents(*args).map(&:to_a)
+      end
+
+      it 'reads the items a LOOK IN reply links' do
+        lines = ['In the <a exist="5" noun="bag">gold paper bag</a> you see <a exist="6" noun="ring">a gold ring</a> and <a exist="7" noun="gem">a blue gem</a>.']
+        expect(items(lines)).to eq([['6', 'ring', 'gold ring', 'gold ring', 1], ['7', 'gem', 'blue gem', 'blue gem', 1]])
+        expect(items(['There is nothing in there.'])).to eq([])
+      end
+
+      it 'keeps the words around a link with the right item' do
+        lines = ['In the <a exist="5" noun="chest">chest</a> you see <a exist="6" noun="coins">some silver coins</a>, a heavy gold griffon talon <a exist="7" noun="necklace">necklace</a>, ' \
+                 'a <a exist="8" noun="knife">vultite knife</a> with a raven and feather pommel and an <a exist="9" noun="orb">indigo orb</a>.']
+        expect(items(lines).map { |i| i[3] }).to eq(['silver coins', 'heavy gold griffon talon necklace', 'vultite knife with a raven and feather pommel', 'indigo orb'])
+      end
+
+      it 'reads a sorted reply (FLAG SORTEDVIEW ON), with identical items counted' do
+        lines = [
+          'In the <a exist="5" noun="sack">burlap sack</a>:',
+          '<pushBold/>Gems [4]:<popBold/> a <a exist="6" noun="dreamstone">slice of grey dreamstone</a> (3), a <a exist="7" noun="scoria">ruby scoria</a>',
+          '<pushBold/>Magic Items [2]:<popBold/> a <a exist="8" noun="jar">short glass jar</a> containing uncut emeralds (2)',
+          'Total items: 6'
+        ]
+        expect(items(lines)).to eq([
+                                     ['6', 'dreamstone', 'slice of grey dreamstone', 'slice of grey dreamstone', 3],
+                                     ['7', 'scoria', 'ruby scoria', 'ruby scoria', 1],
+                                     ['8', 'jar', 'short glass jar', 'short glass jar containing uncut emeralds', 2]
+                                   ])
+      end
+
+      it "prefers the container's own item tags, and ignores other containers'" do
+        lines = [
+          %q(<container id='5' title='Sack'/><clearContainer id="5"/><inv id='5'>In the <a exist="5" noun="sack">sack</a>:</inv><inv id='5'> a <a exist="6" noun="gem">blue gem</a></inv>) +
+            %q(<inv id='5'> a <a exist="7" noun="gem">blue gem</a></inv><inv id='9'> a <a exist="10" noun="rock">rock</a></inv>In the <a exist="5" noun="sack">burlap sack</a>:),
+          '<pushBold/>Gems [2]:<popBold/> a <a exist="6" noun="gem">blue gem</a> (2)',
+          'Total items: 2'
+        ]
+        expect(items(lines, '5')).to eq([['6', 'gem', 'blue gem', 'blue gem', 1], ['7', 'gem', 'blue gem', 'blue gem', 1]])
+      end
+
+      it "leaves out an herb kit's list of doses" do
+        lines = ['In the <a exist="5" noun="kit">herb kit</a> you see a <a exist="6" noun="vial">glass vial</a>.  ' \
+                 'The <a exist="5" noun="kit">kit</a> contains DOSEs of the following solid herbs: <a exist="7" noun="acantha">acantha</a> (36), <a exist="8" noun="ambrominas">ambrominas</a> (10).']
+        expect(items(lines).map(&:first)).to eq(['6'])
+      end
     end
 
     describe '.locker_open' do
@@ -308,6 +351,9 @@ RSpec.describe 'catalog' do
       expect(parse.singular('uncut diamonds')).to eq('uncut diamond')
       expect(parse.singular('blue rubies')).to eq('blue ruby')
       expect(parse.singular('pieces of glass')).to eq('piece of glass')
+      expect(parse.singular('rounds of milky amber')).to eq('round of milky amber')
+      expect(parse.singular('pinchs of electrum dust')).to eq('pinch of electrum dust')
+      expect(parse.singular('lumps of grey ambergris')).to eq('lump of grey ambergris')
     end
 
     describe '.manifest' do
@@ -335,6 +381,30 @@ RSpec.describe 'catalog' do
                                                                                                           ['bin > pouch', 'blue sapphire', 1, '', '', false]
                                                                                                         ])
       end
+    end
+
+    it 'reads a numbered manifest, with links to get each item' do
+      lines = [
+        "Thinking back, you recall the contents of your locker in Icemule Trace:",
+        '<pushBold/>In a deep chest:',
+        "<popBold/> <d cmd='locker get 1'>1</d>     a twisted black fishing pole (marked)",
+        '        a wire-fringed lilac and white lure',
+        " <d cmd='locker get 10'>10</d>    a nacreous pearl bangle",
+        'Obvious items:  3'
+      ]
+      rows, shown, read = parse.manifest(lines, 15)
+      expect([shown, read]).to eq([3, 3])
+      expect(rows.map { |row| row.values_at(:path, :name, :marked) }).to eq([['chest', 'twisted black fishing pole', true],
+                                                                             ['chest > pole', 'wire-fringed lilac and white lure', false],
+                                                                             ['chest', 'nacreous pearl bangle', false]])
+    end
+
+    it 'reads bags of holding and tackle boxes' do
+      sack = ['This <a exist="5" noun="sack">treasure sack</a> has multiple pockets and storage units sewn inside.', '1.   some bloodstained vellum (5)', '2.   a gold key (1)']
+      expect(parse.boh(sack).map(&:values)).to eq([['bloodstained vellum', 5, nil], ['gold key', 1, nil]])
+      box = ['Sifting through the trays of your <a exist="5" noun="box">tackle box</a>, you mentally catalog each in turn:', '1.  a skull-shaped lure with granite eyes<pushBold/> (25 pieces)',
+             '<popBold/>2.  a blown glass weight<pushBold/> (24 pieces, one of which is ready for plucking)', '<popBold/>3.  a ball of dark wire<pushBold/> (2 pieces)']
+      expect(parse.boh(box).map { |row| row.values_at(:amount, :type) }).to eq([[25, 'fishing lure'], [24, 'fishing weight'], [2, 'fishing']])
     end
 
     it 'reads registered/marked/hidden from INVENTORY FULL by item id' do
@@ -418,6 +488,39 @@ RSpec.describe 'catalog' do
         rows = scan.inventory
         expect(rows.fetch(1).last).to include(stack: 'jar', amount: 2, location_id: 1)
         expect(rows.fetch(2)).to be_empty
+      end
+
+      it 'reads nested standard-locker containers with FLAG SORTEDVIEW on' do
+        allow(scan).to receive_messages(open_container: true, close_container: [])
+        expect(scan).to receive(:look_in).with('6', 'in locker').and_return(['In the <a exist="6" noun="pouch">pouch</a>:', '<pushBold/>Gems [3]:<popBold/> a <a exist="7" noun="diamond">uncut diamond</a> (3)', 'Total items: 3'])
+        root = ['In the <a exist="5" noun="trunk">trunk</a>:', '<pushBold/>Containers [1]:<popBold/> a <a exist="6" noun="pouch">silk pouch</a> stitched with stars', 'Total items: 1']
+        rows = scan.locker_rows(double(id: '5'), [], root)
+        expect(rows.map { |row| row.values_at(:path, :name, :type, :amount) }).to eq([['', 'silk pouch stitched with stars', 'container', 1], ['pouch', 'uncut diamond', 'gem', 3]])
+      end
+
+      it 'reads an empty container and a non-container in a standard locker as holding nothing' do
+        stub_const('CatalogSpec::Harness::GameObj', Class.new(CatalogSpec::Harness::GameObj) { def contents = [] })
+        allow(scan).to receive_messages(open_container: true, close_container: [])
+        allow(scan).to receive(:look_in).and_return(['There is nothing in there.'], ['', 'A plain pouch.'])
+        root = ['In the <a exist="5" noun="trunk">trunk</a> you see a <a exist="6" noun="pouch">silk pouch</a> and a <a exist="7" noun="pouch">wool pouch</a>.']
+        expect(scan.locker_rows(double(id: '5'), [], root).map { |row| row[:name] }).to eq(['silk pouch', 'wool pouch'])
+      end
+
+      it "doesn't take someone else's action for a reply" do
+        look = scan.about('77', scan::LOOK_START)
+        open = scan.about('77', scan::OPEN_START)
+        other = ['<a exist="-5" noun="Someone">Someone</a> put a <a exist="8" noun="crystal">black crystal</a> in a <a exist="9" noun="pack">pack</a>.', 'You also see a <a exist="9" noun="disk">disk</a>.']
+        expect(other.grep(look) + other.grep(open)).to be_empty
+        expect('In the <a exist="77" noun="pack">pack</a>:').to match(look)
+        expect('You flip open the lid on your <a exist="77" noun="censer">censer</a>.').to match(open)
+      end
+
+      it 'looks again when a blank line starts something other than the reply' do
+        jar = ['Inside the jar you see 2 portions of gems.  It is full.']
+        allow(scan).to receive(:command).and_return(['', 'You also see a <a exist="9" noun="disk">disk</a>.'], jar)
+        expect(scan.look_in('77')).to eq(jar)
+        allow(scan).to receive(:command).and_return(['', 'Finely stitched gauntlets.'])
+        expect(scan.look_in('77')).to eq(['', 'Finely stitched gauntlets.'])
       end
 
       it 'stores boolean switches and reads a legacy zero as on' do
