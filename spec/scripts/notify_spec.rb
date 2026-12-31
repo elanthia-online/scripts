@@ -340,30 +340,70 @@ RSpec.describe 'notify.lic' do
                                                              ])
     end
 
-    it 'escalates and pins low health or stun immediately after a poison or disease alert inside cooldown' do
+    it 'escalates and pins low health immediately after a poison alert inside cooldown' do
       received = []
       stub_const('Notify::TIMEOUT', 5)
       allow(Notify).to receive(:should_inform_user?).and_return(
         'Dayzed is poisoned!',
         "Dayzed's health is at 50%",
         "Dayzed's health is at 40%",
-        false,
+        false
+      )
+      allow(Notify).to receive(:notify) { |msg| received << msg }
+
+      thread = Notify.fork
+      sleep 0.9
+      thread.kill
+      thread.join(1)
+
+      expect(received.map { |m| [m[:body], m[:pin]] }).to eq([
+                                                               ['Dayzed is poisoned!', true],
+                                                               ["Dayzed's health is at 50%", true]
+                                                             ])
+    end
+
+    it 'escalates and pins stun immediately after a disease alert inside cooldown' do
+      received = []
+      stub_const('Notify::TIMEOUT', 5)
+      allow(Notify).to receive(:should_inform_user?).and_return(
         'Dayzed is diseased!',
+        'Dayzed has been stunned!',
         'Dayzed has been stunned!',
         false
       )
       allow(Notify).to receive(:notify) { |msg| received << msg }
 
       thread = Notify.fork
-      sleep 1.4
+      sleep 0.9
       thread.kill
       thread.join(1)
 
       expect(received.map { |m| [m[:body], m[:pin]] }).to eq([
-                                                               ['Dayzed is poisoned!', true],
-                                                               ["Dayzed's health is at 50%", true],
                                                                ['Dayzed is diseased!', true],
                                                                ['Dayzed has been stunned!', true]
+                                                             ])
+    end
+
+    it 'still honors the cooldown for a new non-death incident after brief recovery' do
+      received = []
+      stub_const('Notify::TIMEOUT', 5)
+      allow(Notify).to receive(:should_inform_user?).and_return(
+        "Dayzed's health is at 65%",
+        false,
+        "Dayzed's health is at 64%",
+        false,
+        "Dayzed's health is at 63%",
+        false
+      )
+      allow(Notify).to receive(:notify) { |msg| received << msg }
+
+      thread = Notify.fork
+      sleep 1.2
+      thread.kill
+      thread.join(1)
+
+      expect(received.map { |m| [m[:body], m[:pin]] }).to eq([
+                                                               ["Dayzed's health is at 65%", true]
                                                              ])
     end
   end
