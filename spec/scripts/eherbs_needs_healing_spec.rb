@@ -9,9 +9,30 @@ module EherbsNeedsHealingSpec
     extract_lic_method(SOURCE, name, source_path: SOURCE_PATH)
   end.join("\n")
 
+  EHERBS_SRC = %w[
+    blood_tier herb_in_category? location_stocked? type_stocked_at?
+    current_herbalist_location buyable_herb_type? fill_herb_types known_herbs
+  ].map do |name|
+    extract_lic_method(SOURCE, name, source_path: SOURCE_PATH)
+  end.join("\n")
+
+  FakeRoom = Struct.new(:id, :location, :nearest_herbalist, :nearest_town) do
+    def find_nearest_by_tag(tag)
+      case tag
+      when 'herbalist' then nearest_herbalist
+      when 'town' then nearest_town
+      end
+    end
+  end
+
   module Harness
     class << self
-      attr_accessor :wounds, :scars, :health, :max_health, :poison, :disease, :data
+      attr_accessor :wounds, :scars, :health, :max_health, :poison, :disease, :data, :current_room, :rooms
+    end
+
+    module Room
+      def self.current = Harness.current_room
+      def self.[](id) = Harness.rooms[id]
     end
 
     module Wounds
@@ -41,6 +62,7 @@ module EherbsNeedsHealingSpec
       end
     end
 
+    EHerbs.module_eval(EHERBS_SRC, SOURCE_PATH)
     EHerbs::Utility.module_eval(UTILITY_SRC, SOURCE_PATH)
   end
 end
@@ -90,5 +112,46 @@ RSpec.describe 'eherbs.lic Utility.needs_healing?' do
     EherbsNeedsHealingSpec::Harness.wounds = { head: 1 }
     expect(utility.needs_healing?).to be(true)
     expect(utility.next_herb_type).to eq('minor head wound')
+  end
+end
+
+RSpec.describe 'eherbs.lic locally stocked disease cure buying' do
+  let(:eherbs) { EherbsNeedsHealingSpec::Harness::EHerbs }
+
+  before(:each) do
+    pinefar_infirmary = EherbsNeedsHealingSpec::FakeRoom.new(2782, 'the Pinefar Trading Post', 2782, 2777)
+    pinefar_forest = EherbsNeedsHealingSpec::FakeRoom.new(2800, 'the Pinefar Forest', 2782, 2777)
+    icemule = EherbsNeedsHealingSpec::FakeRoom.new(2300, 'Icemule Trace', 2406, 2300)
+
+    EherbsNeedsHealingSpec::Harness.rooms = {
+      2782 => pinefar_infirmary,
+      2777 => pinefar_infirmary,
+      2800 => pinefar_forest,
+      2300 => icemule,
+      2406 => icemule
+    }
+    EherbsNeedsHealingSpec::Harness.current_room = icemule
+  end
+
+  it 'recognizes disease cures as stocked only at locations that sell them (Pinefar)' do
+    expect(eherbs.type_stocked_at?('the Pinefar Trading Post', 'disease')).to be(true)
+    expect(eherbs.type_stocked_at?('Icemule Trace', 'disease')).to be(false)
+    expect(eherbs.type_stocked_at?('the Pinefar Trading Post', 'poison')).to be(false)
+  end
+
+  it 'includes disease in fill_herb_types only when stocked locally' do
+    expect(eherbs.fill_herb_types('the Pinefar Trading Post')).to include('disease')
+    expect(eherbs.fill_herb_types('Icemule Trace')).not_to include('disease')
+  end
+
+  it 'allows buy_missing for disease in Pinefar and adjacent rooms, but blocks it elsewhere and for poison' do
+    expect(eherbs.buyable_herb_type?('disease', 'the Pinefar Trading Post')).to be(true)
+    expect(eherbs.buyable_herb_type?('disease', 'Icemule Trace')).to be(false)
+    expect(eherbs.buyable_herb_type?('poison', 'the Pinefar Trading Post')).to be(false)
+    expect(eherbs.buyable_herb_type?('minor head wound', 'Icemule Trace')).to be(true)
+
+    EherbsNeedsHealingSpec::Harness.current_room = EherbsNeedsHealingSpec::Harness.rooms[2800]
+    expect(eherbs.current_herbalist_location).to eq('the Pinefar Trading Post')
+    expect(eherbs.buyable_herb_type?('disease')).to be(true)
   end
 end
