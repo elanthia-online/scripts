@@ -194,6 +194,7 @@ RSpec.describe 'notify.lic' do
     let(:room_mod) { double('Room', current: double('CurrentRoom', id: 3365)) }
 
     before(:each) do
+      Notify.reset_status_timers
       stub_const('Char', char_mod)
       stub_const('Status', status_mod)
       stub_const('Room', room_mod)
@@ -221,6 +222,48 @@ RSpec.describe 'notify.lic' do
     it 'reports low health below 70%' do
       allow(char_mod).to receive(:percent_health).and_return(55)
       expect(Notify.should_inform_user?).to eq("Nodyre's health is at 55%")
+    end
+
+    it 'waits STATUS_GRACE seconds before alerting on persistent disease and resets when cured' do
+      t0 = Time.at(1_700_000_000)
+      allow(Notify).to receive(:checkpoison).and_return(false)
+      allow(Notify).to receive(:checkdisease).and_return(true)
+
+      expect(Notify.should_inform_user?(t0)).to be(false)
+      expect(Notify.should_inform_user?(t0 + Notify::STATUS_GRACE - 0.1)).to be(false)
+      expect(Notify.should_inform_user?(t0 + Notify::STATUS_GRACE)).to eq('Nodyre is diseased!')
+
+      allow(Notify).to receive(:checkdisease).and_return(false)
+      expect(Notify.should_inform_user?(t0 + Notify::STATUS_GRACE + 1)).to be(false)
+
+      allow(Notify).to receive(:checkdisease).and_return(true)
+      expect(Notify.should_inform_user?(t0 + Notify::STATUS_GRACE + 2)).to be(false)
+      expect(Notify.should_inform_user?(t0 + (Notify::STATUS_GRACE * 2) + 2)).to eq('Nodyre is diseased!')
+    end
+
+    it 'alerts on persistent poison and combines message when both poison and disease persist' do
+      t0 = Time.at(1_700_000_000)
+      allow(Notify).to receive(:checkpoison).and_return(true)
+      allow(Notify).to receive(:checkdisease).and_return(false)
+
+      expect(Notify.should_inform_user?(t0)).to be(false)
+      expect(Notify.should_inform_user?(t0 + Notify::STATUS_GRACE)).to eq('Nodyre is poisoned!')
+
+      allow(Notify).to receive(:checkdisease).and_return(true)
+      expect(Notify.should_inform_user?(t0 + Notify::STATUS_GRACE + 1)).to eq('Nodyre is poisoned!')
+      expect(Notify.should_inform_user?(t0 + (Notify::STATUS_GRACE * 2) + 1)).to eq('Nodyre is poisoned and diseased!')
+    end
+
+    it 'keeps tracking poison/disease elapsed time during a stun so it alerts immediately once unstunned' do
+      t0 = Time.at(1_700_000_000)
+      allow(Notify).to receive(:checkpoison).and_return(false)
+      allow(Notify).to receive(:checkdisease).and_return(true)
+      allow(status_mod).to receive(:stunned?).and_return(true)
+
+      expect(Notify.should_inform_user?(t0)).to eq('Nodyre has been stunned!')
+
+      allow(status_mod).to receive(:stunned?).and_return(false)
+      expect(Notify.should_inform_user?(t0 + Notify::STATUS_GRACE)).to eq('Nodyre is diseased!')
     end
   end
 
