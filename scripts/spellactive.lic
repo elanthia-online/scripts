@@ -9,10 +9,12 @@
            game: Gemstone
            tags: spells, magic, active
        required: Lich >= 5.19.0
-        version: 1.4.1
+        version: 1.4.2
 
   Version Control:
     Major_change.feature_addition.bugfix
+    1.4.2 (2026-12-31)
+      Skip casting during mount fast-travel ([Journey]) and stop retrying spells blocked in the current room by riding or sanctuary calm ("The sense of calm here nullifies your symbol.")
     1.4.1 (2026-12-29)
       Avoid repeatedly retrying spells blocked by Mystic Impedance (1708) until it wears off
     1.4.0 (2026-12-28)
@@ -194,6 +196,13 @@ power_song_wait_deadline = nil
 power_song_stop_needed = false
 power_song_not_ours = false
 fizzle_blocked_room = nil
+riding_blocked_rx = /\AYou cannot do that while riding\.\z/i
+calm_blocked_rx = /\AThe sense of calm here nullifies your (?:symbol|sigil|sign)\.\z/i
+room_blocked = {}
+casting_in_progress = false
+riding_seen_room = nil
+calm_seen_room = nil
+mount_journey = -> { XMLData.room_title == '[Journey]' || XMLData.room_description.to_s.include?('The world races by you in a blur.') }
 mystic_impedance_fail_rx = /The incantations of countless spells swirl through your mind as a golden light flashes before your eyes\./i
 impeded_spells = {}
 impedance_seen = false
@@ -220,6 +229,15 @@ stop_power_song = proc {
 
 DownstreamHook.add(power_song_hook_id, proc { |server_string|
   begin
+    if casting_in_progress
+      if server_string.include?('cannot do that while riding')
+        clean = server_string.gsub(/<[^>]+>/, '').strip
+        riding_seen_room = XMLData.room_count if clean =~ riding_blocked_rx
+      elsif server_string.include?('sense of calm here nullifies')
+        clean = server_string.gsub(/<[^>]+>/, '').strip
+        calm_seen_room = XMLData.room_count if clean =~ calm_blocked_rx
+      end
+    end
     if settings['spells'].include?(1018)
       if server_string.include?('fold and shift')
         clean = server_string.gsub(/<[^>]+>/, '').strip
@@ -251,6 +269,7 @@ before_dying {
 loop {
   wait_while { dead? }
   fizzle_blocked_room = nil if fizzle_blocked_room && XMLData.room_count != fizzle_blocked_room
+  room_blocked.delete_if { |_spell_num, room_count| room_count != XMLData.room_count } unless room_blocked.empty?
 
   currently_impeded = Effects::Debuffs.active?('Mystic Impedance') || Spell[1708].active?
   if currently_impeded
@@ -290,9 +309,9 @@ loop {
     end
   end
 
-  unless settings['nocast'].include?(Room.current.id.to_s) || fizzle_blocked_room == XMLData.room_count
+  unless settings['nocast'].include?(Room.current.id.to_s) || fizzle_blocked_room == XMLData.room_count || mount_journey.call
     settings['spells'].each { |check_spell|
-      break if settings['nocast'].include?(Room.current.id.to_s) || fizzle_blocked_room == XMLData.room_count
+      break if settings['nocast'].include?(Room.current.id.to_s) || fizzle_blocked_room == XMLData.room_count || mount_journey.call
       spell = Spell[check_spell]
 
       unless (spell.active? || (spell.num == 1699 && Effects::Buffs.active?('Beacon of Courage')) || (Lich::Util.normalize_lookup('Buffs', spell.name) if spell.circle == '96'))
@@ -317,6 +336,7 @@ loop {
         end
         next if (silenced? || cutthroat?) && spell.circle.to_i < 20
         next if impeded_spells.key?(check_spell)
+        next if room_blocked[check_spell] == XMLData.room_count
         next if Effects::Buffs.active?('Assaulting')
         next if muckled? || checkprep != 'None'
         waitcastrt?
@@ -340,9 +360,26 @@ loop {
 
           was_hidden = hidden?
           if [606, 640].include?(spell.num)
-            if !Spell[625].active? && Spell[625].affordable? && !impeded_spells.key?(625)
-              result = Spell[625].cast
-              impeded_spells[625] = Time.now + 10 if result.is_a?(String) && result =~ mystic_impedance_fail_rx
+            if !Spell[625].active? && Spell[625].affordable? && !impeded_spells.key?(625) && room_blocked[625] != XMLData.room_count
+              riding_seen_room = nil
+              calm_seen_room = nil
+              begin
+                casting_in_progress = true
+                result = Spell[625].cast
+              ensure
+                casting_in_progress = false
+              end
+              if result.is_a?(String) && result =~ mystic_impedance_fail_rx
+                impeded_spells[625] = Time.now + 10
+              elsif result.to_s =~ riding_blocked_rx
+                room_blocked[625] = riding_seen_room || XMLData.room_count
+              elsif riding_seen_room && result.nil?
+                room_blocked[625] = riding_seen_room
+              elsif result.to_s =~ calm_blocked_rx
+                room_blocked[625] = calm_seen_room || XMLData.room_count
+              elsif calm_seen_room && result != false && !Spell[625].active?
+                room_blocked[625] = calm_seen_room
+              end
             end
 
             next
@@ -354,7 +391,14 @@ loop {
           end
 
           script.want_downstream = true
-          result = spell.cast
+          riding_seen_room = nil
+          calm_seen_room = nil
+          begin
+            casting_in_progress = true
+            result = spell.cast
+          ensure
+            casting_in_progress = false
+          end
           if spell.num == 1018 && (power_song_blocked_room == XMLData.room_count || power_song_stop_needed || result.to_s =~ power_song_frenzy_rx)
             power_song_stop_needed = false
             script.want_downstream = false
@@ -365,6 +409,14 @@ loop {
           end
           if result.is_a?(String) && result =~ mystic_impedance_fail_rx
             impeded_spells[check_spell] = Time.now + 10
+          elsif result.to_s =~ riding_blocked_rx
+            room_blocked[check_spell] = riding_seen_room || XMLData.room_count
+          elsif riding_seen_room && result.nil?
+            room_blocked[check_spell] = riding_seen_room
+          elsif result.to_s =~ calm_blocked_rx
+            room_blocked[check_spell] = calm_seen_room || XMLData.room_count
+          elsif calm_seen_room && result != false && !spell.active?
+            room_blocked[check_spell] = calm_seen_room
           else
             power_song_not_ours = false if spell.num == 1018
             if result.is_a?(String) && result =~ /The power from your (?:sign|sigil|symbol) dissipates into the air\.|Your magic fizzles ineffectually\./
@@ -382,11 +434,11 @@ loop {
   end
 
   # Sigil of Power (checked once per loop so it does not stall pending spell refreshes)
-  if settings['spells'].any? && !settings['nocast'].include?(Room.current.id.to_s) && fizzle_blocked_room != XMLData.room_count && !muckled? && !Effects::Buffs.active?('Assaulting') && (Char.max_mana - Char.mana) > 25 && Spell['Sigil of Power'].known? && Spell['Sigil of Power'].affordable? && settings['power']
+  if settings['spells'].any? && !settings['nocast'].include?(Room.current.id.to_s) && fizzle_blocked_room != XMLData.room_count && !mount_journey.call && !muckled? && !Effects::Buffs.active?('Assaulting') && (Char.max_mana - Char.mana) > 25 && Spell['Sigil of Power'].known? && Spell['Sigil of Power'].affordable? && settings['power']
     waitcastrt?
     waitrt?
 
-    unless muckled? || Effects::Buffs.active?('Assaulting')
+    unless muckled? || Effects::Buffs.active?('Assaulting') || mount_journey.call
       script.want_downstream = true
       fput "sigil of power"
       script.want_downstream = false
