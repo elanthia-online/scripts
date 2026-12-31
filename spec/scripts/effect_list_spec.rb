@@ -115,6 +115,11 @@ RSpec.describe 'effect-list.xml sorcerer summoning spells' do
     end
   end
 
+  # ewaggle and bardwag cast an 'all' spell on each group member.
+  it 'keeps Major Summoning (725) off group members, like the other pet spells' do
+    expect([218, 725, 920].map { |num| spell(num).first['availability'] }).to all(eq('self-cast'))
+  end
+
   it 'no longer lists the spells they replaced' do
     names = REXML::XPath.match(EffectListSpec::DOC, '//spell/@name').map(&:value)
     expect(names).not_to include('Eye Spy', 'Animate Dead')
