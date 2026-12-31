@@ -406,6 +406,28 @@ RSpec.describe 'notify.lic' do
                                                                ["Dayzed's health is at 65%", true]
                                                              ])
     end
+
+    it 'still alerts and pins low health after a cured poison alert inside cooldown' do
+      received = []
+      stub_const('Notify::TIMEOUT', 5)
+      allow(Notify).to receive(:should_inform_user?).and_return(
+        'Dayzed is poisoned!',
+        false,
+        "Dayzed's health is at 50%",
+        false
+      )
+      allow(Notify).to receive(:notify) { |msg| received << msg }
+
+      thread = Notify.fork
+      sleep 0.9
+      thread.kill
+      thread.join(1)
+
+      expect(received.map { |m| [m[:body], m[:pin]] }).to eq([
+                                                               ['Dayzed is poisoned!', true],
+                                                               ["Dayzed's health is at 50%", true]
+                                                             ])
+    end
   end
 
   describe 'Sink.read disconnect handling' do
