@@ -4123,12 +4123,11 @@ module BigshotSorcererSpec
     extract_from_source(SOURCE, pattern, label: label, source_path: SOURCE_PATH)
   end
 
-  CMD_SRC = extract(/^  def cmd_sacrifice_minion\(verb\).*?^  end$/m, 'cmd_sacrifice_minion')
+  CMD_SRC = extract(/^  def cmd_sacrifice\(target, verb = nil\).*?^  end$/m, 'cmd_sacrifice')
   SELFCAST_SRC = extract(/^  def spell_is_selfcast\?\(spell_id\).*?^  end$/m, 'spell_is_selfcast?')
   # cmd_spell down to its cooldown checks, before anything is cast
   CMD_SPELL_GATE_SRC = "#{extract(/^  def cmd_spell\(.*?^    return if \[140, .*?$/m, 'cmd_spell guards')}\n    :cast\n  end"
-  # both sacrifice branches, in their real order
-  DISPATCH_SRC = extract(/^    elsif \(command =~ \/\^sacrifice\\s.*?^      cmd_sacrifice\(npc\)$/m, 'sacrifice dispatch')
+  DISPATCH_SRC = extract(/^    elsif \(command =~ \/\^sacrifice.*?^      cmd_sacrifice\(npc, \$1\)$/m, 'sacrifice dispatch')
 
   Target = Struct.new(:id)
 
@@ -4146,6 +4145,22 @@ module BigshotSorcererSpec
     module Resources
       class << self
         attr_accessor :shadow_essence
+      end
+    end
+
+    module Char
+      class << self
+        attr_accessor :spirit
+      end
+    end
+
+    module Lich
+      module Util
+        class << self
+          attr_accessor :appraisal
+        end
+
+        def self.issue_command(*, **) = [appraisal]
       end
     end
 
@@ -4173,7 +4188,6 @@ module BigshotSorcererSpec
     def dead_or_gone?(_npc) = false
     def still_targetable?(_id) = true
     def fput(command) = @sent << command
-    def cmd_sacrifice(npc) = @sent << "plain sacrifice #{npc}"
 
     class_eval(CMD_SRC, SOURCE_PATH)
     class_eval(SELFCAST_SRC, SOURCE_PATH)
@@ -4182,65 +4196,97 @@ module BigshotSorcererSpec
   end
 end
 
-RSpec.describe 'bigshot sorcerer minion commands' do
+RSpec.describe 'bigshot sacrifice and summoning commands' do
   let(:h) { BigshotSorcererSpec::Harness }
   let(:bs) { h.new }
+  let(:npc) { BigshotSorcererSpec::Target.new('555') }
 
   before do
     h::Effects::Spells.names = ['Summon Horde']
     h::Effects::Cooldowns.names = []
     h::Resources.shadow_essence = 5
+    h::Char.spirit = 10
+    h::Lich::Util.appraisal = 'The troll is large in size and is enticingly frail.'
   end
 
   it 'sends sacrifice empower, not a plain sacrifice' do
-    bs.dispatch('sacrifice empower', 'npc')
+    bs.dispatch('sacrifice empower', npc)
     expect(bs.sent).to eq(['sacrifice empower'])
   end
 
-  it 'still runs a plain sacrifice at the target' do
-    bs.dispatch('sacrifice', 'npc')
-    expect(bs.sent).to eq(['plain sacrifice npc'])
+  # "sacrifice target" reaches the dispatch with the creature's id filled in.
+  ['sacrifice', 'sacrifice #555', 'SACRIFICE'].each do |command|
+    it "runs a plain sacrifice at the target for #{command.inspect}" do
+      bs.dispatch(command, npc)
+      expect(bs.sent).to eq(['sacrifice #555'])
+    end
+  end
+
+  it 'skips a plain sacrifice of a target that is not frail, on cooldown, or with too little spirit' do
+    h::Lich::Util.appraisal = 'The troll is large in size.'
+    bs.dispatch('sacrifice', npc)
+    h::Lich::Util.appraisal = 'The troll is large in size and is enticingly frail.'
+    h::Effects::Cooldowns.names = ['Sacrifice']
+    bs.dispatch('sacrifice', npc)
+    h::Effects::Cooldowns.names = []
+    h::Char.spirit = 1
+    bs.dispatch('sacrifice', npc)
+    expect(bs.sent).to be_empty
+  end
+
+  ['infest', 'infest #555', 'mana', 'mana 3', 'fate', 'shift', 'teach'].each do |verb|
+    it "skips sacrifice #{verb} instead of sacrificing the target" do
+      bs.dispatch("sacrifice #{verb}", npc)
+      expect(bs.sent).to be_empty
+    end
+  end
+
+  it 'empowers with too little spirit for a plain sacrifice, or during its cooldown' do
+    h::Char.spirit = 1
+    h::Effects::Cooldowns.names = ['Sacrifice']
+    bs.dispatch('sacrifice empower', npc)
+    expect(bs.sent).to eq(['sacrifice empower'])
   end
 
   it 'waits for the empower cooldown' do
     h::Effects::Cooldowns.names = ['Sacrifice (Empower)']
-    bs.cmd_sacrifice_minion('empower')
+    bs.cmd_sacrifice(npc, 'empower')
     expect(bs.sent).to be_empty
   end
 
   it 'keeps the two cooldowns apart' do
     h::Effects::Spells.names = ['Major Summoning']
     h::Effects::Cooldowns.names = ['Sacrifice (Empower)']
-    bs.cmd_sacrifice_minion('channel')
+    bs.cmd_sacrifice(npc, 'channel')
     expect(bs.sent).to eq(['sacrifice channel'])
   end
 
   it 'does nothing with no shadow essence' do
     h::Resources.shadow_essence = 0
-    bs.cmd_sacrifice_minion('empower')
+    bs.cmd_sacrifice(npc, 'empower')
     expect(bs.sent).to be_empty
   end
 
   it 'tries anyway when the essence count is unknown' do
     h::Resources.shadow_essence = nil
-    bs.cmd_sacrifice_minion('empower')
+    bs.cmd_sacrifice(npc, 'empower')
     expect(bs.sent).to eq(['sacrifice empower'])
   end
 
   it 'does nothing with no minion out' do
     h::Effects::Spells.names = []
-    %w[empower channel].each { |verb| bs.cmd_sacrifice_minion(verb) }
+    %w[empower channel].each { |verb| bs.cmd_sacrifice(npc, verb) }
     expect(bs.sent).to be_empty
   end
 
   it 'does not channel into a horde' do
-    bs.cmd_sacrifice_minion('channel')
+    bs.cmd_sacrifice(npc, 'channel')
     expect(bs.sent).to be_empty
   end
 
   it 'channels into an animated corpse' do
     h::Effects::Spells.names = ['Animate Dead']
-    bs.cmd_sacrifice_minion('channel')
+    bs.cmd_sacrifice(npc, 'channel')
     expect(bs.sent).to eq(['sacrifice channel'])
   end
 
