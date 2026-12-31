@@ -95,3 +95,47 @@ RSpec.describe 'effect-list.xml Resist Nature (620) cast-proc' do
     expect(caster.sent).to eq(['incant 620 heat'])
   end
 end
+
+# Sorcerer update of 2026-12-30. Lines are from GS4 XML logs, tags removed.
+RSpec.describe 'effect-list.xml sorcerer summoning spells' do
+  def spell(num) = REXML::XPath.match(EffectListSpec::DOC, "//spell[@number='#{num}']")
+
+  def message?(num, type, line)
+    spell(num).first.get_elements("message[@type='#{type}']").any? { |m| line.match?(/^#{m.text}$/) }
+  end
+
+  {
+    707 => ['Minor Summoning', 'attack', '7'],
+    725 => ['Major Summoning', 'utility', '25'],
+    730 => ['Glimpse of Misfortune', 'attack', '30'],
+    750 => ['Summon Horde', 'attack', '50'],
+  }.each do |num, (name, type, mana)|
+    it "lists #{num} once, as #{name}" do
+      expect(spell(num).map { |s| [s['name'], s['type'], s.get_elements('cost').first.text] }).to eq([[name, type, mana]])
+    end
+  end
+
+  it 'no longer lists the spells they replaced' do
+    names = REXML::XPath.match(EffectListSpec::DOC, '//spell/@name').map(&:value)
+    expect(names).not_to include('Eye Spy', 'Animate Dead')
+  end
+
+  it 'recognizes a summoned creature arriving and being dismissed (725)' do
+    expect(message?(725, 'start', 'You begin shaping your shadow essence into a familiar sigil.  With a quick flick of the wrist, you send your sigil hurtling through the planes as a missive beckoning a bent-spined earth-stained skeleton to your will.')).to be true
+    expect(message?(725, 'end', 'The dark threads binding a bent-spined earth-stained skeleton snap, and its bones crumble to a fine dust that disperses into the air.')).to be true
+  end
+
+  it 'recognizes a horde of either kind, on any ground (750)' do
+    expect(message?(750, 'start', 'A rift tears through the veil and a torrent of imps claws its way through, frantic to reach you!')).to be true
+    %w[ice dirt].each do |ground|
+      expect(message?(750, 'start', "Bones claw up through the #{ground} at your call as a throng of skeletons rises to answer you!")).to be true
+    end
+  end
+
+  it 'recognizes a horde of either kind leaving (750), and not as a dismissed 725 creature' do
+    skeletons = 'The dark threads binding the earth-stained skeletons snap, and their bones crumble to a fine dust that disperses into the air.'
+    expect(message?(750, 'end', skeletons)).to be true
+    expect(message?(725, 'end', skeletons)).to be false
+    expect(message?(750, 'end', 'Burning seams open beneath the grey-skinned imps and drag them out of sight, the sound of their shrieking dulling as the seams close.')).to be true
+  end
+end
