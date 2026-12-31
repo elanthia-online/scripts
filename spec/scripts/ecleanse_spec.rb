@@ -89,6 +89,13 @@ module EcleanseSpec
     module GameObj
       def self.right_hand = Harness.right_hand
       def self.left_hand = Harness.left_hand
+      def self.loot = []
+    end
+
+    module Lich
+      module Util
+        def self.issue_command(*_args, **_kwargs) = []
+      end
     end
 
     module Spell
@@ -884,6 +891,52 @@ RSpec.describe 'ecleanse disarm tracking' do
         action.dispel_cloud
         expect(breeze_spell).to have_received(:cast).with('at #304')
         expect(harness.commands).to include('release')
+      end
+
+      it 'breaks runestones with any weapon verb and stops immediately on shatter' do
+        harness.replies = [target_ok]
+        allow(EcleanseSpec::Harness::GameObj).to receive(:loot).and_return([data.runestone])
+        calls = 0
+        allow(EcleanseSpec::Harness::Lich::Util).to receive(:issue_command) do |cmd, start_rx, end_rx, **_opts|
+          calls += 1
+          expect(cmd).to eq('attack #202')
+          expect('You slash the hovering runestone, knocking free a few chunks of pale stone!').to match(start_rx)
+          expect('You punch the hovering runestone, knocking free a few chunks of pale stone!').to match(start_rx)
+          expect('Light and hue depart the hovering runestone in a rainbowed flash.  It crashes to the ground and shatters into pale dust.').to match(end_rx)
+          [
+            'You slash the hovering runestone, knocking free a few chunks of pale stone!',
+            'Light and hue depart the hovering runestone in a rainbowed flash.  It crashes to the ground and shatters into pale dust.'
+          ]
+        end
+
+        action.avoid_runestone
+        expect(calls).to eq(1)
+        expect(data.runestone).to be_nil
+      end
+
+      it 'skips attacking a runestone that already left GameObj.loot before the swing' do
+        harness.replies = [target_ok]
+        allow(EcleanseSpec::Harness::GameObj).to receive(:loot).and_return([])
+        expect(EcleanseSpec::Harness::Lich::Util).not_to receive(:issue_command)
+
+        action.avoid_runestone
+        expect(data.runestone).to be_nil
+      end
+
+      it 'breaks immediately on What were you referring to? during avoid_runestone' do
+        harness.replies = [target_ok]
+        allow(EcleanseSpec::Harness::GameObj).to receive(:loot).and_return([data.runestone])
+        calls = 0
+        allow(EcleanseSpec::Harness::Lich::Util).to receive(:issue_command) do |_cmd, start_rx, end_rx, **_opts|
+          calls += 1
+          expect('What were you referring to?').to match(start_rx)
+          expect('What were you referring to?').to match(end_rx)
+          ['What were you referring to?']
+        end
+
+        action.avoid_runestone
+        expect(calls).to eq(1)
+        expect(data.runestone).to be_nil
       end
     end
   end
