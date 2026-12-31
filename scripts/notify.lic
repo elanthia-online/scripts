@@ -14,6 +14,7 @@
 
   documentation:
     ;notify                 turn on the notify watcher
+    ;notify test [danger]   send a test notification (pass danger for critical urgency)
     ;notify mute            deliver notifications silently
     ;notify unmute          restore the default notification sound
     ;notify ignore <name>   stop notifying about messages from <name>
@@ -36,7 +37,7 @@
   Required: Lich >= 5.19.0
   Author: Ondreian
   Tags: util
-  version: 2.0.1
+  version: 2.1.0
 
 =end
 =begin
@@ -58,6 +59,17 @@
     7-22-2026 add notifications for Focused ESP thoughts
               (e.g. [Focused] Name thinks, "...")
     7-30-2026 fix typo for COOLDOWN defined to defined?
+    12-29-2026 skip raw XML duplicate lines for non-announcement messages so
+              whispers/sales do not emit raw `<a exist=...>` markup or double
+              toasts when 5+ senders talk within the cooldown window; guard nil
+              ttl and before_dying thread cleanup; add explicit dead? alert and
+              pin the first alert and first death alert per danger incident
+              (with immediate cooldown bypass on death); capture per-thread sockets in Sink.read/ping and handle peer disconnects
+              cleanly; avoid writing duration into calling scripts' Settings;
+              improve Linux notify-send support (urgency levels, contextual
+              icons/categories, expire-time, Pango markup escaping, `--` option
+              guard, working mute/unmute, and non-blocking freedesktop sound
+              playback via paplay/pw-play); add `;notify test [danger]`
 
 =end
 require "os"
@@ -255,7 +267,17 @@ module Notify
     end
 
     def close()
-      @bridge.close()
+      @acceptor&.kill
+      @consumer&.kill
+      @clients.dup.each do |c|
+        c.close
+      rescue StandardError
+        nil
+      end
+      @clients.clear
+      @bridge&.close
+    rescue StandardError
+      nil
     end
 
     def consume()
@@ -283,20 +305,29 @@ module Notify
     def accept_clients()
       @acceptor = Thread.new do
         loop do
-          Thread.fork(bridge.accept) do |client|
-            clients << client
-            while (message = client.gets)
-              begin
-                Log.out(message, label: :server_incoming)
-                @inbox << [JSON.parse(message), client]
-                sleep 0.1
-              rescue => exception
-                Log.out(exception, label: :error)
+          client = bridge.accept
+          Thread.fork(client) do |conn|
+            clients << conn
+            begin
+              while (message = conn.gets)
+                begin
+                  Log.out(message, label: :server_incoming)
+                  @inbox << [JSON.parse(message), conn]
+                  sleep 0.1
+                rescue => exception
+                  Log.out(exception, label: :error)
+                end
               end
+            rescue IOError, Errno::ECONNRESET, Errno::EPIPE, Errno::ECONNABORTED => exception
+              Log.out("client disconnected: #{exception.message}", label: :server)
+            ensure
+              clients.delete(conn)
+              conn.close unless conn.closed? rescue nil
             end
-            clients.delete(client)
           end
         end
+      rescue IOError
+        Log.out("acceptor closed", label: :server)
       end
     end
 
@@ -317,6 +348,8 @@ module Notify
 
     def pong(client)
       client << ["pong", 1].to_json + "\n"
+    rescue IOError, Errno::ECONNRESET, Errno::EPIPE, Errno::ECONNABORTED
+      nil
     end
   end
 
@@ -327,15 +360,18 @@ module Notify
     @@keepalive = Time.now
 
     def self.link()
-      @@socket = TCPSocket.open(Server::HOST, Server::PORT)
-      @@reader = Sink.read()
-      @@ping   = Sink.ping()
+      close()
+      @@keepalive = Time.now
+      socket = TCPSocket.open(Server::HOST, Server::PORT)
+      @@socket = socket
+      @@reader = Sink.read(socket)
+      @@ping   = Sink.ping(socket)
       self
     end
 
-    def self.read()
+    def self.read(socket = @@socket)
       Thread.new do
-        while (from_server = @@socket.gets)
+        while socket && !socket.closed? && (from_server = socket.gets)
           begin
             Log.out(JSON.parse(from_server))
             Sink.consume(*JSON.parse(from_server))
@@ -344,6 +380,17 @@ module Notify
           end
           break if Sink.closed?
         end
+      rescue IOError, Errno::ECONNRESET, Errno::EPIPE, Errno::ECONNABORTED => exception
+        Log.out("server disconnected: #{exception.message}", label: :sink)
+      rescue StandardError => exception
+        Log.out(exception, label: :error)
+      ensure
+        begin
+          socket&.close unless socket&.closed?
+        rescue StandardError
+          nil
+        end
+        @@socket = nil if @@socket.equal?(socket)
       end
     end
 
@@ -358,7 +405,13 @@ module Notify
 
     def self.close()
       Log.out(">> closing", label: :sink)
-      @@socket.close
+      @@ping&.kill
+      @@reader&.kill
+      @@socket&.close unless @@socket&.closed?
+      @@socket = nil
+      self
+    rescue StandardError
+      @@socket = nil
       self
     end
 
@@ -372,24 +425,28 @@ module Notify
       self
     end
 
-    def self.ping()
+    def self.ping(socket = @@socket)
       Thread.new do
         loop do
-          @@socket << ["ping"].to_json + "\n"
+          break if socket.nil? || socket.closed?
+          socket << ["ping"].to_json + "\n"
           sleep(5)
         end
+      rescue StandardError
+        nil
       end
     end
 
     def self.closed?
-      @@keepalive < Time.now - 11 || @@socket.closed?
+      @@socket.nil? || @@socket.closed? || @@keepalive < Time.now - 11
     end
   end
 
   HELP = <<-HELP
-    ;notify@2.0.0
+    ;notify@2.1.0
 
     ;notify                 turn on the notify watcher
+    ;notify test [danger]   send a test notification (pass danger for critical urgency)
     ;notify mute            deliver notifications silently
     ;notify unmute          restore the default notification sound
     ;notify ignore <name>   stop notifying about messages from <name>
@@ -413,7 +470,10 @@ module Notify
   APP_NAME            = "gemstone" unless defined?(Notify::APP_NAME)
   APP_ID_WINDOWS      = "Lich5.GemStone" unless defined?(Notify::APP_ID_WINDOWS)
   NOTIFY_SEND         = "notify-send" unless defined?(Notify::NOTIFY_SEND)
+  LINUX_SOUNDS_DIR    = "/usr/share/sounds/freedesktop/stereo" unless defined?(Notify::LINUX_SOUNDS_DIR)
+  LINUX_AUDIO_PLAYERS = %w[paplay pw-play].freeze unless defined?(Notify::LINUX_AUDIO_PLAYERS)
   ICON                = "mail-send-receive" unless defined?(Notify::ICON)
+  DEFAULT_DURATION    = 3000 unless defined?(Notify::DEFAULT_DURATION) # milliseconds
   TIMEOUT             = 30 unless defined?(Notify::TIMEOUT) # seconds
   COOLDOWN            = Cooldown.new unless defined?(Notify::COOLDOWN)
   TRAINING_AREAS      = [16994] unless defined?(Notify::TRAINING_AREAS)
@@ -465,7 +525,7 @@ module Notify
     elsif OS.mac?
       show_mac(heading, body)
     elsif OS.linux?
-      show_linux(heading, body)
+      show_linux(heading, body, type: message.type, pin: message.pin)
     end
   rescue StandardError => exception
     Log.out(exception, label: :notify)
@@ -481,9 +541,99 @@ module Notify
     end
   end
 
-  def self.show_linux(title, body)
+  ##
+  ## Escape Pango markup characters used by freedesktop notification daemons
+  ## (Cinnamon, GNOME, KDE, XFCE, Dunst, etc.) so messages containing `&` or `<`
+  ## render cleanly instead of failing markup parsing.
+  ##
+  def self.pango_escape(str)
+    str.to_s.gsub("&", "&amp;").gsub("<", "&lt;").gsub(">", "&gt;")
+  end
+
+  def self.linux_urgency(type)
+    case type.to_s
+    when "danger", "gm"
+      "critical"
+    when "sale", "announcement"
+      "low"
+    else
+      "normal"
+    end
+  end
+
+  def self.linux_icon(type)
+    case type.to_s
+    when "danger"
+      "dialog-warning"
+    when "gm", "announcement", "spinner", "win", "level_up", "sale"
+      "dialog-information"
+    else
+      ICON
+    end
+  end
+
+  def self.linux_category(type)
+    case type.to_s
+    when "danger"
+      "im.error"
+    when "lnet", "gm", "speech", "whisper", "whisper:ic", "esp"
+      "im.received"
+    else
+      nil
+    end
+  end
+
+  def self.linux_sound_file(urgency)
+    sound_name = urgency == "critical" ? "dialog-warning" : "message-new-instant"
+    path = File.join(LINUX_SOUNDS_DIR, "#{sound_name}.oga")
+    File.file?(path) ? path : nil
+  end
+
+  def self.linux_audio_player
+    LINUX_AUDIO_PLAYERS.find { |cmd| which(cmd) }
+  end
+
+  def self.play_linux_sound(urgency)
+    player = linux_audio_player
+    sound_file = linux_sound_file(urgency)
+    return false unless player && sound_file
+
+    pid = Process.spawn(player, sound_file, out: File::NULL, err: File::NULL)
+    Process.detach(pid)
+    true
+  rescue StandardError => exception
+    Log.out(exception, label: :sound)
+    false
+  end
+
+  def self.show_linux(title, body, type: nil, pin: nil)
     return unless which(NOTIFY_SEND)
-    system(NOTIFY_SEND, "--icon=#{ICON}", "--app-name=#{APP_NAME}", title, body)
+
+    urgency = linux_urgency(type)
+    urgency = "normal" if urgency == "critical" && pin == false
+    args = [
+      NOTIFY_SEND,
+      "--icon=#{linux_icon(type)}",
+      "--app-name=#{APP_NAME}",
+      "--urgency=#{urgency}"
+    ]
+    if (category = linux_category(type))
+      args << "--category=#{category}"
+    end
+    args << "--expire-time=#{duration}" unless urgency == "critical"
+
+    if muted?
+      args << "--hint=boolean:suppress-sound:true"
+    elsif play_linux_sound(urgency)
+      # Suppress daemon-side audio when we played via PulseAudio/PipeWire to avoid double-chime
+      args << "--hint=boolean:suppress-sound:true"
+    else
+      sound_name = urgency == "critical" ? "dialog-warning" : "message-new-instant"
+      args << "--hint=string:sound-name:#{sound_name}"
+    end
+
+    args << "--" << title << pango_escape(body)
+    system(*args)
   end
 
   def self.show_windows(title, body)
@@ -549,12 +699,16 @@ module Notify
   end
 
   def self.duration=(milliseconds)
-    Settings[:duration] = milliseconds
+    Settings[:notify_duration] = milliseconds
     Settings.save
   end
 
   def self.duration
-    Settings[:duration] ||= 3000
+    val = Settings[:notify_duration]
+    if val.nil? && defined?(Script) && Script.respond_to?(:current) && Script.current&.name == "notify"
+      val = Settings[:duration]
+    end
+    val.is_a?(Numeric) && val > 0 ? val.to_i : DEFAULT_DURATION
   end
 
   def self.ignore(*chars)
@@ -591,20 +745,14 @@ module Notify
     Notify.fork()
 
     before_dying do
-      @@background.join.kill
+      @@background&.kill
       Sink.close()
       Notify::Server.close() if Notify::Server.local?
     end
 
     while (line = get)
-      if announcement?(line)
-        # drop announcements we cannot extract text from (nothing to show)
-        next if extract_announcement(line).nil?
-      elsif Lich::Util::TextStripper.strip_xml(line).strip !~ MESSAGE_PATTERN
-        # every non-announcement XML chunk is ignored so MESSAGE_PATTERN keeps
-        # seeing stripped lines only; stripped non-matches are ignored too
-        next
-      end
+      payload = payload_for(line)
+      next if payload.nil?
 
       # route everything (player messages and announcements alike) through the
       # shared server so its per-source cooldown collapses a single broadcast to
@@ -613,8 +761,25 @@ module Notify
         Log.out("restarting tcp sink service", label: :sink)
         Notify::Server.link()
       end
-      Sink.cast(line)
+      Sink.cast(payload)
     end
+  end
+
+  def self.payload_for(line)
+    if announcement?(line)
+      # drop announcements we cannot extract text from (nothing to show)
+      return nil if extract_announcement(line).nil?
+      return line
+    end
+
+    stripped = Lich::Util::TextStripper.strip_xml(line).strip
+    # With want_downstream_xml enabled, Lich delivers both the raw XML line
+    # and its stripped plain copy; skip the raw XML copy so each game line
+    # produces a single toast without raw markup or duplicate sends.
+    return nil if stripped != line.strip
+    return nil unless stripped =~ MESSAGE_PATTERN
+
+    stripped
   end
 
   ##
@@ -670,18 +835,30 @@ module Notify
   def self.fork()
     @@background = Thread.new {
       ttl = nil
+      in_danger = false
+      pinned_death = false
       loop {
         sleep 0.15
-        ttl = nil if ttl < Time.new - TIMEOUT
-        next unless ttl.nil?
-        if (message = should_inform_user?)
-          ttl = Time.now
-          notify(
-            from: "notify",
-            type: "danger",
-            body: message,
-          )
+        message = should_inform_user?
+        unless message
+          in_danger = false
+          pinned_death = false
+          next
         end
+        is_death = message.end_with?(" has died!")
+        ttl = nil if ttl && ttl < Time.now - TIMEOUT
+        next unless ttl.nil? || (is_death && !pinned_death)
+
+        pin = !in_danger || (is_death && !pinned_death)
+        ttl = Time.now
+        notify(
+          from: "notify",
+          type: "danger",
+          body: message,
+          pin: pin,
+        )
+        in_danger = true
+        pinned_death = true if is_death
       }
     }
   end
@@ -740,7 +917,9 @@ module Notify
   end
 
   def self.should_inform_user?
-    if Status.stunned? && !TRAINING_AREAS.include?(Room.current.id)
+    if dead?
+      "#{Char.name} has died!"
+    elsif Status.stunned? && !TRAINING_AREAS.include?(Room.current&.id)
       "#{Char.name} has been stunned!"
     elsif Char.percent_health < 70
       "#{Char.name}'s health is at #{percenthealth}%"
@@ -752,6 +931,21 @@ end
 
 if Script.current.vars.first == "help"
   respond Notify::HELP
+  exit
+end
+
+if Script.current.vars[1] == "test"
+  unless Notify.available?
+    respond "[notify] no supported notification backend is available on this platform"
+    exit
+  end
+  test_type = Script.current.vars[2] || "test"
+  Notify.notify(
+    from: "notify",
+    to: Char.name,
+    type: test_type,
+    body: "Test notification (#{Notify.muted? ? 'muted' : 'sound on'}) & markup <ok>"
+  )
   exit
 end
 
