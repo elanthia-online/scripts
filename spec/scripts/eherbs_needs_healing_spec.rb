@@ -103,6 +103,16 @@ RSpec.describe 'eherbs.lic Utility.needs_healing?' do
     expect(utility.next_herb_type).to eq('disease')
   end
 
+  it 'returns false when poisoned or diseased at full health in blood_only mode' do
+    EherbsNeedsHealingSpec::Harness.data[:blood_only] = true
+    EherbsNeedsHealingSpec::Harness.poison = true
+    expect(utility.needs_healing?).to be(false)
+
+    EherbsNeedsHealingSpec::Harness.poison = false
+    EherbsNeedsHealingSpec::Harness.disease = true
+    expect(utility.needs_healing?).to be(false)
+  end
+
   it 'still returns true for wounds, scars, or missing health > 7' do
     EherbsNeedsHealingSpec::Harness.health = 292
     expect(utility.needs_healing?).to be(true)
