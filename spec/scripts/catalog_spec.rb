@@ -490,6 +490,41 @@ RSpec.describe 'catalog' do
         expect(rows.fetch(2)).to be_empty
       end
 
+      describe '.boh_rows' do
+        let(:row) { item('treasure sack', item: double(id: '5')) }
+        let(:gazed) { ['You gaze with interest at the <a exist="5" noun="sack">treasure sack</a>.'] }
+
+        # answers commands like issue_command: from the first line that matches
+        def replies(look:, gaze:)
+          sent = []
+          allow(scan).to receive(:command) do |cmd, start, **|
+            sent << cmd
+            (cmd.start_with?('gaze') ? gaze : look).drop_while { |line| !line.match?(start) }
+          end
+          sent
+        end
+
+        it 'gazes at a bag that says nothing to LOOK IN' do
+          sent = replies(look: ['Nothing useful.'], gaze: ['Fashioned from silk, it holds:', '1.  a gold key (3)'])
+          expect(scan.boh_rows(row).map { |r| r.values_at(:name, :amount) }).to eq([['gold key', 3]])
+          expect(sent).to eq(['look in #5', 'gaze #5'])
+        end
+
+        it 'reads an ordinary or closed container as holding nothing' do
+          replies(look: ['In the <a exist="5" noun="sack">treasure sack</a> you see a <a exist="6" noun="gem">blue gem</a>.'], gaze: gazed)
+          expect(scan.boh_rows(row)).to eq([])
+          replies(look: ['That is closed.'], gaze: gazed)
+          expect(scan.boh_rows(row)).to eq([])
+        end
+
+        it 'keeps what was saved when LOOK IN is lost and GAZE says nothing about the contents' do
+          [gazed, []].each do |gaze|
+            replies(look: [], gaze: gaze)
+            expect { scan.boh_rows(row) }.to throw_symbol(:unreadable)
+          end
+        end
+      end
+
       it 'reads nested standard-locker containers with FLAG SORTEDVIEW on' do
         allow(scan).to receive_messages(open_container: true, close_container: [])
         expect(scan).to receive(:look_in).with('6', 'in locker').and_return(['In the <a exist="6" noun="pouch">pouch</a>:', '<pushBold/>Gems [3]:<popBold/> a <a exist="7" noun="diamond">uncut diamond</a> (3)', 'Total items: 3'])
