@@ -4214,8 +4214,10 @@ RSpec.describe 'bigshot sacrifice and summoning commands' do
     expect(bs.sent).to eq(['sacrifice empower'])
   end
 
-  # "sacrifice target" reaches the dispatch with the creature's id filled in.
-  ['sacrifice', 'sacrifice #555', 'SACRIFICE'].each do |command|
+  # "sacrifice target" reaches the dispatch with the creature's id filled in;
+  # "Sacrifice Target" arrives as "sacrifice target", since only lowercase
+  # "target" is replaced.
+  ['sacrifice', 'sacrifice #555', 'sacrifice target', 'SACRIFICE'].each do |command|
     it "runs a plain sacrifice at the target for #{command.inspect}" do
       bs.dispatch(command, npc)
       expect(bs.sent).to eq(['sacrifice #555'])
