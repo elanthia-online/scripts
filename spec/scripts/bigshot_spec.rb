@@ -4112,3 +4112,152 @@ RSpec.describe 'bigshot Setup.with_defaults' do
     end
   end
 end
+
+# Sorcerer update of 2026-12-30: SACRIFICE EMPOWER/CHANNEL, and the summoning
+# spells' casting rules.
+module BigshotSorcererSpec
+  SOURCE_PATH = find_lic_source('bigshot.lic', from: __dir__)
+  SOURCE = File.read(SOURCE_PATH).gsub("\r\n", "\n")
+
+  def self.extract(pattern, label)
+    extract_from_source(SOURCE, pattern, label: label, source_path: SOURCE_PATH)
+  end
+
+  CMD_SRC = extract(/^  def cmd_sacrifice_minion\(verb\).*?^  end$/m, 'cmd_sacrifice_minion')
+  SELFCAST_SRC = extract(/^  def spell_is_selfcast\?\(spell_id\).*?^  end$/m, 'spell_is_selfcast?')
+  # cmd_spell down to its cooldown checks, before anything is cast
+  CMD_SPELL_GATE_SRC = "#{extract(/^  def cmd_spell\(.*?^    return if \[140, .*?$/m, 'cmd_spell guards')}\n    :cast\n  end"
+  # both sacrifice branches, in their real order
+  DISPATCH_SRC = extract(/^    elsif \(command =~ \/\^sacrifice\\s.*?^      cmd_sacrifice\(npc\)$/m, 'sacrifice dispatch')
+
+  Target = Struct.new(:id)
+
+  class Harness
+    module Effects
+      class Registry
+        attr_accessor :names
+
+        def active?(name) = names.include?(name)
+      end
+      Spells = Registry.new
+      Cooldowns = Registry.new
+    end
+
+    module Resources
+      class << self
+        attr_accessor :shadow_essence
+      end
+    end
+
+    SpellDouble = Struct.new(:num, :name) do
+      def known? = true
+      def active? = false
+      def mana_cost = 0
+    end
+
+    class Spell
+      NAMES = { 597 => 'Rapid Fire Penalty', 750 => 'Summon Horde' }.freeze
+      def self.[](num) = NAMES[num] && SpellDouble.new(num, NAMES[num])
+    end
+
+    attr_reader :sent
+
+    def initialize
+      @sent = []
+    end
+
+    def debug_msg(*); end
+    def waitrt?; end
+    def waitcastrt?; end
+    def checkprep = 'None'
+    def dead_or_gone?(_npc) = false
+    def still_targetable?(_id) = true
+    def fput(command) = @sent << command
+    def cmd_sacrifice(npc) = @sent << "plain sacrifice #{npc}"
+
+    class_eval(CMD_SRC, SOURCE_PATH)
+    class_eval(SELFCAST_SRC, SOURCE_PATH)
+    class_eval(CMD_SPELL_GATE_SRC, SOURCE_PATH)
+    class_eval("def dispatch(command, npc)\n#{DISPATCH_SRC.sub('elsif', 'if')}\n    end\n  end", SOURCE_PATH)
+  end
+end
+
+RSpec.describe 'bigshot sorcerer minion commands' do
+  let(:h) { BigshotSorcererSpec::Harness }
+  let(:bs) { h.new }
+
+  before do
+    h::Effects::Spells.names = ['Summon Horde']
+    h::Effects::Cooldowns.names = []
+    h::Resources.shadow_essence = 5
+  end
+
+  it 'sends sacrifice empower, not a plain sacrifice' do
+    bs.dispatch('sacrifice empower', 'npc')
+    expect(bs.sent).to eq(['sacrifice empower'])
+  end
+
+  it 'still runs a plain sacrifice at the target' do
+    bs.dispatch('sacrifice', 'npc')
+    expect(bs.sent).to eq(['plain sacrifice npc'])
+  end
+
+  it 'waits for the empower cooldown' do
+    h::Effects::Cooldowns.names = ['Sacrifice (Empower)']
+    bs.cmd_sacrifice_minion('empower')
+    expect(bs.sent).to be_empty
+  end
+
+  it 'keeps the two cooldowns apart' do
+    h::Effects::Spells.names = ['Major Summoning']
+    h::Effects::Cooldowns.names = ['Sacrifice (Empower)']
+    bs.cmd_sacrifice_minion('channel')
+    expect(bs.sent).to eq(['sacrifice channel'])
+  end
+
+  it 'does nothing with no shadow essence' do
+    h::Resources.shadow_essence = 0
+    bs.cmd_sacrifice_minion('empower')
+    expect(bs.sent).to be_empty
+  end
+
+  it 'tries anyway when the essence count is unknown' do
+    h::Resources.shadow_essence = nil
+    bs.cmd_sacrifice_minion('empower')
+    expect(bs.sent).to eq(['sacrifice empower'])
+  end
+
+  it 'does nothing with no minion out' do
+    h::Effects::Spells.names = []
+    %w[empower channel].each { |verb| bs.cmd_sacrifice_minion(verb) }
+    expect(bs.sent).to be_empty
+  end
+
+  it 'does not channel into a horde' do
+    bs.cmd_sacrifice_minion('channel')
+    expect(bs.sent).to be_empty
+  end
+
+  it 'channels into an animated corpse' do
+    h::Effects::Spells.names = ['Animate Dead']
+    bs.cmd_sacrifice_minion('channel')
+    expect(bs.sent).to eq(['sacrifice channel'])
+  end
+
+  # A self-cast INCANT clears the target first, and both spells refuse to cast
+  # without one.
+  it 'does not self-cast Minor Summoning (707) or Summon Horde (750)' do
+    expect([707, 750].select { |id| bs.spell_is_selfcast?(id) }).to be_empty
+  end
+
+  it 'holds Summon Horde (750) while it is on cooldown' do
+    target = BigshotSorcererSpec::Target.new('1')
+    expect(bs.cmd_spell(id: 750, target: target)).to eq(:cast)
+    h::Effects::Cooldowns.names = ['Summon Horde']
+    expect(bs.cmd_spell(id: 750, target: target)).to be_nil
+  end
+
+  it 'skips a spell that is not in effect-list.xml' do
+    expect(bs.cmd_spell(id: 799, target: BigshotSorcererSpec::Target.new('1'))).to be_nil
+  end
+end
