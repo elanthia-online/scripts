@@ -163,5 +163,15 @@ RSpec.describe 'eherbs.lic locally stocked disease cure buying' do
     EherbsNeedsHealingSpec::Harness.current_room = EherbsNeedsHealingSpec::Harness.rooms[2800]
     expect(eherbs.current_herbalist_location).to eq('the Pinefar Trading Post')
     expect(eherbs.buyable_herb_type?('disease')).to be(true)
+
+    landing = EherbsNeedsHealingSpec::FakeRoom.new(325, "the town of Wehnimer's Landing", 325, 228)
+    distant_pinefar = EherbsNeedsHealingSpec::FakeRoom.new(9999, 'the Pinefar Trading Post', 325, 228)
+    EherbsNeedsHealingSpec::Harness.rooms[325] = landing
+    EherbsNeedsHealingSpec::Harness.rooms[9999] = distant_pinefar
+    EherbsNeedsHealingSpec::Harness.current_room = distant_pinefar
+
+    expect(eherbs.current_herbalist_location).to eq("the town of Wehnimer's Landing")
+    expect(eherbs.fill_herb_types).not_to include('disease')
+    expect(eherbs.buyable_herb_type?('disease')).to be(false)
   end
 end
