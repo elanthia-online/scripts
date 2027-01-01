@@ -142,6 +142,7 @@ RSpec.describe 'ELoot::Loot.sell_box_contents' do
     data_obj = Object.new
     data_obj.define_singleton_method(:put_regex) { /put/ }
     mod.define_singleton_method(:data) { data_obj }
+    mod.define_singleton_method(:counted_sell_excluded?) { |_| false }
     # Mirrors ELoot.nearest_shop: nil when the town hasn't got the shop.
     mod.define_singleton_method(:nearest_shop) { |shop| missing.include?(shop) ? nil : "#{shop}-room" }
     mod.const_set(:ELoot, mod)
@@ -172,6 +173,7 @@ RSpec.describe 'ELoot::Loot.sell_box_contents' do
     end
     mod.const_set(:Inventory, inventory)
 
+    mod.define_singleton_method(:protect_keep_counts) { |_| }
     mod.define_singleton_method(:check_items) { |items:| routes[items.first.name] || [] }
     mod.define_singleton_method(:appraise) do |item, place, _data, stow: true|
       recorder << [:appraise, item.name, place]
@@ -501,6 +503,12 @@ RSpec.describe 'ELoot::Loot.pool_direct_sell_recovery' do
       expect(order.index(:sell_box_contents)).to be < order.index(:save_trash_box)
       expect(order.index(:save_trash_box)).to be < order.index(:sell)
 
+      # The full tracking is cleared before the sell trip (as a plain sell run does), so
+      # a container the trip empties can take the note a shop pays with.
+      expect(order.index(:sacks_full=)).to be < order.index(:sell)
+      expect(order.index(:reset_disk_full)).to be < order.index(:sell)
+      expect(order.rindex(:sacks_full=)).to be > order.index(:sell)
+
       # Ends back at the pool room, ready for pool_return's loop to continue.
       expect(calls.select { |c| c.first == :go2 }.last).to eq([:go2, 'pool-room'])
     end
@@ -559,6 +567,7 @@ RSpec.describe 'ELoot disk-backed box routing' do
 
     downstream_hook = Module.new
     downstream_hook.define_singleton_method(:list) { ['eloot_diskintegration'] }
+    downstream_hook.define_singleton_method(:add) { |_name, _action, persist: false| persist }
 
     eloot = Module.new
     eloot.const_set(:ELoot, eloot)
@@ -2710,7 +2719,7 @@ RSpec.describe 'ELoot::Hoard.hoarding_list' do
   end
 
   let(:item_class) { Struct.new(:name, :type, :id) }
-  let(:data_class) { Struct.new(:container_settings, :hoard_type, :settings, :items_to_hoard) }
+  let(:data_class) { Struct.new(:container_settings, :hoard_type, :settings, :items_to_hoard, :sell_keep_counts) }
 
   let(:container_items) do
     [
@@ -2789,7 +2798,7 @@ RSpec.describe 'ELoot::Hoard.hoarding_list (duplicate-grouping, gem type)' do
   end
 
   let(:item_class) { Struct.new(:name, :type, :id) }
-  let(:data_class) { Struct.new(:container_settings, :hoard_type, :settings, :items_to_hoard) }
+  let(:data_class) { Struct.new(:container_settings, :hoard_type, :settings, :items_to_hoard, :sell_keep_counts) }
 
   let(:harness) do
     # Two containers, each holding its own "fire opal" -- the scenario hoarding_list(single)

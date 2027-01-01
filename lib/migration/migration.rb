@@ -37,6 +37,27 @@ module Migration
     end
   end
 
+  # Written at the top of gameobj-data.xml. The published copy lives in this
+  # repository (scripts/gameobj-data.xml) so Lich's updater and ;jinx can
+  # fetch it from GitHub (and ;repository will, once it moves there;
+  # lich-5#1678). Only .github/workflows/publish.yaml writes that copy.
+  HEADER = <<~XML.freeze
+    <!--
+      GENERATED FILE: do not edit by hand.
+
+      This file is built by bin/migrate from the migrations in
+      type_data/migrations/ (https://github.com/elanthia-online/scripts).
+      Only a GitHub Action writes the published copy, after a pull request
+      merges. Pull requests that change scripts/gameobj-data.xml fail CI.
+
+      To change it, add a migration under type_data/migrations/ and commit
+      only the migration (and its specs).
+
+      For local overrides that should not be published, use
+      data/gameobj-custom/gameobj-data.xml in your Lich folder.
+    -->
+  XML
+
   def self.to_xml(tables)
     root = raw_element(%{data})
     @tables.values.map(&:to_xml).each do |child|
@@ -55,6 +76,7 @@ module Migration
       label: :write,
       color: :pink)
     File.open(asset, %{w+}) do |file|
+      file.write HEADER
       file.write Migration.to_xml(@tables).to_s
     end
   end

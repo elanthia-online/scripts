@@ -184,6 +184,17 @@ module ::Lich
               expect(output).to include("elanthia-online:")
               expect(output).not_to include("extras:")
             end
+
+            # A repo with ~1,100 scripts sent one message per line used to
+            # overflow Lich's frontend write queue and end the session.
+            it "sends each repository listing as a single block" do
+              allow(Log).to receive(:mono).and_call_original
+              Service.run("list --repo=elanthia-online")
+              expect(Log).to have_received(:mono).once
+              output = game_output
+              expect(output).to include("go2.lic")
+              expect(output).to include("spell-list.xml")
+            end
           end
 
           describe "jinx info" do
@@ -254,6 +265,13 @@ module ::Lich
               Service.run("search ^go2")
               output = game_output
               expect(output).to include("go2.lic")
+            end
+
+            it "sends all results as a single block" do
+              allow(Log).to receive(:mono).and_call_original
+              Service.run("search .")
+              expect(Log).to have_received(:mono).once
+              expect(game_output).to include("Scripts:")
             end
           end
         end

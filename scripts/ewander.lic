@@ -13,14 +13,21 @@
   Use   ;ewander <npc1> <npc2>    to stop and target specific npcs (priority order, left to right).
   Use   ;ewander <pc>             to stop for another specific character.
   Use   ;ewander                  to stop for any targetable npcs.
+  Use   ;ewander --compass        to only move in compass directions (plus up, down and out), so it
+                                  never takes elevators, doors, gates, etc. Works with names too:
+                                  ;ewander --compass <npc1> <npc2>
+                                  If a room has no compass exit, it says so and waits there.
 
    author: elanthia-online
      game: Gemstone
      tags: movement
  required: Lich >= 5.11.0
-  version: 2.0.1
+  version: 2.1.0
 
   changelog:
+    2.1.0 (2026-12-25):
+      - add --compass to only wander in compass directions, up, down and out (no elevators, doors, etc.)
+      - say so when a room has no usable exit, instead of waiting silently
     2.0.1 (2026-05-11):
       - remove non-ascii characters for Warlock/Wizard FE compatibility
     2.0.0 (2026-04-29):
@@ -66,6 +73,20 @@ module EWander
     'south' => 'north', 'southwest' => 'northeast',
     'west' => 'east', 'northwest' => 'southeast'
   }.freeze unless defined?(REVERSE_DIR)
+
+  # Moves allowed by --compass, including the short forms some map exits use
+  COMPASS_MOVES = %w[
+    north northeast east southeast south southwest west northwest up down out
+    n ne e se s sw w nw u d o
+  ].freeze unless defined?(COMPASS_MOVES)
+
+  # A map StringProc that makes a compass move, e.g. "move 'north'; waitrt?"
+  COMPASS_PROC_RE = /\b(?:move|fput)[\s(]*(['"])(?:#{COMPASS_MOVES.join('|')})\1/ unless defined?(COMPASS_PROC_RE)
+
+  # ...unless it also does one of these: other kinds of movement, waiting for a
+  # boat, an elevator cab or the mana for a disk ride, or working out its
+  # direction at run time. Not "cast": some icy trails cast to avoid slipping.
+  NON_COMPASS_PROC_RE = /\b(?:go|climb|swim|crawl|pedal|waitfor|wait_until|get|rand|dirs)\b/ unless defined?(NON_COMPASS_PROC_RE)
 
   # fixme: room numbers are for Prime only
   HOT_CONFLUENCE_ROOMS = [
@@ -183,20 +204,51 @@ module EWander
       $wander_rooms ||= []
     end
 
-    def wander!
+    # Say why wandering has stopped, once per stay in a room.
+    #
+    # @param room [Room, nil] the room with no usable exit
+    def announce_stuck(room)
+      return if room.nil? || @stuck_room_id == room.id
+
+      @stuck_room_id = room.id
+      echo "no usable exit from room #{room.id} (--compass or boundaries); waiting here"
+    end
+
+    # Let the next stuck room be announced, even if it is the same one.
+    def clear_stuck
+      @stuck_room_id = nil
+    end
+
+    # Check whether a map exit is a compass move (or up/down/out). Some, like
+    # the icy trails, are StringProcs, so those are judged by their source.
+    #
+    # @param way [String, StringProc] a Room#wayto value
+    # @return [Boolean]
+    def compass_move?(way)
+      return COMPASS_MOVES.include?(way.strip.downcase) if way.is_a?(String)
+      return false unless way.respond_to?(:_dump)
+
+      way._dump.match?(COMPASS_PROC_RE) && !way._dump.match?(NON_COMPASS_PROC_RE)
+    end
+
+    # @param compass [Boolean] only use compass directions, up, down and out.
+    #   The Confluence movers need no filter: they only use the room's
+    #   compass exits already.
+    def wander!(compass: false)
       if (checkroom == '[Elemental Confluence]') && (XMLData.game == 'GSIV')
         wander_gsiv_confluence!
       elsif checkroom == '[Elemental Confluence]'
         wander_other_confluence!
       else
-        wander_standard!
+        wander_standard!(compass: compass)
       end
     end
 
     # Standard map-based wandering
-    def wander_standard!
+    def wander_standard!(compass: false)
       room = Room.current
       next_room_options = room.wayto.keys - Settings.boundary
+      next_room_options.select! { |room_id| compass_move?(room.wayto[room_id]) } if compass
       next_room_options.delete_if { |room_id| room.timeto[room_id].is_a?(Proc) && room.timeto[room_id].call.nil? }
 
       unvisited = next_room_options.reject { |r| wander_rooms.include?(r) }
@@ -206,8 +258,12 @@ module EWander
                   else
                     unvisited.sample
                   end
-      return sleep(Settings.delay) if next_room.nil?
+      if next_room.nil?
+        announce_stuck(room)
+        return sleep(Settings.delay)
+      end
 
+      clear_stuck
       wander_rooms.delete(next_room)
       wander_rooms.push(next_room)
 
@@ -353,8 +409,20 @@ module EWander
       when /\Adelay\z/i        then set_delay(script)
       when /\Alist\z/i         then show_list
       when /\Aclear\z/i        then clear_all
-      when nil                 then Loops.wander_any_target
-      else                          Loops.wander_named_targets(script)
+      else                          wander(args.drop(1))
+      end
+    end
+
+    # @param names [Array<String>] NPC/PC names, with --compass anywhere among them
+    def wander(names)
+      flags, names = names.partition { |arg| arg =~ /\A--compass\z/i }
+      compass = flags.any?
+      Movement.clear_stuck
+
+      if names.empty?
+        Loops.wander_any_target(compass: compass)
+      else
+        Loops.wander_named_targets(names, compass: compass)
       end
     end
 
@@ -370,6 +438,10 @@ module EWander
         ;ewander list             shows saved boundaries and npc info
         ;ewander <npc1> <npc2>    wanders around, stopping only for the given npcs
         ;ewander                  wanders around, stopping only for targetable npcs
+        ;ewander --compass        only moves in compass directions, up, down and out
+                                  (no elevators, doors, etc.); can be combined with npcs:
+                                  ;ewander --compass <npc1> <npc2>
+                                  says so and waits if a room has no compass exit
 
       HELP
     end
@@ -470,9 +542,9 @@ module EWander
     module_function
 
     # Wander stopping for any hostile NPC (no name args given)
-    def wander_any_target
+    def wander_any_target(compass: false)
       loop do
-        Movement.wander!
+        Movement.wander!(compass: compass)
         start_npcs = npcs = GameObj.targets
         npcs = npcs.reject { |npc| Settings.untargetable.include?(npc.name) }
 
@@ -498,8 +570,7 @@ module EWander
     end
 
     # Wander stopping for specific named NPCs / PCs
-    def wander_named_targets(script)
-      names    = script.vars[1..]
+    def wander_named_targets(names, compass: false)
       pc_regex = /#{names.join('|')}/i
 
       loop do
@@ -523,7 +594,7 @@ module EWander
           end
         end
 
-        Movement.wander!
+        Movement.wander!(compass: compass)
 
         # Post-move: matching PC detected -> stop
         if GameObj.pcs.any? { |pc| pc.noun =~ pc_regex }
