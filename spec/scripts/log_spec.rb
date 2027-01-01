@@ -300,6 +300,218 @@ module LogSpecHarness::Env
         Timeout.timeout(5) { start_main }
       end
 
+      # 1.8.0: the yaml can set every option (log_xml, log_both, log_streams,
+      # log_rnum, log_lines, log_exclude), so a plain ;log starts as the
+      # character's yaml says; an option on the command line wins.
+      context 'with option settings in the yaml' do
+        def files(extension) = Dir.glob(File.join(log_dir, '**', "*.#{extension}")).sort
+
+        def lines_of(path) = File.read(path).lines(chomp: true)
+
+        # Runs ;log +args+ with get_settings answering +settings+.
+        def run_log(args, **settings)
+          LogSpecHarness.settings = OpenStruct.new(settings)
+          LogSpecHarness.start_script(args)
+          run_main
+        end
+
+        it 'logs XML with every stream line and the yaml line count for a plain ;log' do
+          stream_lines = ['<pushStream id="inv"/>', '<output>In the pack: a torch.</output>', '<popStream/>']
+          LogSpecHarness.feed(stream_lines)
+
+          run_log('', log_xml: true, log_streams: true, log_lines: 2)
+
+          expect(files('log')).to be_empty
+          expect(files('xml').size).to eq(2)
+          expect(lines_of(files('xml').first)).to include(*stream_lines.first(2))
+          expect(lines_of(files('xml').last)).to include(stream_lines.last)
+          expect(LogSpecHarness.script.want_downstream_xml).to be(true)
+          expect(LogSpecHarness.echoes.grep(/is not/)).to be_empty
+        end
+
+        it 'skips the lines read in a log_exclude room' do
+          allow(XMLData).to receive(:room_id).and_return(7199)
+          LogSpecHarness.feed('You see a door.')
+
+          run_log('', log_exclude: ['u7199'])
+
+          expect(lines_of(files('log').first)).not_to include('You see a door.')
+        end
+
+        it 'skips the lines read in a log_exclude room written with a space after the comma' do
+          allow(XMLData).to receive(:room_id).and_return(8000)
+          LogSpecHarness.feed('You see a door.')
+
+          run_log('', log_exclude: 'u7199, u8000')
+
+          expect(lines_of(files('log').first)).not_to include('You see a door.')
+        end
+
+        it 'lets a typed --lines win over log_lines' do
+          LogSpecHarness.feed('line 1', 'line 2')
+
+          run_log('--lines=5', log_lines: 1)
+
+          expect(files('log').size).to eq(1)
+        end
+
+        it 'starts the XML twin for log_both, and the twin reads no setting again' do
+          LogSpecHarness.feed('You see a door.')
+          run_log('', log_both: true, log_lines: 'lots')
+          code, = LogSpecHarness.exec_starts.first
+          LogSpecHarness.start_script('', name: 'logxml1')
+          LogSpecHarness.feed('<output>You see a door.</output>')
+
+          Timeout.timeout(5) { LogSpecHarness::Env.module_eval(code) }
+
+          expect(LogSpecHarness.exec_starts.size).to eq(1)
+          expect(files('log').size).to eq(1)
+          expect(files('xml').size).to eq(1)
+          expect(LogSpecHarness.echoes.grep(/log_lines/).size).to eq(1)
+        end
+
+        {
+          '--both over log_xml' => ['--both', { log_xml: true }, 1, false],
+          '--xml over log_both' => ['--xml', { log_both: true }, 0, true]
+        }.each do |label, (args, settings, twins, xml)|
+          it "lets a typed format option win: #{label}" do
+            run_log(args, **settings)
+
+            expect(LogSpecHarness.exec_starts.size).to eq(twins)
+            expect(LogSpecHarness.script.want_downstream_xml).to be(xml)
+          end
+        end
+
+        it 'does not start a twin for log_both in a run named logxml' do
+          LogSpecHarness.settings = OpenStruct.new(log_both: true)
+          LogSpecHarness.start_script('', name: 'logxml')
+
+          run_main
+
+          expect(LogSpecHarness.exec_starts).to be_empty
+          expect(LogSpecHarness.script.want_downstream_xml).to be(true)
+        end
+
+        it 'logs text as before when the yaml sets the switches to false' do
+          run_log('', log_xml: false, log_both: false, log_streams: false, log_rnum: false)
+
+          expect(files('log').size).to eq(1)
+          expect(files('xml')).to be_empty
+          expect(LogSpecHarness.exec_starts).to be_empty
+          expect(LogSpecHarness.echoes.grep(/ignored/)).to be_empty
+        end
+
+        describe 'the settings line after "Logging started"' do
+          def settings_echo = LogSpecHarness.echoes.grep(/\Asettings: /)
+
+          it "lists a plain ;log's yaml settings, as Mahtra's yaml has them" do
+            stub_const('Map', double('Map', loaded?: true, ids_from_uid: []))
+            run_log('', log_xml: true, log_streams: true, log_rnum: true, log_lines: 50_000,
+                        log_timestamp: true, log_timestamp_format: '%F %T.%L %Z')
+
+            expect(settings_echo).to eq(['settings: xml, streams, rnum, lines 50000, timestamp "%F %T.%L %Z" (yaml)'])
+          end
+
+          it 'marks what was typed apart from what the yaml gave' do
+            run_log('--exclude=u7199 --timestamp=%H:%M', log_xml: true, log_lines: '50,000')
+
+            expect(settings_echo).to eq(['settings: xml, lines 50000 (yaml); exclude u7199, timestamp "%H:%M" (typed)'])
+          end
+
+          it 'says defaults when nothing is set' do
+            run_log('')
+
+            expect(settings_echo).to eq(['settings: defaults'])
+          end
+
+          it 'lists the values the run uses, so a bad typed value that fell back is left out' do
+            run_log('--lines=abc')
+
+            expect(settings_echo).to eq(['settings: defaults'])
+          end
+
+          it 'takes compress-after from the yaml' do
+            run_log('', log_compress_after: 7)
+
+            expect(settings_echo).to eq(['settings: compress-after 7 (yaml)'])
+          end
+
+          it 'is said once for --both, by the text logger, and the XML twin stays quiet' do
+            LogSpecHarness.feed('You see a door.')
+            run_log('', log_both: true, log_streams: true)
+            code, = LogSpecHarness.exec_starts.first
+            LogSpecHarness.start_script('', name: 'logxml1')
+            LogSpecHarness.feed('<output>You see a door.</output>')
+
+            Timeout.timeout(5) { LogSpecHarness::Env.module_eval(code) }
+
+            expect(settings_echo).to eq(['settings: both, streams (yaml)'])
+          end
+        end
+
+        describe 'GameLogger.apply_settings' do
+          def apply(args, settings, name = 'log')
+            GameLogger.apply_settings(GameLogger::Opts.parse(args), settings && OpenStruct.new(settings), name).to_h
+          end
+
+          it 'fills only the options the command line does not give' do
+            expect(apply(%w[--rnum --lines=5], log_xml: true, log_lines: 50_000, log_exclude: [288, 'u7199']))
+              .to eq(rnum: true, lines: '5', xml: true, exclude: %w[288 u7199], GameLogger::FROM_YAML_KEY => %i[xml exclude])
+          end
+
+          it 'counts a typed --roomnum as --rnum, and the word rnum too' do
+            expect(apply(%w[--roomnum], log_rnum: true)).to eq(roomnum: true, GameLogger::FROM_YAML_KEY => [])
+            expect(apply(%w[rnum], log_rnum: true)).to eq(rnum: true, GameLogger::FROM_YAML_KEY => [])
+          end
+
+          it 'leaves the options alone with no settings or an empty yaml' do
+            expect(apply(%w[--xml], nil)).to eq(xml: true)
+            expect(apply([], {})).to eq(GameLogger::FROM_YAML_KEY => [])
+          end
+
+          it 'keeps a bare typed option over the setting, as a typed value would' do
+            expect(apply(%w[--lines], log_lines: 50_000)).to eq(lines: true, GameLogger::FROM_YAML_KEY => [])
+          end
+        end
+
+        describe 'GameLogger.setting_value' do
+          {
+            [:log_xml, true]                 => true,
+            [:log_xml, false]                => nil,
+            [:log_xml, nil]                  => nil,
+            [:log_lines, 50_000]             => '50000',
+            [:log_lines, '50,000']           => '50,000',
+            [:log_exclude, 288]              => ['288'],
+            [:log_exclude, 'u7199,288']      => %w[u7199 288],
+            [:log_exclude, 'u7199, 288']     => %w[u7199 288],
+            [:log_exclude, 'u7199, u8000']   => %w[u7199 u8000],
+            [:log_exclude, [' u7199 ', 288]] => %w[u7199 288],
+            [:log_exclude, ['u7199', 288]]   => %w[u7199 288],
+            [:log_exclude, []]               => []
+          }.each do |(setting, value), expected|
+            it "turns #{setting}: #{value.inspect} into #{expected.inspect}" do
+              expect(GameLogger.setting_value(setting, value)).to eq(expected)
+              expect(LogSpecHarness.echoes).to be_empty
+            end
+          end
+
+          {
+            [:log_rnum, 'yes']    => 'log_rnum "yes" is not true or false, so it is ignored.',
+            [:log_streams, 1]     => 'log_streams 1 is not true or false, so it is ignored.',
+            [:log_lines, 0]       => 'log_lines 0 is not a line count; use a whole number above 0, like log_lines: 50000. Using the default of 30000 lines per file.',
+            [:log_lines, '50,00'] => 'log_lines "50,00" is not a line count; use a whole number above 0, like log_lines: 50000. Using the default of 30000 lines per file.',
+            [:log_lines, true]    => 'log_lines true is not a line count; use a whole number above 0, like log_lines: 50000. Using the default of 30000 lines per file.',
+            [:log_exclude, true]  => 'log_exclude true is not a list of rooms; use Lich room numbers or u<uid> game room UIDs, like log_exclude: [u7199, 288]. No rooms are excluded.',
+            [:log_exclude, 1.5]   => 'log_exclude 1.5 is not a list of rooms; use Lich room numbers or u<uid> game room UIDs, like log_exclude: [u7199, 288]. No rooms are excluded.'
+          }.each do |(setting, value), message|
+            it "ignores #{setting}: #{value.inspect} and says why" do
+              expect(GameLogger.setting_value(setting, value)).to be_nil
+              expect(LogSpecHarness.echoes).to eq([message])
+            end
+          end
+        end
+      end
+
       # ;log --both writes the text log and the XML log at once. One Lich
       # script gets a single downstream buffer (the XML and the text lines
       # would arrive mixed), so this run logs the text and starts an exec
@@ -727,7 +939,7 @@ module LogSpecHarness::Env
         expect(log_lines).to eq(
           ['10:00', '<!-- Above contents from reget; full logging now active -->', '10:00: You see a door.', '10:00']
         )
-        expect(LogSpecHarness.echoes).to eq(["Non-XML Logging started, currently logging to #{find_log_file}"])
+        expect(LogSpecHarness.echoes).to eq(["Non-XML Logging started, currently logging to #{find_log_file}", 'settings: timestamp "%H:%M" (typed)'])
       end
 
       # R-04
@@ -809,7 +1021,7 @@ module LogSpecHarness::Env
               ]
             )
             expect(LogSpecHarness.echoes).to eq(
-              [no_format_echo, "Non-XML Logging started, currently logging to #{find_log_file}"]
+              [no_format_echo, "Non-XML Logging started, currently logging to #{find_log_file}", 'settings: defaults']
             )
           end
         end
@@ -860,7 +1072,8 @@ module LogSpecHarness::Env
               '2026-04-23 10:00:05'
             ]
           )
-          expect(LogSpecHarness.echoes.size).to eq(1)
+          expect(LogSpecHarness.echoes.size).to eq(2)
+          expect(LogSpecHarness.echoes.last).to eq('settings: timestamp "%F %T" (yaml)')
         end
 
         it 'uses a --timestamp=FMT over the yaml format' do
@@ -899,7 +1112,8 @@ module LogSpecHarness::Env
             expect(LogSpecHarness.echoes).to eq(
               [
                 "log_timestamp is on in your settings, but log_timestamp_format #{format.inspect} is not a format; using \"%F %T %Z\".",
-                "Non-XML Logging started, currently logging to #{find_log_file}"
+                "Non-XML Logging started, currently logging to #{find_log_file}",
+                'settings: timestamp "%F %T %Z" (yaml)'
               ]
             )
           end
@@ -912,7 +1126,8 @@ module LogSpecHarness::Env
           run_main_with_settings(OpenStruct.new(log_timestamp: true, log_timestamp_format: nil))
 
           expect(log_lines.last(2)).to eq(['10:00: You see a door.', '10:00'])
-          expect(LogSpecHarness.echoes.size).to eq(1)
+          expect(LogSpecHarness.echoes.size).to eq(2)
+          expect(LogSpecHarness.echoes.last).to eq('settings: timestamp "%H:%M" (typed)')
         end
 
         it 'logs without timestamps and without a message when the yaml leaves timestamps off' do
@@ -922,7 +1137,8 @@ module LogSpecHarness::Env
           run_main_with_settings(OpenStruct.new(log_timestamp: false, log_timestamp_format: nil))
 
           expect(log_lines.last(2)).to eq(['You see a door.', default_stamp])
-          expect(LogSpecHarness.echoes.size).to eq(1)
+          expect(LogSpecHarness.echoes.size).to eq(2)
+          expect(LogSpecHarness.echoes.last).to eq('settings: defaults')
         end
       end
 
@@ -972,7 +1188,7 @@ module LogSpecHarness::Env
           expect(first.last(2)).to eq(['line 1000', default_stamp])
           expect(second).to eq([default_stamp, 'line 1001', default_stamp])
           expect(LogSpecHarness.echoes).to eq(
-            ["Non-XML Logging started, currently logging to #{File.join(month, '2026-04-23_10-00-05.log')}"]
+            ["Non-XML Logging started, currently logging to #{File.join(month, '2026-04-23_10-00-05.log')}", 'settings: lines 1000 (typed)']
           )
         end
       end
@@ -1219,9 +1435,8 @@ module LogSpecHarness::Env
         # ;log plus ;force log --xml: both run as log. ;kill log stops the
         # exact name in Lich's running list, then its hidden list, each in
         # start order, and ;log without ;force is refused while the other
-        # one runs (lich-5 v5.21.0 lib/global_defs.rb:2500,
-        # lib/common/script.rb:744; upstream main
-        # lib/common/client_commands/builtins.rb:72-73).
+        # one runs (CI-pinned lich-5: lib/common/client_commands/builtins.rb
+        # ;kill, lib/common/script.rb Script.start).
         it 'restarts with one ;kill and ;force when this logger started first (another log hidden, as log hides itself)' do
           LogSpecHarness.other_scripts = [OpenStruct.new(name: 'log', hidden: true)]
 
@@ -2562,7 +2777,7 @@ module LogSpecHarness::Env
           expect(Dir.glob(File.join(log_dir, '**', '*.log'))).to eq([])
           expect(xml_files).to eq([File.join(log_dir, 'logs', 'GSIV-TestChar', '2026', '04', '2026-04-23_10-00-05.xml')])
           expect(xml_lines).to eq([xml_header, marker, '<output>You see a door.</output>', default_stamp])
-          expect(LogSpecHarness.echoes).to eq(["XML Logging started, currently logging to #{xml_files.first}"])
+          expect(LogSpecHarness.echoes).to eq(["XML Logging started, currently logging to #{xml_files.first}", 'settings: xml (typed)'])
         end
 
         it 'runs in XML mode without --xml when the script runs as logxml' do
@@ -2659,8 +2874,8 @@ module LogSpecHarness::Env
 
         # R-06, Q-10: without streams, XML mode leaves out the stream content
         # lich-5 keeps out of the main-window text it hands scripts
-        # (lib/common/markup.rb SUPPRESSED_STREAMS and SPELLS_STREAM on
-        # lich-5 main; lib/global_defs.rb strip_xml_simple at v5.21.0): a span
+        # (lib/common/markup.rb SUPPRESSED_STREAMS and SPELLS_STREAM in the
+        # CI-pinned lich-5): a span
         # from a pushStream of the inv, talk, speech, spellfront, bounty,
         # society or reserve stream to the next popStream, followed across
         # lines, and a <stream id="Spells"> element. Every other byte of a
@@ -3817,6 +4032,12 @@ module LogSpecHarness::Env
           end
         end
 
+        # Both startup messages can arrive before the sweep result, so wait
+        # for the result itself.
+        def wait_for_sweep_echo(io)
+          Timeout.timeout(2) { sleep 0.01 until io.echoes.any? { |msg| msg.start_with?('compressed ') } }
+        end
+
         it 'sweeps the character folder in the background when it starts, with the cutoff N days before today' do
           calls = Queue.new
           allow(GameLogger::Logger).to receive(:compress_old_logs) { |*args, **kw| calls << [args, kw]; [2, 2_000_000, 180_000] }
@@ -3824,7 +4045,7 @@ module LogSpecHarness::Env
 
           run_logger(GameLogger::Opts.parse(['--compress-after=30']), io)
           args, kw = Timeout.timeout(2) { calls.pop }
-          Timeout.timeout(2) { sleep 0.05 until io.echoes.size >= 2 }
+          wait_for_sweep_echo(io)
 
           expect(args).to eq([run_folder, Date.new(2026, 10, 2)])
           expect(kw).to eq(now: clock_time.first)
@@ -3922,7 +4143,7 @@ module LogSpecHarness::Env
           io = io_class.new(['line 1'])
 
           run_logger(GameLogger::Opts.parse(['--compress-after=0']), io)
-          Timeout.timeout(2) { sleep 0.05 until io.echoes.size >= 2 }
+          wait_for_sweep_echo(io)
 
           expect(io.echoes).to include('compressed 3 log files dated before today: 3 MB down to 300 KB.')
         end
@@ -4011,7 +4232,7 @@ module LogSpecHarness::Env
         path = file_at('2026/07/2026-07-01_08-30-00.log')
         # The reget line has the login time ($login_time), not the clock's.
         expect(File.read(path).lines(chomp: true)).to eq(['08:30', '08:29: a reget line', marker, '08:30: line 1', '08:30'])
-        expect(io.echoes).to eq(["Non-XML Logging started, currently logging to #{path}"])
+        expect(io.echoes).to eq(["Non-XML Logging started, currently logging to #{path}", 'settings: timestamp "%H:%M" (yaml)'])
         expect(io.gets).to eq(2)
       end
 
@@ -4046,7 +4267,7 @@ module LogSpecHarness::Env
         expect(Dir[file_at('2026/07/*')]).to eq([path])
         expect(File.read(path).lines(chomp: true))
           .to eq(['hdr 08:30', 'line 1', '!look', "2026-07-01 08:30:00.000 #{clock.now.strftime('%:z')}"])
-        expect(LogSpecHarness.echoes).to eq(["Test logging to #{path}"])
+        expect(LogSpecHarness.echoes).to eq(["Test logging to #{path}", 'settings: defaults'])
         expect(Script.current.want_upstream).to be(true)
         expect(Script.current.want_script_output).to be(false)
       end
