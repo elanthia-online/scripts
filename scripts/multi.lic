@@ -1,0 +1,333 @@
+=begin
+  Prompt-synchronized multi-command repeater for GemStone IV and DragonRealms
+  (Lich 5).
+
+  Replaces the legacy 2018 multi.lic with proper whitespace handling, RT/Cast RT
+  waiting, <prompt synchronization (LNet chatter cannot desync it), clean
+  ;script execution, pause/sleep steps, dead? abort, and early stop when an item
+  runs out (e.g., "Get what?" / "I could not find what you were referring to.").
+  Also replaces the DragonRealms multi.lic that dr-scripts shipped.
+
+  Usage:
+    ;multi <count>,<cmd1>,<cmd2>,...
+    ;multi <cmd1>,<cmd2>,...,<count>
+    ;multi 5,get my code,give art,give art
+    ;multi 10,get jade,sell jade
+    ;multi 3,get gem,;eloot,stow gem
+    ;multi 3,get gem,:eloot,stow gem
+    ;multi 5,forage acantha,pause 1,stow acantha
+    ;multi --continue 5,get jade,sell jade
+    ;multi help
+
+  Flags:
+    --continue, --no-stop  Keep iterating even if a step reports a missing item
+    --fast                 Send each command without waiting for the
+                           game's answer. Roundtime from the command just sent
+                           is not waited out; add a pause step after it
+    help, -h, --help       Show usage
+
+  Steps that are not sent to the game:
+    ;script args           Run a script and wait for it to finish
+                           (:script also works, for front ends such as
+                           Genie that strip the semicolon)
+    pause N, sleep N       Wait N seconds (or 1m, 1h)
+    waitrt, waitcastrt     Wait out roundtime or cast roundtime
+
+        author: elanthia-online
+  contributors: Luxelle, Xanlin
+          game: any
+          tags: utility, multifput, repeat, repeating, buy, sell, multiple commands
+      required: Lich >= 5.19.0
+       version: 2.0.0
+        source: https://github.com/elanthia-online/scripts
+
+  changelog:
+    2.0.0 (2026-12-29)
+      Moved to Elanthia-Online; originally written by Luxelle
+      Waits for roundtime and for the game to answer before sending the next command
+      Stops early when an item runs out (use --continue to keep going) or if you die
+      Added pause/sleep steps, --continue and --fast
+      Warns when a command may have been refused because of roundtime or type-ahead
+      Waits out a stun and resends
+      Replaces the DragonRealms multi from dr-scripts: accepts :script steps
+      and the quoted argument other scripts pass when they start it
+    1.1.0 (2018-07-09)
+      Prettied up ;multi help
+    1.0.0 (2018-07-09)
+      Initial release
+=end
+
+module CustomMulti
+  %i[PROMPT_TIMEOUT RT_CUSHION MAX_SENDS STUN_POLLS WAIT_RX STUN_RX TYPEAHEAD_RX REFUSED_RX MISSING_RX PAUSE_RX PAUSE_UNITS].each { |name| remove_const(name) if const_defined?(name, false) }
+
+  PROMPT_TIMEOUT = 5.0
+  RT_CUSHION     = 0.15
+  # A command is sent at most this many times when the game refuses it.
+  MAX_SENDS      = 3
+  # Stun polls of 0.25s before resending anyway (60s).
+  STUN_POLLS     = 240
+  WAIT_RX        = /\A(?:\.\.\.wait|Wait) (\d+) sec/i
+  STUN_RX        = /\AYou are still stunned\./
+  TYPEAHEAD_RX   = /\ASorry, you may only type ahead/
+  REFUSED_RX     = Regexp.union(WAIT_RX, STUN_RX, TYPEAHEAD_RX)
+  MISSING_RX     = /\A(?:Get what\?|Sell what\?|Give what\?|Drop what\?|Put what\?|Stow what\?|I could not find what you were referring to\.|What were you referring to\?|What were you trying to stow\?)/i
+  PAUSE_RX       = /\A(?:pause|sleep)\s+(\d+(?:\.\d+)?)([smh]?)\z/i
+  PAUSE_UNITS    = { "" => 1, "s" => 1, "m" => 60, "h" => 3600 }.freeze
+
+  module_function
+
+  def show_help
+    respond ""
+    respond "CustomMulti - Prompt-synchronized command repeater"
+    respond "  Usage:"
+    respond "    ;multi <count>,<cmd1>,<cmd2>,..."
+    respond "    ;multi 5,get my code,give art,give art"
+    respond "    ;multi 10,get jade,sell jade"
+    respond "    ;multi 3,get gem,;myscript arg,stow gem"
+    respond "    ;multi 4,forage acantha,pause 1,stow acantha"
+    respond "  Flags:"
+    respond "    --continue, --no-stop  Do not stop early on 'Get what?' / 'could not find'"
+    respond "    --fast                 Do not wait for the game's answer. Roundtime from the command"
+    respond "                           just sent is not waited out; add a pause step after it"
+    respond "  Steps that are not sent to the game:"
+    respond "    ;script args           Run a script and wait for it to finish"
+    respond "                           (:script also works, for Genie)"
+    respond "    pause N, sleep N       Wait N seconds (or 1m, 1h)"
+    respond "    waitrt, waitcastrt     Wait out roundtime or cast roundtime"
+    respond ""
+  end
+
+  def strip_xml(line)
+    line.to_s.gsub(/<[^>]+>/, "").strip
+  end
+
+  def wait_for_rt!
+    waited = (checkrt > 0 || checkcastrt > 0)
+    waitrt?
+    waitcastrt?
+    pause RT_CUSHION if waited && RT_CUSHION > 0
+  end
+
+  def parse_args(raw)
+    str = raw.to_s.strip
+    # A script that starts multi with DRC.wait_for_script_to_complete (such as
+    # dr-scripts' schedule.lic) gets its argument wrapped in double quotes.
+    str = Regexp.last_match(1).strip if str =~ /\A"(.*)"\z/m
+    return { help: true } if str.empty? || str =~ /\A(?:help|-h|--help)\z/i
+
+    continue_on_missing = false
+    fast = false
+
+    # Extract flags before parsing the comma/semicolon list. A flag may lead,
+    # follow a command, or be a step of its own.
+    str = str.gsub(/\s*(?<![^\s,;])(?:--continue|--no-stop)(?=[\s,;]|\z)/i) {
+      continue_on_missing = true
+      ""
+    }.gsub(/\s*(?<![^\s,;])--fast(?=[\s,;]|\z)/i) {
+      fast = true
+      ""
+    }.strip
+
+    parts = if str.include?(",")
+              str.split(",").map(&:strip).reject(&:empty?)
+            else
+              str.split(";").map(&:strip).reject(&:empty?)
+            end
+
+    count = nil
+    if parts.first =~ /\A(\d+)\z/
+      count = Regexp.last_match(1).to_i
+      parts.shift
+    elsif parts.last =~ /\A(\d+)\z/
+      count = Regexp.last_match(1).to_i
+      parts.pop
+    end
+
+    {
+      help: false,
+      count: count,
+      commands: parts,
+      continue_on_missing: continue_on_missing,
+      fast: fast
+    }
+  end
+
+  # Empties the buffer. A refusal in it ("...wait", a stun, type-ahead) means
+  # the last command sent was refused after its wait had already ended on some
+  # other prompt. That is only reported, never resent: the line could answer a
+  # command the player typed, and repeating something like GIVE would hand over
+  # a second item.
+  def drain_buffer!
+    refused = false
+    while (line = get?)
+      refused = true if strip_xml(line) =~ REFUSED_RX
+    end
+    warn_refused(@last_sent) if refused && @last_sent
+    @last_sent = nil
+  end
+
+  def warn_refused(cmd)
+    echo "Warning: '#{cmd}' may not have gone through (the game refused it)."
+  end
+
+  # Gets ready to resend a refused command, as fput does: waits out a stun,
+  # then pauses briefly (the roundtime behind a "...wait" has already been
+  # waited out).
+  def settle_refusal!(stunned:)
+    if stunned
+      STUN_POLLS.times do
+        break unless checkstunned
+
+        pause 0.25
+      end
+    end
+    pause 0.25
+  end
+
+  # Sends a command and waits for the game's next <prompt tag, so LNet lines
+  # (which carry no prompt) cannot desync the command sequence. Resends after
+  # "...wait N seconds." or a stun, up to MAX_SENDS sends in all, and returns
+  # :missing if the server reports no item. A type-ahead refusal is only
+  # reported: the game sends it ahead of the output of queued commands, so it
+  # can belong to another script's command while this one is still queued.
+  def send_step(cmd, fast: false, continue_on_missing: false)
+    wait_for_rt!
+    return :dead if dead?
+
+    if fast
+      put cmd
+      return :ok
+    end
+
+    attempts = 0
+    loop {
+      attempts += 1
+      # Drain any stale buffered lines before issuing the command.
+      drain_buffer!
+
+      put cmd
+      @last_sent = cmd
+      deadline = Time.now + PROMPT_TIMEOUT
+      saw_wait = false
+      saw_stun = false
+      saw_type_ahead = false
+      saw_missing = false
+
+      while Time.now < deadline
+        line = get?
+        if line.nil?
+          pause 0.02
+          next
+        end
+
+        plain = strip_xml(line)
+        if plain =~ WAIT_RX
+          saw_wait = true
+        elsif plain =~ STUN_RX
+          saw_stun = true
+        elsif plain =~ TYPEAHEAD_RX
+          saw_type_ahead = true
+        elsif plain =~ MISSING_RX
+          saw_missing = true
+        end
+
+        break if line.include?("<prompt")
+      end
+
+      wait_for_rt!
+      return :dead if dead?
+
+      if saw_type_ahead
+        @last_sent = nil # already handled here, so the next drain must not report it
+        warn_refused(cmd)
+        pause 1 # let the queue clear, or the next command is refused too
+      elsif saw_wait || saw_stun
+        @last_sent = nil # already handled here, so the next drain must not report it
+        if attempts < MAX_SENDS
+          settle_refusal!(stunned: saw_stun)
+          wait_for_rt!
+          return :dead if dead?
+
+          next
+        end
+        warn_refused(cmd)
+      end
+
+      return :missing if saw_missing && !continue_on_missing
+
+      return :ok
+    }
+  end
+
+  def run_step(step, fast: false, continue_on_missing: false)
+    return :dead if dead?
+
+    if step.start_with?(";", ":")
+      wait_for_rt!
+      script_name, script_args = step[1..].strip.split(/\s+/, 2)
+      return :ok if script_name.nil? || script_name.empty?
+
+      # Settle the last command first: "...wait" lines that arrive while the
+      # script runs belong to its commands.
+      drain_buffer!
+      Script.run(script_name, script_args.to_s)
+      wait_for_rt!
+      :ok
+    elsif (match = PAUSE_RX.match(step))
+      pause match[1].to_f * PAUSE_UNITS[match[2].downcase]
+      :ok
+    elsif step =~ /\Awaitrt\??\z/i
+      waitrt?
+      :ok
+    elsif step =~ /\Awaitcastrt\??\z/i
+      waitcastrt?
+      :ok
+    else
+      send_step(step, fast: fast, continue_on_missing: continue_on_missing)
+    end
+  end
+
+  def run(raw)
+    parsed = parse_args(raw)
+    if parsed[:help]
+      show_help
+      return
+    end
+
+    count = parsed[:count]
+    commands = parsed[:commands]
+    if count.nil? || count <= 0 || commands.empty?
+      echo "Invalid syntax. Expected a positive repeat count and at least one command (e.g. ;multi 5,get jade,sell jade)."
+      show_help
+      return
+    end
+
+    @last_sent = nil
+    prev_xml = Script.current.want_downstream_xml
+    Script.current.want_downstream_xml = true unless parsed[:fast]
+
+    begin
+      count.times do |idx|
+        commands.each do |cmd|
+          status = run_step(
+            cmd,
+            fast: parsed[:fast],
+            continue_on_missing: parsed[:continue_on_missing]
+          )
+          if status == :dead
+            echo "Aborting multi: character is dead."
+            return status
+          elsif status == :missing
+            echo "Stopping multi early on iteration #{idx + 1}/#{count}: item not found (use --continue to ignore)."
+            return status
+          end
+        end
+      end
+      drain_buffer!
+    ensure
+      Script.current.want_downstream_xml = prev_xml
+    end
+  end
+end
+
+CustomMulti.run(Script.current.vars[0])

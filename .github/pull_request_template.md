@@ -16,4 +16,5 @@ Leave boxes that don't apply unchecked.
 
 - [ ] For a script change: version bumped in the script header, with a dated changelog line written for players
 - [ ] `bundle exec rubocop --force-exclusion` passes on the files I changed
-- [ ] `bin/migrate`, then `bundle exec rspec`, passes
+- [ ] `bin/migrate`, then `bundle exec rspec`, passes (CI runs both if you can't)
+- [ ] For a type data change: only the migration and its specs are included, not `scripts/gameobj-data.xml`

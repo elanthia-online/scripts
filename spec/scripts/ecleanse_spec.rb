@@ -14,8 +14,12 @@ module EcleanseSpec
   SOURCE = File.read(SOURCE_PATH)
 
   ACTION_METHODS = %w[
-    record_disarm queue_recover disarm_list disarm_tracked? disarm_add disarm_remove
+    recovery_enabled? record_disarm queue_recover disarm_list disarm_tracked? disarm_add disarm_remove
     disarm_remove_room disarm_remove_found spied_item same_item? disarm_report disarm_recover recovered? recover
+    telekinetic_recover avoid_webs avoid_globe avoid_runestone dispel_cloud beseech_debuffs beseech_backoff_until
+    beseech_backoff_until= rally_backoff_until rally_backoff_until= immobilized_event immobilized_event_seq
+    immobilized_event= stone_fist_event stone_fist_event_seq stone_fist_event= beseech_ready? rally_1040_ready?
+    use_beseech use_rally_1040 remove_web_bound remove_stun
   ].freeze
 
   ACTION_SRC = ACTION_METHODS.map { |name| extract_lic_method(SOURCE, name, source_path: SOURCE_PATH) }.join("\n")
@@ -26,15 +30,19 @@ module EcleanseSpec
   EMPTY_HAND = Hand.new(nil, nil, 'Empty')
   FakeRoom = Struct.new(:id, :title)
   FakeSpell = Struct.new(:num) do
-    def known? = false
-    def active? = false
+    def known? = Harness.known_spells.include?(num)
+    def active? = Harness.active_spells.include?(num)
+    def affordable? = Harness.affordable_spells.include?(num)
+    def cast = Harness.commands << :"cast_#{num}"
   end
 
   module Harness
     UserVars = LichStub::UserVars
 
     class << self
-      attr_accessor :held, :downstream_priority, :recover_regex, :current_room, :right_hand, :left_hand, :rooms, :replies, :commands, :notes, :downstream, :upstream, :dying, :dead
+      attr_accessor :held, :downstream_priority, :recover_regex, :current_room, :right_hand, :left_hand, :rooms, :replies, :commands, :notes, :downstream, :upstream, :dying, :dead,
+                    :known_spells, :active_spells, :affordable_spells, :stunned, :webbed, :bound, :sleeping, :silenced, :cutthroat, :debuffs, :stamina, :known_cmans, :available_feats,
+                    :prepped_spell
     end
 
     def self.reset!
@@ -48,6 +56,20 @@ module EcleanseSpec
       self.dying = []
       self.dead = false
       self.held = []
+      self.known_spells = []
+      self.active_spells = []
+      self.affordable_spells = []
+      self.stunned = false
+      self.webbed = false
+      self.bound = false
+      self.sleeping = false
+      self.silenced = false
+      self.cutthroat = false
+      self.debuffs = []
+      self.stamina = 100
+      self.known_cmans = []
+      self.available_feats = []
+      self.prepped_spell = 'None'
       $fill_hands_actions = []
     end
 
@@ -67,6 +89,13 @@ module EcleanseSpec
     module GameObj
       def self.right_hand = Harness.right_hand
       def self.left_hand = Harness.left_hand
+      def self.loot = []
+    end
+
+    module Lich
+      module Util
+        def self.issue_command(*_args, **_kwargs) = []
+      end
     end
 
     module Spell
@@ -75,6 +104,27 @@ module EcleanseSpec
 
     module Feat
       def self.weapon_bonding = 0
+      def self.available?(name, _opts = nil, **_) = Harness.available_feats.include?(name)
+      def self.use(name) = Harness.commands << :"feat_#{name}"
+    end
+
+    module CMan
+      def self.known?(name) = Harness.known_cmans.include?(name)
+      def self.available?(name, _opts = nil, **_) = Harness.known_cmans.include?(name)
+    end
+
+    module Char
+      def self.stamina = Harness.stamina
+    end
+
+    module Effects
+      module Debuffs
+        def self.active?(name) = Harness.debuffs.include?(name)
+      end
+
+      module Cooldowns
+        def self.active?(_name) = false
+      end
     end
 
     module ReadyList
@@ -102,7 +152,7 @@ module EcleanseSpec
     module Ecleanse
       # Only what v2.3.6's Data had: it survives a script restart, so an upgrade
       # mid-session runs this code against a Data built by the older version.
-      Data = Struct.new(:settings, :recover_stuff, :recover_stuff_seq, :event_stack, :creature, :hive_trap_room)
+      Data = Struct.new(:settings, :recover_stuff, :recover_stuff_seq, :event_stack, :creature, :hive_trap_room, :dispel, :webs, :web, :globe, :runestone, :cloud, :breeze_wind, :target_regex, :bad_targets)
 
       class << self
         attr_accessor :data
@@ -146,6 +196,26 @@ module EcleanseSpec
         def self.kneeling? = true
         def self.standing? = true
         def self.dead? = Harness.dead
+        def self.sleeping? = Harness.sleeping
+        def self.silenced? = Harness.silenced
+        def self.cutthroat? = Harness.cutthroat
+        def self.checkstunned = Harness.stunned
+        def self.checkwebbed = Harness.webbed
+        def self.checkbound = Harness.bound
+        def self.checkroom(_name) = nil
+        def self.checkhidden = false
+        def self.checkprep = Harness.prepped_spell
+        def self.waitrt? = nil
+        def self.waitcastrt? = nil
+        def self.sleep(_secs) = nil
+        def self.wait_until = nil
+        def self.mana_pulse(spell_id) = Harness.commands << :"mana_pulse_#{spell_id}"
+
+        def self.dothistimeout(cmd, _timeout, _rx)
+          Harness.commands << cmd
+          Harness.replies.shift
+        end
+
         def self.exit = raise('recover must not exit the daemon')
         def self.fput(command) = Harness.commands << command
       end
@@ -553,6 +623,361 @@ RSpec.describe 'ecleanse disarm tracking' do
       it "passes #{typed.inspect} through" do
         expect(harness.upstream.call(typed)).to eq(typed)
         expect(data.event_stack).to eq([])
+      end
+    end
+  end
+
+  describe 'status recovery, raw XML immobilization hooks, and pulse throttling' do
+    let(:data) { harness::Ecleanse.data }
+
+    before do
+      action.beseech_backoff_until = nil
+      action.rally_backoff_until = nil
+      action.immobilized_event = false
+      action.stone_fist_event = false
+      harness::Ecleanse::System.set_hooks
+    end
+
+    it 'matches raw XML immobilization lines with leading tags and floor/ground nets' do
+      lines = [
+        '<indicator id="IconKNEELING" visible="n"/><indicator id="IconPRONE" visible="y"/>No longer able to fight this odd paralysis, you collapse to the ground, as limp as an old washrag.',
+        '<pushBold/>Overcome by the waves of evil emanating from a magna vereri, your arms fall slack at your side and you find yourself unable to move.',
+        '<indicator id="IconKNEELING" visible="y"/>You drop to your knees in utter despair!  Overcome by the foul stench of pure evil emanating from a skeletal dreadsteed, your arms fall slack at your sides and feel your limbs slipping away as an utter and complete fear seizes a suffocating control of your mind and body!',
+        '<indicator id="IconWEBBED" visible="y"/>Suddenly, a carefully concealed net springs up from the floor, completely entangling you!',
+        'Suddenly, a carefully concealed net springs up from the ground, completely entangling you!',
+        'An unseen force envelops you, restricting all movement.',
+        '<indicator id="IconSTANDING" visible="y"/>Your muscles seize spasmodically as dread overwhelms you!'
+      ]
+
+      lines.each do |line|
+        data.event_stack.clear
+        action.immobilized_event = false
+        harness.downstream.call(line)
+        expect(data.event_stack).to eq([:remove_web_bound]), "expected match for #{line}"
+        expect(action.immobilized_event).to be(true)
+      end
+
+      harness.downstream.call('<pushBold/>The restricting force enveloping you fades away.')
+      expect(action.immobilized_event).to be(false)
+    end
+
+    it 'tracks Stone Fist grip separately so Berserk and Escape Artist do not fire on it' do
+      data.settings = { use_berserk_webbed: true, avoid_webs: true, use_1635: false, use_stunned1040: false }
+      harness.known_cmans = ['Berserk']
+      harness.available_feats = ['escapeartist']
+
+      harness.downstream.call('<indicator id="IconROOTED" visible="y"/>You try to avoid the enormous hand, but it soon catches you with a loose grip that quickly tightens.')
+      expect(data.event_stack).to eq([:remove_web_bound])
+      expect(action.stone_fist_event).to be(true)
+      expect(action.immobilized_event).to be(false)
+
+      action.remove_web_bound
+      expect(harness.commands).to eq([])
+    end
+
+    it 're-checks immobilization before Berserk or Escape Artist in remove_web_bound' do
+      data.settings = { use_berserk_webbed: true, avoid_webs: true }
+      harness.known_cmans = ['Berserk']
+      harness.available_feats = ['escapeartist']
+      harness.webbed = false
+      harness.bound = false
+
+      action.remove_web_bound
+      expect(harness.commands).to eq([])
+    end
+
+    it 'throttles repeated mana_pulse calls when 1635 or 1040 stays unaffordable' do
+      data.settings = { use_1635: true, use_stunned1040: true }
+      harness.known_spells = [1635, 1040]
+      harness.affordable_spells = []
+
+      expect(action.beseech_ready?).to be(false)
+      expect(action.beseech_ready?).to be(false)
+      expect(action.rally_1040_ready?).to be(false)
+      expect(action.rally_1040_ready?).to be(false)
+
+      expect(harness.commands).to eq(%i[mana_pulse_1635 mana_pulse_1040])
+    end
+
+    it 'prioritizes stun, web/bind, and calm ahead of poison and disease in main_loop' do
+      main_loop_src = extract_lic_method(EcleanseSpec::SOURCE, 'main_loop', source_path: EcleanseSpec::SOURCE_PATH)
+      conditions_block = main_loop_src[/conditions = \[(.*?^\s+\])/m, 1]
+      events = conditions_block.scan(/:(\w+)/).flatten.map(&:to_sym)
+
+      expect(events.index(:remove_stun)).to be < events.index(:remove_poison)
+      expect(events.index(:remove_web_bound)).to be < events.index(:remove_poison)
+      expect(events.index(:remove_calm)).to be < events.index(:remove_poison)
+      expect(events.index(:remove_stun)).to be < events.index(:remove_disease)
+    end
+
+    it 'exposes beseech_debuffs without relying on attributes stored in Ecleanse.data' do
+      expect(action.beseech_debuffs).to eq(%w[Curse Interference])
+    end
+
+    it 'includes Condemn in both @debuffs and remove_magical dispellable_debuffs' do
+      expect(EcleanseSpec::SOURCE).to match(/@debuffs\s*=\s*\/.*Condemn.*\//)
+      rm_src = extract_lic_method(EcleanseSpec::SOURCE, 'remove_magical', source_path: EcleanseSpec::SOURCE_PATH)
+      expect(rm_src).to include('"Condemn"')
+    end
+
+    it 'preserves a second bind arriving while remove_web_bound is still running' do
+      data.settings = { use_1635: true, use_stunned1040: false }
+      harness.known_spells = [1635]
+      harness.affordable_spells = [1635]
+      harness.replies = [
+        'Your petition to Voln has been heard and you feel a renewed freedom as a restricting force is abolished from you.',
+        'Your petition to Voln has been heard and you feel a renewed freedom as a restricting force is abolished from you.'
+      ]
+
+      action.immobilized_event = true
+      allow(action).to receive(:use_beseech).and_wrap_original do |orig, &blk|
+        res = orig.call(&blk)
+        # Simulate a second bind arriving right after the first beseech completes
+        action.immobilized_event = true if harness.commands.count('beseech') == 1
+        res
+      end
+
+      action.remove_web_bound
+      expect(action.immobilized_event).to be(true)
+
+      action.remove_web_bound
+      expect(action.immobilized_event).to be(false)
+      expect(harness.commands.count('beseech')).to eq(2)
+    end
+
+    describe 'telekinetic_recover exit guards' do
+      let(:dispel_spell) { double('Dispel', num: 119, affordable?: true) }
+
+      before(:each) do
+        data.settings = { recover_disarmed: false, recover_telekinetic: true }
+        data.dispel = dispel_spell
+        allow(EcleanseSpec::Harness::Ecleanse::Util).to receive(:able_to_cast).and_return(true)
+        allow(EcleanseSpec::Harness::Ecleanse::Util).to receive(:get_lines).and_return(['You glance down at your empty hands.'])
+      end
+
+      it 'stops immediately when Cast at what? is returned' do
+        allow(dispel_spell).to receive(:cast).with("at kut'zikokra").and_return('Cast at what?')
+        key = action.record_disarm("kut'zikokra", track: false, setting: :recover_telekinetic)
+
+        action.telekinetic_recover(key)
+        expect(dispel_spell).to have_received(:cast).once
+      end
+
+      it 'stops when the character dies or changes rooms' do
+        calls = 0
+        allow(dispel_spell).to receive(:cast) do
+          calls += 1
+          harness.current_room = EcleanseSpec::FakeRoom.new(99_999, ['[Elsewhere]']) if calls == 2
+          'You gesture.'
+        end
+        key = action.record_disarm("kut'zikokra", track: false, setting: :recover_telekinetic)
+
+        action.telekinetic_recover(key)
+        expect(calls).to eq(2)
+
+        harness.current_room = EcleanseSpec::FakeRoom.new(34_183, ['[Room]'])
+        harness.dead = true
+        key2 = action.record_disarm("kut'zikokra", track: false, setting: :recover_telekinetic)
+        expect(dispel_spell).to receive(:cast).never
+        action.telekinetic_recover(key2)
+      end
+
+      it 'caps retries at 15 attempts when recovery never succeeds and logs a notice' do
+        allow(dispel_spell).to receive(:cast).and_return('You gesture.')
+        key = action.record_disarm("kut'zikokra", track: false, setting: :recover_telekinetic)
+
+        action.telekinetic_recover(key)
+        expect(dispel_spell).to have_received(:cast).exactly(15).times
+        expect(harness.notes).to include(a_string_including("unable to recover kut'zikokra"))
+      end
+
+      it 'does not burn attempts while waiting for mana, then recovers once affordable' do
+        checks = 0
+        allow(dispel_spell).to receive(:affordable?) do
+          checks += 1
+          checks > 20
+        end
+        allow(dispel_spell).to receive(:cast).with("at kut'zikokra") do
+          harness.right_hand = double('Item', id: '2', noun: "kut'zikokra", name: "ethereal kut'zikokra")
+          'You gesture.'
+        end
+        key = action.record_disarm("kut'zikokra", track: false, setting: :recover_telekinetic)
+
+        action.telekinetic_recover(key)
+        expect(checks).to eq(21)
+        expect(dispel_spell).to have_received(:cast).once
+        expect(harness.notes).to be_empty
+      end
+
+      it 'stops after the 120s deadline when mana never recovers and logs a notice' do
+        t = Time.at(1_700_000_000)
+        allow(Time).to receive(:now) do
+          now = t
+          t += 45
+          now
+        end
+        allow(dispel_spell).to receive(:affordable?).and_return(false)
+        expect(dispel_spell).not_to receive(:cast)
+        key = action.record_disarm("kut'zikokra", track: false, setting: :recover_telekinetic)
+
+        action.telekinetic_recover(key)
+        expect(harness.notes).to include(a_string_including("unable to recover kut'zikokra"))
+      end
+    end
+
+    it 'reloads profile before setup, list, and startup to preserve migrated keys across in-session updates' do
+      dispatch = EcleanseSpec::SOURCE[/case Script\.current\.vars\[0\].*?\z/m]
+      expect(dispatch).to match(/when \/\^setup\$\/i\s+Ecleanse\.load\(Ecleanse\.load_profile\)\s+Ecleanse::Setup\.new/)
+      expect(dispatch).to match(/when \/list\/\s+Ecleanse\.load\(Ecleanse\.load_profile\)\s+Ecleanse::Setup\.new/)
+      expect(dispatch).to match(/when nil\s+Ecleanse\.load\(Ecleanse\.load_profile\)/)
+    end
+
+    it 'matches the 1040 self-rally failure message in use_rally_1040' do
+      rally_src = extract_lic_method(EcleanseSpec::SOURCE, 'use_rally_1040', source_path: EcleanseSpec::SOURCE_PATH)
+      pattern = rally_src[/rally_regex = \/(.+?)\/i/, 1]
+      regex = Regexp.new(pattern, Regexp::IGNORECASE)
+
+      expect('You attempt to call out with a rallying cry, but are unable to properly focus your thoughts.').to match(regex)
+      expect('The air shimmers around you as you let loose with a rallying cry!').to match(regex)
+    end
+
+    it 'fires telekinetic and weapon-webbing recovery independently of physical recover_disarmed' do
+      data.settings = { recover_disarmed: false, recover_telekinetic: true, recover_weapon_webbing: true }
+
+      harness.downstream.call('Your <a exist="1" noun="katana">white ora katana</a> is knocked from your grasp!')
+      expect(data.event_stack).to eq([])
+
+      harness.downstream.call('Your <a exist="2" noun="kut\'zikokra">ethereal kut\'zikokra</a> tears free from your hands and floats threateningly in the air around you!')
+      expect(data.event_stack.map { |e| e[:event] }).to eq([:telekinetic_recover])
+      expect(data.recover_stuff.values.last[:noun]).to eq("kut'zikokra")
+
+      data.event_stack.clear
+      harness.downstream.call('The webbing entangles your <a exist="3" noun="katana">white ora katana</a>, rendering it useless!')
+      expect(data.event_stack.map { |e| e[:event] }).to eq([:recover_weapon_webbing])
+    end
+
+    it 'inherits recover_disarmed for legacy profiles missing split telekinetic/webbing keys' do
+      data.settings = { recover_disarmed: true }
+      expect(action.recovery_enabled?(:recover_telekinetic)).to be(true)
+      expect(action.recovery_enabled?(:recover_weapon_webbing)).to be(true)
+
+      data.settings = { recover_disarmed: true, recover_telekinetic: false }
+      expect(action.recovery_enabled?(:recover_telekinetic)).to be(false)
+      expect(action.recovery_enabled?(:recover_weapon_webbing)).to be(true)
+    end
+
+    describe 'room-hazard dispels and Song of Peace (1011)' do
+      let(:dispel_spell) { double('Spell417', num: 417, affordable?: true) }
+      let(:web_spell) { double('Spell209', num: 209, affordable?: true) }
+      let(:breeze_spell) { double('Spell612', num: 612, affordable?: true) }
+      let(:target_ok) { 'Suspecting that someone is the origin of the hazard, you turn your attention towards it!' }
+
+      before do
+        data.settings = { dispel_magic: true, avoid_webs: true, break_runestone: true }
+        data.dispel = dispel_spell
+        data.webs = web_spell
+        data.breeze_wind = breeze_spell
+        data.web = Struct.new(:id, :name).new('101', 'sticky web')
+        data.globe = Struct.new(:id, :name).new('584085169', 'unearthly silvery blue globe')
+        data.runestone = Struct.new(:id, :name).new('202', 'pale hovering runestone')
+        data.cloud = Struct.new(:id, :name).new('303', 'boiling acid cloud')
+        data.target_regex = /Suspecting that/
+        data.bad_targets = []
+        allow(EcleanseSpec::Harness::Ecleanse::Util).to receive(:able_to_cast).and_return(true)
+      end
+
+      %i[avoid_webs avoid_globe avoid_runestone dispel_cloud].each do |method_name|
+        it "skips #{method_name} while Song of Peace (1011) is active" do
+          harness.active_spells = [1011]
+          harness.replies = [target_ok]
+          expect(dispel_spell).not_to receive(:cast)
+          expect(web_spell).not_to receive(:cast)
+          expect(breeze_spell).not_to receive(:cast)
+
+          action.public_send(method_name)
+          expect(harness.commands).to eq([])
+        end
+      end
+
+      it 'releases any leftover prepared spell after avoid_webs cast' do
+        harness.replies = [target_ok]
+        allow(web_spell).to receive(:cast) { harness.prepped_spell = 'Untrammel' }
+
+        action.avoid_webs
+        expect(web_spell).to have_received(:cast).with('at #101')
+        expect(harness.commands).to include('release')
+      end
+
+      it 'releases any leftover prepared spell after avoid_globe cast' do
+        allow(dispel_spell).to receive(:cast) { harness.prepped_spell = 'Elemental Dispel' }
+
+        action.avoid_globe
+        expect(dispel_spell).to have_received(:cast).with('at #584085169')
+        expect(harness.commands).to include('release')
+      end
+
+      it 'releases any leftover prepared spell after dispel_cloud dispel cast' do
+        harness.replies = [target_ok]
+        allow(dispel_spell).to receive(:cast) { harness.prepped_spell = 'Elemental Dispel' }
+
+        action.dispel_cloud
+        expect(dispel_spell).to have_received(:cast).with('at #303')
+        expect(harness.commands).to include('release')
+      end
+
+      it 'releases any leftover prepared spell after dispel_cloud breeze/wind cast' do
+        data.cloud = Struct.new(:id, :name).new('304', 'cloud of acidic mist')
+        allow(breeze_spell).to receive(:cast) { harness.prepped_spell = 'Breeze' }
+
+        action.dispel_cloud
+        expect(breeze_spell).to have_received(:cast).with('at #304')
+        expect(harness.commands).to include('release')
+      end
+
+      it 'breaks runestones with any weapon verb and stops immediately on shatter' do
+        harness.replies = [target_ok]
+        allow(EcleanseSpec::Harness::GameObj).to receive(:loot).and_return([data.runestone])
+        calls = 0
+        allow(EcleanseSpec::Harness::Lich::Util).to receive(:issue_command) do |cmd, start_rx, end_rx, **_opts|
+          calls += 1
+          expect(cmd).to eq('attack #202')
+          expect('You slash the hovering runestone, knocking free a few chunks of pale stone!').to match(start_rx)
+          expect('You punch the hovering runestone, knocking free a few chunks of pale stone!').to match(start_rx)
+          expect('Light and hue depart the hovering runestone in a rainbowed flash.  It crashes to the ground and shatters into pale dust.').to match(end_rx)
+          [
+            'You slash the hovering runestone, knocking free a few chunks of pale stone!',
+            'Light and hue depart the hovering runestone in a rainbowed flash.  It crashes to the ground and shatters into pale dust.'
+          ]
+        end
+
+        action.avoid_runestone
+        expect(calls).to eq(1)
+        expect(data.runestone).to be_nil
+      end
+
+      it 'skips attacking a runestone that already left GameObj.loot before the swing' do
+        harness.replies = [target_ok]
+        allow(EcleanseSpec::Harness::GameObj).to receive(:loot).and_return([])
+        expect(EcleanseSpec::Harness::Lich::Util).not_to receive(:issue_command)
+
+        action.avoid_runestone
+        expect(data.runestone).to be_nil
+      end
+
+      it 'breaks immediately on What were you referring to? during avoid_runestone' do
+        harness.replies = [target_ok]
+        allow(EcleanseSpec::Harness::GameObj).to receive(:loot).and_return([data.runestone])
+        calls = 0
+        allow(EcleanseSpec::Harness::Lich::Util).to receive(:issue_command) do |_cmd, start_rx, end_rx, **_opts|
+          calls += 1
+          expect('What were you referring to?').to match(start_rx)
+          expect('What were you referring to?').to match(end_rx)
+          ['What were you referring to?']
+        end
+
+        action.avoid_runestone
+        expect(calls).to eq(1)
+        expect(data.runestone).to be_nil
       end
     end
   end
