@@ -25,7 +25,7 @@ RSpec.describe 'eLoot guarded room API' do
   let(:harness) do
     namespace = Module.new
     namespace.const_set(:Script, script_class)
-    namespace.const_set(:LICH_VERSION, '5.21.0')
+    namespace.const_set(:LICH_VERSION, '5.22.0')
     namespace.define_singleton_method(:before_dying) { |&block| (@cleanup ||= []) << block }
     namespace.define_singleton_method(:cleanup) { @cleanup.each(&:call); @cleanup.clear }
     loader = Struct.new(:name, :vars).new('eloot', ['--load-room-api'])
