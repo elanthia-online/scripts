@@ -3,6 +3,9 @@
 require_relative '../spec_helper'
 require 'securerandom'
 require 'stringio'
+require 'fileutils'
+require 'tmpdir'
+require 'yaml'
 
 # Spec for ecleanse.lic's disarm tracking (UserVars.last_disarm) and the
 # RECOVER ITEM search loop. ecleanse.lic can't be required standalone, so the
@@ -827,7 +830,7 @@ RSpec.describe 'ecleanse disarm tracking' do
 
     it 'reloads profile before setup, list, and startup to preserve migrated keys across in-session updates' do
       dispatch = EcleanseSpec::SOURCE[/case Script\.current\.vars\[0\].*?\z/m]
-      expect(dispatch).to match(/when \/\^setup\$\/i\s+Ecleanse\.load\(Ecleanse\.load_profile\)\s+Ecleanse::Setup\.new/)
+      expect(dispatch).to match(/when \/\^setup\$\/i(?:(?!^  when ).)*?Ecleanse\.load\(Ecleanse\.load_profile\)\s+Ecleanse::Setup\.new/m)
       expect(dispatch).to match(/when \/list\/\s+Ecleanse\.load\(Ecleanse\.load_profile\)\s+Ecleanse::Setup\.new/)
       expect(dispatch).to match(/when nil\s+Ecleanse\.load\(Ecleanse\.load_profile\)/)
     end
@@ -980,5 +983,167 @@ RSpec.describe 'ecleanse disarm tracking' do
         expect(data.runestone).to be_nil
       end
     end
+  end
+end
+
+RSpec.describe 'ecleanse loading its settings' do
+  data_src = extract_lic_module(EcleanseSpec::SOURCE, 'Data', kind: 'class', source_path: EcleanseSpec::SOURCE_PATH)
+
+  let(:data) do
+    unknown = Struct.new(:known?).new(false)
+    host = Module.new
+    host.const_set(:Spell, Module.new { define_singleton_method(:[]) { |_number| unknown } })
+    host.const_set(:Ecleanse, Module.new).const_set(:CappedCollection, Class.new)
+    host.module_eval(data_src, EcleanseSpec::SOURCE_PATH)
+    host::Data
+  end
+
+  { "'bigshot, eloot'" => %w[bigshot eloot go2], "'go2,eloot'" => %w[go2 eloot], "''" => %w[go2], '123' => %w[123 go2] }.each do |written, expected|
+    it "reads Stop Scripts written as #{written} in ecleanse.yaml" do
+      settings = YAML.unsafe_load(":stop_scripts: #{written}\n:safe_room: 228\n")
+      expect(data.new(settings).settings[:script_list]).to eq(expected)
+    end
+  end
+end
+
+RSpec.describe 'ecleanse setup window' do
+  setup_src = extract_lic_module(EcleanseSpec::SOURCE, 'Setup', kind: 'class', source_path: EcleanseSpec::SOURCE_PATH)
+
+  # Lich's SettingsForm as far as start uses it: Save runs normalize over the
+  # edited draft and returns it; Cancel or closing the window returns nil.
+  form_class = Class.new do
+    class << self
+      attr_accessor :edits, :fields, :layout
+    end
+
+    def initialize(values:, normalize:, fields:, layout:, **)
+      @values = values
+      @normalize = normalize
+      self.class.fields = fields
+      self.class.layout = layout
+    end
+
+    def show = self
+    def wait = self.class.edits && @normalize.call(@values.merge(self.class.edits))
+  end
+
+  let(:data_dir) { Dir.mktmpdir('ecleanse-setup') }
+  let(:file) { File.join(data_dir, 'GSIV', 'Someone', 'ecleanse.yaml') }
+  let(:messages) { [] }
+  let(:form) { Class.new(form_class) }
+  let(:known) { true }
+  let(:host) do
+    can = known
+    ability = Module.new { define_singleton_method(:known?) { |_name| can } }
+    maneuvers = ability.dup.tap { |m| m.define_singleton_method(:stun_maneuvers) { can ? 5 : 0 } }
+    spell = Struct.new(:known?).new(can)
+    Module.new.tap do |target|
+      { CMan: maneuvers, Feat: ability, DATA_DIR: data_dir,
+        Spell: Module.new { define_singleton_method(:[]) { |_number| spell } },
+        Util: Module.new { define_singleton_method(:get_script_version) { '3.0.0' } },
+        Script: Module.new { define_singleton_method(:current) { nil } },
+        XMLData: Struct.new(:game).new('GSIV'), Char: Struct.new(:name).new('Someone') }.each { |name, value| target.const_set(name, value) }
+      lich = target.const_set(:Lich, Module.new)
+      lines = messages
+      lich.const_set(:Messaging, Module.new { define_singleton_method(:msg) { |_style, text| lines << text } })
+      lich.const_set(:WebUI, Module.new).const_set(:SettingsForm, form)
+      target.module_eval(setup_src, EcleanseSpec::SOURCE_PATH)
+      target::Setup.define_method(:respond) { |*| nil }
+    end
+  end
+  # The settings as a character who has saved them once has them.
+  let(:saved) { host::Setup.new({}).settings.dup }
+
+  before { FileUtils.mkdir_p(File.dirname(file)) }
+
+  after { FileUtils.rm_rf(data_dir) }
+
+  def start(edits)
+    form.edits = edits
+    host::Setup.new(saved).start
+  end
+
+  it 'has every setting in the window once, but for the two it keeps itself' do
+    start(nil)
+    keys = form.fields.map { |field| field[:key] }
+    expect(keys).to match_array(saved.keys - %i[version script_list])
+
+    drawn = []
+    page = Class.new { define_method(:method_missing) { |*, **, &block| block&.call } }.new
+    form.layout.call(page, ->(_ui, key) { drawn << key }, ->(*, **) {})
+    expect(drawn).to match_array(keys)
+  end
+
+  it 'writes nothing on Cancel' do
+    expect(start(nil)).to be_nil
+    expect(File).not_to exist(file)
+    expect(messages.join).to include('WITHOUT saving')
+  end
+
+  it 'writes nothing on Save when nothing changed' do
+    start({})
+    expect(File).not_to exist(file)
+    expect(messages.join).to include('No changes were made')
+  end
+
+  it 'writes the changed settings on Save' do
+    start(safe_room: ' 228 ', dispel_magic: true)
+    expect(YAML.unsafe_load_file(file)).to eq(saved.merge(safe_room: '228', dispel_magic: true))
+  end
+
+  it 'keeps at most one stun maneuver' do
+    start(use_stance2: true, use_flee: true, use_hide: true)
+    expect(YAML.unsafe_load_file(file).slice(:use_stance1, :use_stance2, :use_flee, :use_hide))
+      .to eq(use_stance1: false, use_stance2: true, use_flee: false, use_hide: false)
+  end
+
+  context 'when the only ability the character knows is Divine Intervention (1635)' do
+    let(:known) { false }
+
+    before do
+      host.const_get(:Spell).define_singleton_method(:[]) { |number| Struct.new(:known?).new(number == 1635) }
+    end
+
+    it 'offers only the cures beseech can do' do
+      keys = %i[use_1635 cleanse_poison cleanse_disease cleanse_grounded cleanse_magical dispel_magic dispel_clouds use_stunned1040]
+      result = start(keys.to_h { |key| [key, true] })
+      expect(result.slice(*keys)).to eq(
+        use_1635: true, cleanse_poison: true, cleanse_disease: true, cleanse_grounded: true, cleanse_magical: true,
+        dispel_magic: false, dispel_clouds: false, use_stunned1040: false
+      )
+    end
+  end
+
+  it 'saves the telekinetic and webbing recovery options apart from physical disarms' do
+    start(recover_disarmed: false, recover_telekinetic: true, recover_weapon_webbing: true)
+    expect(YAML.unsafe_load_file(file)).to include(recover_disarmed: false, recover_telekinetic: true, recover_weapon_webbing: true)
+  end
+
+  it 'offers Stunman Stance1 from 3 ranks of Stun Maneuvers' do
+    ranks = 2
+    host.const_get(:CMan).define_singleton_method(:stun_maneuvers) { ranks }
+    expect(start(use_stance1: true)).to include(use_stance1: false)
+    ranks = 3
+    expect(start(use_stance1: true)).to include(use_stance1: true)
+  end
+
+  context 'when the character knows none of the abilities' do
+    let(:known) { false }
+
+    it 'keeps options it cannot use off' do
+      result = start(use_1635: true, use_flee: true, recover_disarmed: true)
+      expect(result).to include(use_1635: false, use_flee: false, recover_disarmed: true)
+    end
+  end
+
+  it 'does not warn about its constants when run again in a session' do
+    warnings = StringIO.new
+    original = [$stderr, $VERBOSE]
+    $stderr = warnings
+    $VERBOSE = true
+    host.module_eval(setup_src, EcleanseSpec::SOURCE_PATH)
+    expect(warnings.string).not_to include('already initialized')
+  ensure
+    $stderr, $VERBOSE = original
   end
 end
