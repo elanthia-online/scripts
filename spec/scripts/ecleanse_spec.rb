@@ -782,13 +782,54 @@ RSpec.describe 'ecleanse disarm tracking' do
         action.telekinetic_recover(key2)
       end
 
-      it 'caps retries at 15 attempts when recovery never succeeds' do
+      it 'caps retries at 15 attempts when recovery never succeeds and logs a notice' do
         allow(dispel_spell).to receive(:cast).and_return('You gesture.')
         key = action.record_disarm("kut'zikokra", track: false, setting: :recover_telekinetic)
 
         action.telekinetic_recover(key)
         expect(dispel_spell).to have_received(:cast).exactly(15).times
+        expect(harness.notes).to include(a_string_including("unable to recover kut'zikokra"))
       end
+
+      it 'does not burn attempts while waiting for mana, then recovers once affordable' do
+        checks = 0
+        allow(dispel_spell).to receive(:affordable?) do
+          checks += 1
+          checks > 20
+        end
+        allow(dispel_spell).to receive(:cast).with("at kut'zikokra") do
+          harness.right_hand = double('Item', id: '2', noun: "kut'zikokra", name: "ethereal kut'zikokra")
+          'You gesture.'
+        end
+        key = action.record_disarm("kut'zikokra", track: false, setting: :recover_telekinetic)
+
+        action.telekinetic_recover(key)
+        expect(checks).to eq(21)
+        expect(dispel_spell).to have_received(:cast).once
+        expect(harness.notes).to be_empty
+      end
+
+      it 'stops after the 120s deadline when mana never recovers and logs a notice' do
+        t = Time.at(1_700_000_000)
+        allow(Time).to receive(:now) do
+          now = t
+          t += 45
+          now
+        end
+        allow(dispel_spell).to receive(:affordable?).and_return(false)
+        expect(dispel_spell).not_to receive(:cast)
+        key = action.record_disarm("kut'zikokra", track: false, setting: :recover_telekinetic)
+
+        action.telekinetic_recover(key)
+        expect(harness.notes).to include(a_string_including("unable to recover kut'zikokra"))
+      end
+    end
+
+    it 'reloads profile before setup, list, and startup to preserve migrated keys across in-session updates' do
+      dispatch = EcleanseSpec::SOURCE[/case Script\.current\.vars\[0\].*?\z/m]
+      expect(dispatch).to match(/when \/\^setup\$\/i\s+Ecleanse\.load\(Ecleanse\.load_profile\)\s+Ecleanse::Setup\.new/)
+      expect(dispatch).to match(/when \/list\/\s+Ecleanse\.load\(Ecleanse\.load_profile\)\s+Ecleanse::Setup\.new/)
+      expect(dispatch).to match(/when nil\s+Ecleanse\.load\(Ecleanse\.load_profile\)/)
     end
 
     it 'matches the 1040 self-rally failure message in use_rally_1040' do
