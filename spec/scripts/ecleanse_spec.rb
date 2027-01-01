@@ -986,6 +986,26 @@ RSpec.describe 'ecleanse disarm tracking' do
   end
 end
 
+RSpec.describe 'ecleanse loading its settings' do
+  data_src = extract_lic_module(EcleanseSpec::SOURCE, 'Data', kind: 'class', source_path: EcleanseSpec::SOURCE_PATH)
+
+  let(:data) do
+    unknown = Struct.new(:known?).new(false)
+    host = Module.new
+    host.const_set(:Spell, Module.new { define_singleton_method(:[]) { |_number| unknown } })
+    host.const_set(:Ecleanse, Module.new).const_set(:CappedCollection, Class.new)
+    host.module_eval(data_src, EcleanseSpec::SOURCE_PATH)
+    host::Data
+  end
+
+  { "'bigshot, eloot'" => %w[bigshot eloot go2], "'go2,eloot'" => %w[go2 eloot], "''" => %w[go2], '123' => %w[123 go2] }.each do |written, expected|
+    it "reads Stop Scripts written as #{written} in ecleanse.yaml" do
+      settings = YAML.unsafe_load(":stop_scripts: #{written}\n:safe_room: 228\n")
+      expect(data.new(settings).settings[:script_list]).to eq(expected)
+    end
+  end
+end
+
 RSpec.describe 'ecleanse setup window' do
   setup_src = extract_lic_module(EcleanseSpec::SOURCE, 'Setup', kind: 'class', source_path: EcleanseSpec::SOURCE_PATH)
 
