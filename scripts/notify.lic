@@ -37,7 +37,7 @@
   Required: Lich >= 5.19.0
   Author: Ondreian
   Tags: util
-  version: 2.1.0
+  version: 2.1.1
 
 =end
 =begin
@@ -70,6 +70,8 @@
               icons/categories, expire-time, Pango markup escaping, `--` option
               guard, working mute/unmute, and non-blocking freedesktop sound
               playback via paplay/pw-play); add `;notify test [danger]`
+    12-31-2026 add persistent poison and disease danger alerts (after a 5s grace
+              period so prompt auto-cures do not spam notifications)
 
 =end
 require "os"
@@ -443,7 +445,7 @@ module Notify
   end
 
   HELP = <<-HELP
-    ;notify@2.1.0
+    ;notify@2.1.1
 
     ;notify                 turn on the notify watcher
     ;notify test [danger]   send a test notification (pass danger for critical urgency)
@@ -475,6 +477,7 @@ module Notify
   ICON                = "mail-send-receive" unless defined?(Notify::ICON)
   DEFAULT_DURATION    = 3000 unless defined?(Notify::DEFAULT_DURATION) # milliseconds
   TIMEOUT             = 30 unless defined?(Notify::TIMEOUT) # seconds
+  STATUS_GRACE        = 5 unless defined?(Notify::STATUS_GRACE) # seconds
   COOLDOWN            = Cooldown.new unless defined?(Notify::COOLDOWN)
   TRAINING_AREAS      = [16994] unless defined?(Notify::TRAINING_AREAS)
 
@@ -832,33 +835,47 @@ module Notify
       COOLDOWN.has_key?(incoming.from)
   end
 
+  def self.danger_rank(message)
+    if message.end_with?(" has died!")
+      3
+    elsif message.end_with?(" has been stunned!") || message.include?("'s health is at ")
+      2
+    else
+      1
+    end
+  end
+
   def self.fork()
+    reset_status_timers
     @@background = Thread.new {
       ttl = nil
-      in_danger = false
-      pinned_death = false
+      highest_rank = 0
+      sent_rank = 0
       loop {
         sleep 0.15
         message = should_inform_user?
         unless message
-          in_danger = false
-          pinned_death = false
+          highest_rank = 0
           next
         end
-        is_death = message.end_with?(" has died!")
-        ttl = nil if ttl && ttl < Time.now - TIMEOUT
-        next unless ttl.nil? || (is_death && !pinned_death)
+        rank = danger_rank(message)
+        highest_rank = [highest_rank, rank].min
+        escalated = rank > highest_rank
+        if ttl && ttl < Time.now - TIMEOUT
+          ttl = nil
+          sent_rank = 0
+        end
+        next unless ttl.nil? || (escalated && (rank > sent_rank || rank == 3))
 
-        pin = !in_danger || (is_death && !pinned_death)
         ttl = Time.now
         notify(
           from: "notify",
           type: "danger",
           body: message,
-          pin: pin,
+          pin: escalated,
         )
-        in_danger = true
-        pinned_death = true if is_death
+        highest_rank = rank if escalated
+        sent_rank = [sent_rank, rank].max
       }
     }
   end
@@ -916,7 +933,17 @@ module Notify
     return incoming
   end
 
-  def self.should_inform_user?
+  def self.reset_status_timers
+    @poison_since = nil
+    @disease_since = nil
+  end
+
+  def self.should_inform_user?(now = Time.now)
+    poison_active = respond_to?(:checkpoison, true) && checkpoison
+    disease_active = respond_to?(:checkdisease, true) && checkdisease
+    @poison_since = poison_active ? (@poison_since || now) : nil
+    @disease_since = disease_active ? (@disease_since || now) : nil
+
     if dead?
       "#{Char.name} has died!"
     elsif Status.stunned? && !TRAINING_AREAS.include?(Room.current&.id)
@@ -924,7 +951,17 @@ module Notify
     elsif Char.percent_health < 70
       "#{Char.name}'s health is at #{percenthealth}%"
     else
-      false
+      poisoned = @poison_since && (now - @poison_since) >= STATUS_GRACE
+      diseased = @disease_since && (now - @disease_since) >= STATUS_GRACE
+      if poisoned && diseased
+        "#{Char.name} is poisoned and diseased!"
+      elsif poisoned
+        "#{Char.name} is poisoned!"
+      elsif diseased
+        "#{Char.name} is diseased!"
+      else
+        false
+      end
     end
   end
 end
